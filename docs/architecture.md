@@ -4,7 +4,10 @@
 log-vault   the app: screens, keys, editor (ratatui + tui-textarea)
 lv-store    the encrypted database (SQLCipher): blocks, reference index, integrity check
 lv-core     pure logic: block text format, [[references]], block diff
+lv-import   pure: turns another app's export (Logseq EDN) into pages and blocks
+lv-edn      pure: reads and prints EDN, the format Logseq exports. No dependencies
 ```
+`lv-store` knows nothing about imports' formats: `lv-import` hands the app plain pages, and the app hands them to `lv-store`.
 
 ## The app, in four parts
 | Part | Job |
@@ -20,7 +23,7 @@ Three threads, joined by channels:
 - **input** reads keys and mouse
 - **worker** does all database work, one effect at a time, in order
 
-Anything slow (unlocking, saving, renaming) happens on the worker. While it runs, the status bar shows a spinner and what it is doing.
+Anything slow (unlocking, saving, renaming, importing) happens on the worker. While it runs, the status bar shows a spinner and what it is doing.
 
 ## Tested without a terminal
 Because `update` is plain state-in, effects-out, the flow tests feed it key presses and run the effects inline against a real encrypted database.

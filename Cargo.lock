@@ -553,6 +553,7 @@ dependencies = [
  "chrono",
  "color-eyre",
  "lv-core",
+ "lv-import",
  "lv-store",
  "ratatui",
  "serde",
@@ -576,6 +577,23 @@ name = "lv-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "proptest",
+]
+
+[[package]]
+name = "lv-edn"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "lv-import"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "lv-core",
+ "lv-edn",
  "proptest",
 ]
 

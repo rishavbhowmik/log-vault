@@ -378,6 +378,68 @@ fn rename_and_merge() {
 
 // ---- Random edits: the data rules must hold after every step. ----
 
+#[test]
+fn import_writes_a_new_graph_or_nothing() {
+    let pages = || {
+        vec![
+            (
+                "2026-12-06".to_string(),
+                parse("- met [[Alice]]\n  - about [[Rust]]\n- [[2026-12-05]] was yesterday"),
+            ),
+            ("Rust".to_string(), parse("- a language")),
+            ("Unused".to_string(), parse("")),
+            ("Blank".to_string(), parse("- ")),
+        ]
+    };
+    let mut t = TempDb::new();
+    t.save("Mine", "- untouched");
+
+    let out = t.db.import_graph("logseq", &pages()).unwrap();
+    assert_eq!(out.graph.name, "logseq");
+    // Referenced pages exist; pages without text don't.
+    let names: Vec<String> =
+        t.db.pages(out.graph.id)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+    assert_eq!(names, ["2026-12-05", "2026-12-06", "Alice", "Rust"]);
+    assert_eq!((out.pages, out.blocks), (4, 4));
+    t.db.check_integrity(out.graph.id, None).unwrap();
+
+    // Stored as given, and saving a page as it is shown changes nothing.
+    for (name, blocks) in pages().into_iter().take(3) {
+        let stored = plain(&t.db.load_page(out.graph.id, &name).unwrap().blocks);
+        assert_eq!(stored, blocks);
+        let saved =
+            t.db.save_page(out.graph.id, &name, &parse(&lv_core::render(&stored)), None);
+        assert_eq!(saved.unwrap(), Outcome::default());
+    }
+
+    // The same name again is a second graph. Existing graphs are untouched.
+    assert_eq!(
+        t.db.import_graph("logseq", &pages()).unwrap().graph.name,
+        "logseq (2)"
+    );
+    assert_eq!(t.page_names(), ["Mine"]);
+
+    // A failure part-way leaves nothing behind.
+    let mut bad = pages();
+    bad.push(("a]b".to_string(), parse("- x")));
+    assert!(matches!(
+        t.db.import_graph("bad", &bad),
+        Err(Error::InvalidName)
+    ));
+    bad.pop();
+    bad.push(("Rust".to_string(), parse("- twice")));
+    assert!(matches!(
+        t.db.import_graph("bad", &bad),
+        Err(Error::InvalidName)
+    ));
+    let graphs: Vec<String> = t.db.graphs().unwrap().into_iter().map(|g| g.name).collect();
+    assert_eq!(graphs, ["Personal", "logseq", "logseq (2)"]);
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     Save {

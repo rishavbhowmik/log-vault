@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DbForm, FORM_FIRST_ROW, FORM_PATH_ROW, Screen};
+use crate::backend::graph_name;
 use crate::editor::{Column, DocLine, Editor, Mode, Popup, TEXT_INDENT, char_width, display_width};
 use crate::input::LineInput;
 
@@ -134,6 +135,10 @@ fn database(app: &App, form: &DbForm, frame: &mut Frame) {
             below + 1,
             Span::styled(format!("⚠ {warning}"), Style::new().fg(theme.error)),
         );
+    }
+
+    if let Some(file) = &app.import {
+        put(frame, area, FORM_LEFT, below + 2, import_line(app, file));
     }
 
     let hints = if form.create {
@@ -428,6 +433,19 @@ fn popup(popup: &Popup, frame: &mut Frame, accent: Color, error_color: Color) ->
             None
         }
     }
+}
+
+/// Says what unlocking will do, before it happens.
+fn import_line(app: &App, file: &str) -> Line<'static> {
+    let what = format!(
+        "{} → new graph \"{}\"",
+        home_as_tilde(file),
+        graph_name(file)
+    );
+    Line::from(vec![
+        Span::styled("Import    ", Style::new().fg(app.config.border)),
+        Span::raw(what),
+    ])
 }
 
 /// Shows a path under the home folder as `~/…`.

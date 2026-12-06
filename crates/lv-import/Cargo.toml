@@ -1,0 +1,17 @@
+[package]
+name = "lv-import"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+lv-core = { version = "0.1.0", path = "../lv-core" }
+lv-edn = { version = "0.1.0", path = "../lv-edn" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest = "1.11.0"

@@ -667,3 +667,63 @@ fn quit_works_even_when_saving_fails() {
     );
     assert!(quit, "the second Ctrl-Q must quit");
 }
+
+/// A fixture export, as given to `--import`.
+fn export(name: &str) -> String {
+    format!("{}/../lv-edn/tests/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn import_a_logseq_export_at_start() {
+    let mut h = Harness::start(Harness::new_path());
+    h.app.import = Some(export("sample.edn"));
+    // The screen says what unlocking will do.
+    let screen = h.screen_at(250, 20);
+    assert!(
+        screen.contains("sample.edn → new graph \"sample\""),
+        "{screen}"
+    );
+
+    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+    let editor = h.editor();
+    assert_eq!(editor.graph.name, "sample");
+    assert_eq!(
+        editor.alert.as_deref(),
+        Some("Imported 4 pages, 4 blocks into \"sample\"")
+    );
+    // "Dec 6th, 2026" became today's journal, and its references became pages.
+    h.send(Event::Tick);
+    assert_eq!(h.side(), ["2026-12-06", "2026-12-05", "p1", "p2"]);
+    assert_eq!(
+        h.sections(),
+        ["- abcded g\n- [[p1]] page 1\n- [[p2]] page 2\n- [[2026-12-05]] was yesterday"]
+    );
+    h.open("p1");
+    assert_eq!(h.sections(), ["", "- [[p1]] page 1"]);
+
+    // It is the graph that opens next time, and nothing is imported twice.
+    let mut h = Harness::start(h.path.clone());
+    h.type_text(&format!("{PASSWORD}\n"));
+    assert_eq!(h.editor().graph.name, "sample");
+    assert_eq!(h.editor().graphs.len(), 2);
+}
+
+#[test]
+fn a_file_that_cannot_be_imported_changes_nothing() {
+    for (file, problem) in [
+        ("missing.edn", "missing.edn: no such file"),
+        ("db-human.edn", "This is a Logseq DB-graph export"),
+    ] {
+        let mut h = Harness::start(Harness::new_path());
+        h.app.import = Some(export(file));
+        h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+        let editor = h.editor();
+        let alert = editor.alert.clone().unwrap_or_default();
+        assert!(alert.contains(problem), "{alert}");
+        assert_eq!(editor.graph.name, "Personal");
+        assert_eq!(editor.graphs.len(), 1);
+        // Typing works again.
+        h.type_text("- still here");
+        assert_eq!(h.sections(), ["- still here"]);
+    }
+}

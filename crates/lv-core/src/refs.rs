@@ -67,14 +67,22 @@ pub fn extract_refs(content: &str) -> BTreeSet<String> {
 /// Replaces every reference to `old` with `[[new]]`. `None` if nothing changed.
 #[must_use]
 pub fn rewrite_refs(content: &str, old: &str, new: &str) -> Option<String> {
-    let mut out = String::with_capacity(content.len());
+    map_refs(content, |name| (name == old).then(|| new.to_string()))
+}
+
+/// Replaces each reference for which `rename` gives a new name with
+/// `[[that name]]`. `None` if nothing changed.
+pub fn map_refs(content: &str, mut rename: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    let mut out = String::new();
     let mut last = 0;
-    for span in ref_spans(content).into_iter().filter(|s| s.name == old) {
-        out.push_str(&content[last..span.range.start]);
-        out.push_str("[[");
-        out.push_str(new);
-        out.push_str("]]");
-        last = span.range.end;
+    for span in ref_spans(content) {
+        if let Some(new) = rename(&span.name) {
+            out.push_str(&content[last..span.range.start]);
+            out.push_str("[[");
+            out.push_str(&new);
+            out.push_str("]]");
+            last = span.range.end;
+        }
     }
     if last == 0 {
         return None;

@@ -2,11 +2,14 @@
 //! sends an [`Effect`], and gets exactly one [`Reply`] back, in order.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lv_core::{Block, is_journal_name, parse, render};
 use lv_store::{Db, Error, GraphInfo, Id, PageInfo, PageView};
 use zeroize::Zeroizing;
+
+/// The spinner's words while an import runs.
+pub const IMPORTING: &str = "Importing…";
 
 pub enum Effect {
     OpenDb {
@@ -55,6 +58,11 @@ pub enum Effect {
         new: String,
         merge: bool,
     },
+    /// Import an export file into a new graph, and open that graph.
+    Import {
+        path: String,
+        leave: String,
+    },
     Quit {
         leave: Option<String>,
     },
@@ -74,6 +82,7 @@ impl Effect {
             Self::OpenGraph { .. } => "Opening graph…",
             Self::CreateGraph { .. } => "Creating graph…",
             Self::Rename { .. } => "Renaming…",
+            Self::Import { .. } => IMPORTING,
         }
     }
 }
@@ -125,6 +134,8 @@ pub struct Session {
     pub graphs: Vec<GraphInfo>,
     pub lists: Lists,
     pub page: PageData,
+    /// Something to tell the user once the graph is open.
+    pub notice: Option<String>,
 }
 
 #[derive(Debug)]
@@ -279,6 +290,7 @@ impl Backend {
                     removed: None,
                 })
             }
+            Effect::Import { path, leave } => self.import(&path, &leave),
             Effect::Quit { leave } => {
                 if let (Some(leave), Some(db)) = (leave, self.db.as_mut()) {
                     db.leave_page(self.graph, &leave)?;
@@ -327,7 +339,46 @@ impl Backend {
             graphs,
             lists,
             page,
+            notice: None,
         }))))
+    }
+
+    /// Reads an export file into a new graph and opens it. On any error
+    /// nothing is written and the open graph stays open.
+    fn import(&mut self, path: &str, leave: &str) -> lv_store::Result<Reply> {
+        let imported = match read_export(path)
+            .and_then(|text| lv_import::logseq::read(&text).map_err(|error| error.to_string()))
+        {
+            Ok(imported) => imported,
+            Err(message) => return Ok(Reply::Error(message)),
+        };
+        let pages: Vec<(String, Vec<Block>)> = imported
+            .pages
+            .into_iter()
+            .map(|page| (page.name, page.blocks))
+            .collect();
+        let graph = self.graph;
+        let db = self.db()?;
+        let out = db.import_graph(&graph_name(path), &pages)?;
+        db.leave_page(graph, leave)?;
+        db.set_last_graph(out.graph.id)?;
+        self.graph = out.graph.id;
+
+        let skipped = match imported.skipped {
+            0 => String::new(),
+            n => format!(", {} skipped (no name)", counted(n, "page")),
+        };
+        let notice = format!(
+            "Imported {}, {} into \"{}\"{skipped}",
+            counted(out.pages, "page"),
+            counted(out.blocks, "block"),
+            out.graph.name
+        );
+        let mut reply = self.session()?;
+        if let Reply::Session(Ok(session)) = &mut reply {
+            session.notice = Some(notice);
+        }
+        Ok(reply)
     }
 
     fn saved(&mut self, out: lv_store::Outcome) -> lv_store::Result<Reply> {
@@ -395,6 +446,53 @@ impl Backend {
         }
         Ok(data)
     }
+}
+
+/// The text of an export file, or why it can't be read, in words for the user.
+///
+/// # Errors
+/// The file is missing, unreadable, or not text.
+pub fn read_export(path: &str) -> Result<String, String> {
+    let bytes = std::fs::read(expand(path)).map_err(|error| {
+        let reason = match error.kind() {
+            std::io::ErrorKind::NotFound => "no such file".to_string(),
+            std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+            _ => error.to_string(),
+        };
+        let mut message = format!("Can't read {path}: {reason}");
+        if error.kind() == std::io::ErrorKind::PermissionDenied && cfg!(target_os = "macos") {
+            message += ". macOS blocks terminal apps from Downloads, Desktop and Documents. \
+                Move the file, or allow your terminal in System Settings → Privacy & Security \
+                → Files and Folders.";
+        }
+        message
+    })?;
+    String::from_utf8(bytes).map_err(|_| format!("Can't read {path}: not a text file"))
+}
+
+/// The graph an export file is imported into: the file's name without `.edn`.
+#[must_use]
+pub fn graph_name(path: &str) -> String {
+    let stem = Path::new(path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy());
+    match stem.as_deref().map(str::trim) {
+        Some(stem) if !stem.is_empty() => stem.to_string(),
+        _ => "Imported".to_string(),
+    }
+}
+
+/// `1 page`, `4,210 pages`.
+fn counted(count: usize, what: &str) -> String {
+    let digits = count.to_string();
+    let mut number = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            number.push(',');
+        }
+        number.push(digit);
+    }
+    format!("{number} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 /// Expands a leading `~/` to the home folder.

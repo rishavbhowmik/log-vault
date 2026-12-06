@@ -5,6 +5,7 @@
 //! - input: reads keys and mouse from the terminal
 //! - worker: runs database work, one effect at a time, in order
 
+use std::ffi::OsString;
 use std::io::stdout;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, eyre};
 use log_vault::app::{App, Event};
-use log_vault::backend::{Backend, Effect};
+use log_vault::backend::{Backend, Effect, read_export};
 use log_vault::config::Config;
 use log_vault::ui;
 use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
@@ -24,8 +25,17 @@ const TICK: Duration = Duration::from_millis(100);
 fn main() -> Result<()> {
     color_eyre::install()?;
     let (config, warning) = Config::load();
-    let path = if let Some(path) = std::env::args_os().nth(1) {
-        PathBuf::from(path)
+    let Some((import, database)) = arguments(std::env::args_os().skip(1)) else {
+        eprintln!("Usage: log-vault [--import <file.edn>] [<database>]");
+        std::process::exit(2);
+    };
+    // Don't ask for the password if the file can't be read anyway.
+    if let Some(Err(problem)) = import.as_deref().map(read_export) {
+        eprintln!("{problem}");
+        std::process::exit(1);
+    }
+    let path = if let Some(path) = database {
+        path
     } else {
         let path = Config::default_database()
             .ok_or_else(|| eyre!("can't find your home folder (HOME is not set)"))?;
@@ -37,13 +47,14 @@ fn main() -> Result<()> {
     };
     let exists = path.exists();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let app = App::new(
+    let mut app = App::new(
         config,
         warning,
         today.clone(),
         path.to_string_lossy().into_owned(),
         exists,
     );
+    app.import = import;
 
     let terminal = ratatui::init();
     execute!(stdout(), EnableMouseCapture)?;
@@ -61,7 +72,24 @@ fn main() -> Result<()> {
     result
 }
 
-/// Creates the folder (and its parents) if missing. Only you can open it.
+/// The export file to import and the database file, as given on the command
+/// line. `None` if the arguments make no sense.
+fn arguments(
+    mut args: impl Iterator<Item = OsString>,
+) -> Option<(Option<String>, Option<PathBuf>)> {
+    let (mut import, mut database) = (None, None);
+    while let Some(arg) = args.next() {
+        if arg == "--import" && import.is_none() {
+            import = Some(args.next()?.to_string_lossy().into_owned());
+        } else if database.is_none() && !arg.to_string_lossy().starts_with('-') {
+            database = Some(PathBuf::from(arg));
+        } else {
+            return None;
+        }
+    }
+    Some((import, database))
+}
+
 fn run(mut terminal: ratatui::DefaultTerminal, mut app: App, today: String) -> Result<()> {
     let (events_tx, events) = mpsc::channel::<Event>();
     let (effects, effects_rx) = mpsc::channel::<Effect>();

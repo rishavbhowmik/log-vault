@@ -98,6 +98,16 @@ pub struct Outcome {
     pub removed: Vec<PageInfo>,
 }
 
+/// What an import stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportOutcome {
+    /// The new graph.
+    pub graph: GraphInfo,
+    /// Pages in it, including those that exist only because they are referenced.
+    pub pages: usize,
+    pub blocks: usize,
+}
+
 pub struct Db {
     conn: Connection,
 }

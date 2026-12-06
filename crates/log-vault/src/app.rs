@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::backend::{Effect, Reply};
+use crate::backend::{Effect, IMPORTING, Reply};
 use crate::config::Config;
 use crate::editor::Editor;
 use crate::input::LineInput;
@@ -129,6 +129,8 @@ pub struct App {
     pub ticks: usize,
     /// A message to show once at start (e.g. a broken config file).
     pub warning: Option<String>,
+    /// An export file to import once the database is open (`--import`).
+    pub import: Option<String>,
     /// Set when the app should exit.
     pub quit: bool,
     quitting: bool,
@@ -156,6 +158,7 @@ impl App {
             busy: VecDeque::new(),
             ticks: 0,
             warning,
+            import: None,
             quit: false,
             quitting: false,
             quit_unsaved: false,
@@ -177,11 +180,17 @@ impl App {
                 self.key(key, &mut fx);
             }
             Event::Mouse(mouse) if !self.quitting => self.mouse(mouse, &mut fx),
-            Event::Reply(reply) => self.reply(reply),
+            Event::Reply(reply) => self.reply(reply, &mut fx),
             Event::Key(_) | Event::Mouse(_) => {}
         }
         self.busy.extend(fx.iter().map(Effect::label));
         fx
+    }
+
+    /// While an import runs, input waits, so nothing typed lands in the
+    /// wrong graph.
+    fn importing(&self) -> bool {
+        self.busy.contains(&IMPORTING)
     }
 
     fn key(&mut self, key: KeyEvent, fx: &mut Vec<Effect>) {
@@ -201,6 +210,9 @@ impl App {
             }
             return;
         }
+        if self.importing() {
+            return;
+        }
         match &mut self.screen {
             // The form ignores input while the database is being opened.
             Screen::Database(form) if self.busy.is_empty() => fx.extend(form.key(key)),
@@ -210,6 +222,9 @@ impl App {
     }
 
     fn mouse(&mut self, mouse: MouseEvent, fx: &mut Vec<Effect>) {
+        if self.importing() {
+            return;
+        }
         match &mut self.screen {
             Screen::Database(form) => {
                 let field = usize::from(mouse.row.saturating_sub(FORM_FIRST_ROW));
@@ -226,19 +241,27 @@ impl App {
         }
     }
 
-    fn reply(&mut self, reply: Reply) {
+    fn reply(&mut self, reply: Reply, fx: &mut Vec<Effect>) {
         self.busy.pop_front();
         match (reply, &mut self.screen) {
             // Only quit if nothing went wrong on the way (see the error arm below).
             (Reply::Bye, _) => self.quit = self.quitting,
-            (Reply::Session(Ok(session)), _) => {
+            (Reply::Session(Ok(mut session)), _) => {
+                let notice = session.notice.take();
                 let mut editor = Editor::new(
                     *session,
                     self.today.clone(),
                     self.config.editor_width_percent,
                 );
-                if let Some(warning) = self.warning.take() {
-                    editor.set_alert(warning);
+                if let Some(message) = self.warning.take().or(notice) {
+                    editor.set_alert(message);
+                }
+                // The database is open: now run the import asked for at start.
+                if let Some(path) = self.import.take() {
+                    fx.push(Effect::Import {
+                        path,
+                        leave: editor.page.clone(),
+                    });
                 }
                 self.screen = Screen::Editor(Box::new(editor));
             }

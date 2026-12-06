@@ -255,6 +255,53 @@ How this is checked:
 
 ---
 
+## Import: bringing a Logseq graph in
+
+`log-vault --import <file.edn>` reads a Logseq export into a **new graph**. Only Logseq's file-graph *Export graph → EDN* is read for now (a file that starts `{:version 1 :blocks …}`). More formats can be added later: each one only needs a reader.
+
+### Three steps, three crates
+```
+file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name + blocks) ──lv-store──▶ new graph
+```
+- **`lv-edn`** reads EDN, the data format Logseq exports. It is our own reader with no dependencies. It keeps `#uuid "…"` and `#inst "…"` as written without checking them: an import never uses them, so checking could only make an import fail for nothing. Nesting is limited to 1,024 levels, and the reader is a loop, not recursion, so a hostile file gives an error, not a crash.
+- **`lv-import`** turns Logseq's shape into the *common shape*: a list of pages, each a name and blocks, exactly as the editor would store them. It is pure: text in, pages out.
+- **`lv-store`** writes the common shape. It knows nothing about Logseq.
+
+### What becomes what
+| In Logseq | In log-vault | Why |
+|---|---|---|
+| Journal `Dec 6th, 2026` (or any Logseq date format) | Journal `2026-12-06` | Journals here are always named by the date. |
+| `[[Dec 5th, 2026]]` | `[[2026-12-05]]` | References follow the page. |
+| Pages `Rust` and `rust`, `[[RUST]]` | One page, named as first written in the file; every reference rewritten to it | Logseq ignores case in names; log-vault doesn't. |
+| Pages `Notes` and `notes` | One page: the first one's blocks, then the second's | Same reason. |
+| A block's properties, exported as `{:owner #{"Rishav"} :year "2026"}` | Lines `owner:: [[Rishav]]` and `year:: 2026` at the end of the block | Logseq exports properties apart from the text. They are written back as text so nothing is lost. Values exported as a set were page references in Logseq, so they are here too. Logseq's own `id` and `collapsed` are left out. |
+| Page properties | A first block holding those lines | |
+| `TODO`, `SCHEDULED:`, `#tag`, `((block ref))` | The same text | log-vault doesn't understand these yet. Kept as text, nothing is lost. |
+| Empty blocks without children | Dropped | Logseq leaves many behind. |
+| Page name with `[` `]` | `(` `)` | Names can't contain brackets here. |
+| A page referenced but never written | Exists while something references it | The normal page rule. |
+
+`[[…]]` inside code is never touched, as everywhere else.
+
+### How journals are found
+The export doesn't say which date format Logseq was set to. So every name (pages and references) is tried against each of Logseq's 27 journal title formats. A name matches a format only if it is a real date **and** printing that date in the format gives the name back, so `Dec 6th` (no year) or `Mon, 06-12-2026` (it was a Sunday) are not journals.
+
+The **one** format with the most matching names wins, and only names in that format become journals. One format per file, because `03-04-2026` could be March 4 or April 3: if the file also has `13-04-2026`, it must be day-month. A tie goes to the format Logseq itself tries first. Names already in `YYYY-MM-DD` are journals anyway.
+
+Month and day names are English only; journals titled in another language import as normal pages.
+
+### Why imported text goes through the editor's format
+Logseq allows a block's text to contain a line starting with `- `. In log-vault's text form that line starts a new block. If the import stored Logseq's blocks as they are, such a block would silently split the first time you edited the page. So each page is turned into text and parsed back before it is stored. What is stored is exactly what the editor would store, and **opening and saving an imported page changes nothing**.
+
+### Why a new graph, in one transaction
+- Import never writes into an existing graph, so it can't damage anything, and importing twice just gives `name` and `name (2)`. The graph is named after the file.
+- The whole import is one transaction, like every write. If anything fails, the database is exactly as before.
+- The export file is plaintext on disk before we ever see it. The import reads it and writes nothing else outside the database. Delete the export file afterwards.
+
+DB-graph exports (the newer, database-based Logseq) have another shape and are refused with a message.
+
+---
+
 ## EDIT and NAV
 
 - **EDIT:** typing goes into the box with the cursor.

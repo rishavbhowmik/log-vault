@@ -23,6 +23,19 @@ Wrong password: the error shows, the password is cleared. Type it again.
 
 A different file: `log-vault <path>`. Its folder must exist.
 
+## Import from Logseq
+1. In Logseq: `…` menu → *Export graph* → **EDN**. You get one `.edn` file.
+2. Run `log-vault --import <file.edn>`. The screen shows what will be imported, e.g. `Import  ~/notes.edn → new graph "notes"`.
+3. Type your password, `Enter`. The spinner shows "Importing…", then the new graph opens and the status bar says e.g. `Imported 312 pages, 4,210 blocks into "notes"`.
+
+- The import always goes into a **new graph** named after the file (`notes (2)` if taken). Your other graphs are not touched.
+- Logseq journals (`Dec 6th, 2026`) become log-vault journals (`2026-12-06`), and references to them follow.
+- If the import fails, nothing is written. The message says why.
+- The `.edn` file is not encrypted. Delete it when you are done.
+- A database at another place: `log-vault --import <file.edn> <path>`.
+
+Only exports from Logseq file graphs work for now. What exactly is converted: `docs/concepts.md`, *Import*.
+
 ## Editor
 Left: journals, one row per day, newest first (days with nothing written are dim). Middle: the open page. Right: all other pages, A→Z. Bottom: mode, keys, what is running in the background, and the graph you are in.
 
@@ -116,4 +129,8 @@ A mistake in the file: defaults are used and a one-line warning is shown.
 | `Wrong password, or not a log-vault database` | The file can't be decrypted with that password. |
 | `That folder doesn't exist` | Only with `log-vault <path>`: create the folder first. |
 | `Couldn't save: … Ctrl-Q again quits without saving` | Saving failed while quitting. Press `Ctrl-Q` again to leave anyway (the unsaved text is lost), or any other key to stay. |
+| `Can't read <file>: …` | The import file is missing or can't be opened. On macOS, terminal apps may be blocked from Downloads, Desktop and Documents: move the file, or allow your terminal in System Settings → Privacy & Security → Files and Folders. |
+| `Not EDN: line 3, column 7: …` | The import file is damaged or isn't an EDN file. |
+| `This is a Logseq DB-graph export…` | The export comes from a database-based Logseq graph. Not supported yet. |
+| `Not a Logseq EDN export` | It is EDN, but not Logseq's *Export graph → EDN* file. |
 | `the background worker stopped` (app exits) | An internal error. Your last saved text is safe in the database. |

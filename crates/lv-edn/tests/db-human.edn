@@ -1,0 +1,111 @@
+{:properties
+ {:user.property/priority
+  {:db/cardinality :db.cardinality/one,
+   :logseq.property/type :number,
+   :block/title "priority",
+   :block/created-at 1796570475543,
+   :block/updated-at 1796570475543}},
+ :classes
+ {:user.class/topic
+  {:block/title "topic",
+   :block/created-at 1796570475543,
+   :block/updated-at 1796570475543}},
+ :pages-and-blocks
+ [{:page
+   {:block/created-at 1796570475201,
+    :block/updated-at 1796570475201,
+    :build/properties
+    {:logseq.property/built-in? true, :logseq.property/hide? true},
+    :block/title "$$$favorites"},
+   :blocks []}
+  {:page
+   {:block/created-at 1796570475201,
+    :block/updated-at 1796570475201,
+    :build/properties
+    {:logseq.property/built-in? true, :logseq.property/hide? true},
+    :block/title "$$$views"},
+   :blocks []}
+  {:page
+   {:block/created-at 1796570475545,
+    :block/updated-at 1796570475545,
+    :build/journal 20261206},
+   :blocks
+   [{:block/title "Journal block",
+     :block/created-at 1796570475545,
+     :block/updated-at 1796570475545}]}
+  {:page
+   {:block/created-at 1796570475202,
+    :block/updated-at 1796570475202,
+    :build/properties {:logseq.property/built-in? true},
+    :block/title "Contents"},
+   :blocks []}
+  {:page
+   {:block/created-at 1796515200000,
+    :block/updated-at 1796515200000,
+    :block/title "Example"},
+   :blocks
+   [{:block/title "First block",
+     :block/uuid #uuid "00000000-0000-4000-8000-000000000002",
+     :build/keep-uuid? true,
+     :block/created-at 1796515200000,
+     :block/updated-at 1796515200000,
+     :build/tags #{:user.class/topic},
+     :build/properties {:user.property/priority 3},
+     :build/children
+     [{:block/title "Child block",
+       :block/created-at 1796570475545,
+       :block/updated-at 1796570475545}]}
+    {:block/title "Ref [[00000000-0000-4000-8000-000000000002]]",
+     :block/created-at 1796515200000,
+     :block/updated-at 1796515200000}]}
+  {:page
+   {:block/created-at 1796570475201,
+    :block/updated-at 1796570475201,
+    :build/properties {:logseq.property/built-in? true},
+    :block/title "Library"},
+   :blocks []}
+  {:page
+   {:block/created-at 1796570475202,
+    :block/updated-at 1796570475202,
+    :build/properties
+    {:logseq.property/built-in? true, :logseq.property/hide? true},
+    :block/title "Quick add"},
+   :blocks []}
+  {:page
+   {:block/created-at 1796570475201,
+    :block/updated-at 1796570475201,
+    :build/properties
+    {:logseq.property/built-in? true, :logseq.property/hide? true},
+    :block/title "Recycle"},
+   :blocks []}],
+ :logseq.db.sqlite.export/schema-version {:major 65, :minor 39},
+ :logseq.db.sqlite.export/graph-files
+ [{:file/path "logseq/config.edn",
+   :file/content "{}",
+   :file/created-at #inst "2026-12-06T15:21:15.178-00:00",
+   :file/last-modified-at #inst "2026-12-06T15:21:15.178-00:00"}
+  {:file/path "logseq/custom.css",
+   :file/content "",
+   :file/created-at #inst "2026-12-06T15:21:15.178-00:00",
+   :file/last-modified-at #inst "2026-12-06T15:21:15.178-00:00"}
+  {:file/path "logseq/custom.js",
+   :file/content "",
+   :file/created-at #inst "2026-12-06T15:21:15.178-00:00",
+   :file/last-modified-at #inst "2026-12-06T15:21:15.178-00:00"}
+  {:file/path "logseq/publish.css",
+   :file/content "",
+   :file/created-at #inst "2026-12-06T15:21:15.178-00:00",
+   :file/last-modified-at #inst "2026-12-06T15:21:15.178-00:00"}
+  {:file/path "logseq/publish.js",
+   :file/content "",
+   :file/created-at #inst "2026-12-06T15:21:15.179-00:00",
+   :file/last-modified-at #inst "2026-12-06T15:21:15.179-00:00"}],
+ :logseq.db.sqlite.export/kv-values
+ [{:db/ident :logseq.kv/db-type, :kv/value "db"}
+  {:db/ident :logseq.kv/graph-initial-schema-version,
+   :kv/value {:major 65, :minor 39}}
+  {:db/ident :logseq.kv/graph-created-at, :kv/value 1796570475178}
+  {:db/ident :logseq.kv/local-graph-uuid,
+   :kv/value #uuid "00000000-d9ec-4717-bb2b-7bbdb2a3be65"}],
+ :logseq.db.sqlite.export/property-history #{},
+ :logseq.db.sqlite.export/export-type :graph-human}
