@@ -1,6 +1,6 @@
 # log-vault
 
-Encrypted terminal journal, inspired by Logseq.
+Encrypted terminal journal, inspired by Logseq. Everything lives in one encrypted SQLite file, and you can import a Logseq file-graph export.
 
 ```sh
 cargo run -p log-vault   # Ctrl-Q quits
