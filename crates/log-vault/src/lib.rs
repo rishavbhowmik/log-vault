@@ -1,0 +1,13 @@
+//! The log-vault terminal app.
+//!
+//! - [`app`]: all UI state. `App::update(event)` changes it and returns
+//!   [`backend::Effect`]s. No terminal and no I/O in there.
+//! - [`backend`]: runs effects against the database, on a worker thread.
+//! - [`ui`]: draws the state.
+
+pub mod app;
+pub mod backend;
+pub mod config;
+pub mod editor;
+pub mod input;
+pub mod ui;

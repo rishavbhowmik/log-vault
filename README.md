@@ -4,7 +4,9 @@ Encrypted terminal journal, inspired by Logseq.
 
 ```sh
 cargo run -p log-vault   # Ctrl-Q quits
+cargo test
 ```
 
-Docs: `docs/concepts.md`, `docs/architecture.md`, `docs/manual.md`
-Write features in: `docs/specs/`
+Your journal lives in `~/.local/share/log-vault/log-vault.db`. First start: choose a password. After that: type it.
+
+Docs: `docs/manual.md`, `docs/concepts.md`, `docs/architecture.md` · Specs: `docs/specs/`

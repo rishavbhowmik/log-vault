@@ -19,20 +19,18 @@ Correctness comes first: the data must never drift or leave zombie rows (see *Da
 
 ## Flow
 ```
- log-vault ──▶ Open database ──Ctrl-N──▶ Create database
-                    │                          │
-                    ▼                          ▼
-             Editor: last graph used    Editor: first graph
+ log-vault ──▶ file exists? ──yes──▶ Open database ───▶ Editor: last graph used
+                    │
+                    no
+                    ▼
+              Create database ───▶ Editor: first graph
 ```
+- **One default file**, never typed in the TUI: `$XDG_DATA_HOME/log-vault/log-vault.db`, or `~/.local/share/log-vault/log-vault.db`. Its folder is created on start (owner-only). Not in Downloads, Desktop or Documents, which macOS blocks for terminal apps.
+- The database screens always **show the file**, so you know where your journal is.
+- Which screen you get depends only on whether the file exists. There is no switching between them.
+- `log-vault <path>` uses another file. Its folder must exist.
 - No graph picker on start: the editor opens the **last graph used**. That is stored inside the encrypted database.
-- Switch graphs from the editor's side panel (`←`, see *NAV mode*).
-- Nothing is stored outside the database, so the location is not remembered. Pass it as an argument to skip typing it.
-
-```
-log-vault              → Open database, empty location
-log-vault <path>       → file exists:  Open database, location filled in
-                         file missing: Create database, location filled in
-```
+- Switch graphs from the editor (`g` in NAV, see *Modes*).
 
 ## Screen: Open database
 ```
@@ -40,17 +38,17 @@ log-vault <path>       → file exists:  Open database, location filled in
 │                                              │
 │   Open database                              │
 │                                              │
-│   Location  [ ~/journal.db                 ] │
+│   Database  ~/.local/share/log-vault/log-v…  │
+│                                              │
 │   Password  [ ••••••••                     ] │
 │                                              │
 │   ✗ Wrong password                           │
 │                                              │
-│ Enter open · Tab next · ^N new · ^Q quit     │
+│ Enter open · ^Q quit                         │
 └──────────────────────────────────────────────┘
 ```
 - `Enter` unlocks → editor on the last graph used, today's journal.
-- Wrong password or not a log-vault database → error, password cleared, focus on password.
-- `Ctrl-N` → Create database.
+- Wrong password or not a log-vault database → error `Wrong password, or not a log-vault database` (an encrypted file can't tell the two apart), password cleared.
 
 ## Screen: Create database
 ```
@@ -58,14 +56,15 @@ log-vault <path>       → file exists:  Open database, location filled in
 │                                              │
 │   Create database                            │
 │                                              │
-│   Location  [ ~/journal.db                 ] │
+│   Database  ~/.local/share/log-vault/log-v…  │
+│   New file. Your password can't be recovered.│
 │   Password  [ ••••••••                     ] │
 │   Confirm   [ ••••••••                     ] │
 │   Graph     [ Personal                     ] │
 │                                              │
 │   ✗ Password must be at least 8 characters   │
 │                                              │
-│ Enter create · Tab next · ^O open · ^Q quit  │
+│ Enter create · Tab next · ^Q quit            │
 └──────────────────────────────────────────────┘
 ```
 Creates the database with its first graph → editor on today's journal.
@@ -73,50 +72,50 @@ Errors (nothing is created):
 - any field empty
 - password shorter than 8 characters
 - passwords don't match
-- a file already exists at the location (never overwrite)
-- the folder doesn't exist
+- the folder doesn't exist (only possible with `log-vault <path>`)
 
-`Ctrl-O` → Open database.
+Both database screens: `Tab` / `Shift-Tab` (or `↓` / `↑`) move between fields. Passwords masked.
 
-Both database screens: `Tab` / `Shift-Tab` move between fields. Single-line `tui-textarea` fields. Passwords masked.
+Form fields (here, and the rename and new-graph fields) are a small single-line input of our own, not `tui-textarea`: a text editor keeps undo copies of what was typed, and a password must be wipeable from memory. After any failed attempt the password fields are cleared.
 
 ---
 
 ## Screen: Editor
 ```
-┌ Personal ──────┬ 2026-12-06 ───────────────────────────┐
-│ Journals       │ - Morning                             │
-│▶ 2026-12-06    │   - coffee with [[Alice]]             │
-│  2026-12-05    │   - read [[Rust book]]█               │
-│  2026-12-01    │ - call mom                            │
-│ Pages          │                                       │
-│  Alice         │ Linked references                     │
-│  Rust book     │ (none)                                │
-├────────────────┴───────────────────────────────────────┤
-│ EDIT · ^B navigate · ^F full screen         ⠋ Saving…  │
-└────────────────────────────────────────────────────────┘
+┌ Journals ────┐┌ 2026-12-06 ─────────────────────────┐┌ Pages ───────┐
+│▶ 2026-12-06  ││ - Morning                           ││  Alice       │
+│  2026-12-05  ││   - coffee with [[Alice]]           ││  Rust book   │
+│  2026-12-01  ││   - read [[Rust book]]█             ││              │
+│              ││ - call mom                          ││              │
+│              │└─────────────────────────────────────┘│              │
+│              │ Linked references                     │              │
+│              │ (none)                                │              │
+└──────────────┘                                       └──────────────┘
+ EDIT · Esc navigate · ^F full screen           ⠋ Saving…
 ```
-- **Side panel (1/3):** titled with the graph name.
-  - *Journals*: dates with content, newest first. Today is always on top, even if empty.
-  - *Pages*: all non-journal pages, A→Z.
-- **Page area (2/3):** the open page.
-  - Its own blocks, in a multi-line `tui-textarea`.
-  - Below them, *Linked references*.
-- **Status bar:** mode, key hints, background work, short alerts.
+- **Left list: Journals.** One row per day, newest first, going back without end. The top row is today (or a later journal, if one is stored). Days with nothing stored are dim.
+- **Right list: Pages.** All non-journal pages, A→Z.
+- **The lists load only the rows in view.** The UI tells the worker which days and how many rows are on screen; the worker answers with the stored journals among those days and that window of page names (plus the total). Never the whole graph. Every journal and page is still reachable with the arrow keys.
+- **Page area (middle, 2/3):** the open page, as a stack of separate editors, each in its own box:
+  - first the page's own blocks, in a box titled with the page name;
+  - then *Linked references*: one box per linked block, titled with its source page.
+  - Each box is a multi-line `tui-textarea` (typing, undo, selection). The drawing is ours, so all boxes scroll together as one document. The box being edited has the accent color.
+- **Status bar:** mode, key hints, then background work or a short alert. When there is neither, the graph name.
 
 Every page has the same layout, journals included:
 ```
-┌ Personal ──────┬ Alice ────────────────────────────────┐
-│ Journals       │ - met at RustConf                     │
-│  2026-12-06    │                                       │
-│  2026-12-05    │ Linked references                     │
-│ Pages          │ 2026-12-06                            │
-│▶ Alice         │   - coffee with [[Alice]]█            │
-│  Rust book     │ 2026-12-01                            │
-│                │   - lunch with [[Alice]] and Bob      │
-├────────────────┴───────────────────────────────────────┤
-│ EDIT · ^B navigate · ^F full screen                    │
-└────────────────────────────────────────────────────────┘
+┌ Journals ────┐┌ Alice ──────────────────────────────┐┌ Pages ───────┐
+│  2026-12-06  ││ - met at RustConf                   ││▶ Alice       │
+│  2026-12-05  │└─────────────────────────────────────┘│  Rust book   │
+│  2026-12-01  │ Linked references                     │              │
+│              │┌ 2026-12-06 ─────────────────────────┐│              │
+│              ││ - coffee with [[Alice]]█            ││              │
+│              │└─────────────────────────────────────┘│              │
+│              │┌ 2026-12-01 ─────────────────────────┐│              │
+│              ││ - lunch with [[Alice]] and Bob      ││              │
+│              │└─────────────────────────────────────┘│              │
+└──────────────┘                                       └──────────────┘
+ EDIT · Esc navigate · ^F full screen                        Personal
 ```
 
 ### Linked references
@@ -124,7 +123,9 @@ Every page has the same layout, journals included:
 - If a block and one of its descendants both reference the page, only the top one is listed (the descendant is shown inside it).
 - Blocks of the page itself are not listed.
 - **Each listed block is editable in place.** The edit is saved into the source block (e.g. in the journal), not into this page. Only that block and its children are written.
-- `↓` on the last line of one section moves into the next. `↑` on the first line moves back. It reads like one document.
+- Each one is its own editor, in its own box. `↓` on the last line of a box moves into the next box. `↑` on the first line moves back.
+- A linked reference stays listed while you are on the page, even if you edit the `[[reference]]` out of it.
+- Emptying a linked reference deletes its block from the source page, but only once the cursor leaves it (so you can clear a block and retype it).
 
 ### Block text format
 ```
@@ -147,27 +148,35 @@ Every page has the same layout, journals included:
 - `Ctrl-O` → back to the previous page (history).
 
 ### Modes
-**EDIT** (default): typing goes to the page area.
+`Esc` is the only mode key: it switches between EDIT and NAV.
 
-**NAV** (`Ctrl-B` from EDIT):
+**EDIT** (default): typing goes to the box that has the cursor.
+
+**NAV** (`Esc` from EDIT): the arrow keys take you anywhere.
 ```
-│ NAV · ↑↓ select · → or Esc edit · ← graphs · r rename  │
+ NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · r rename · g graphs
 ```
-- `↑` / `↓` move through the side panel and skip headings. The page area previews the selection.
-- `→` or `Esc` → back to EDIT on the selected page.
-- `r` on a page → rename (not on journals).
-- `←` → the side panel shows the graphs list:
+- Entering NAV saves first, so the lists are up to date.
+- The screen is three columns: Journals, the page area, Pages. One has the focus (accent color). NAV starts in the page area. `←` / `→` move the focus to the next column.
+- `↑` / `↓` move inside the focused column:
+  - **Journals:** to the day after / before the open journal, whether or not anything is stored for it. That is how a journal is made on a past date: go to the day, `Enter`, write. A day left empty is not stored (data rule 1). If the open page is not a journal, the first press opens the top day in view.
+  - **Pages:** to the page above / below the open one, A→Z. It stops at both ends. If the open page is not in the list, `↓` opens the next one in A→Z order.
+  - **Page area:** to the box above / below (the page's own blocks, then each linked reference). The selected box has the accent color.
+- In the lists the page opens as you move (the previous one is left). `PageUp` / `PageDown` move a screenful.
+- `Enter` or `Esc` → back to EDIT, in the selected page and box.
+- `r` → rename the open page (not journals).
+- `g` → the left list shows the graphs (it takes the room of both lists):
 ```
-┌ Graphs ────────┬ …
+┌ Graphs ────────┐
 │▶ Personal      │
 │  Work          │
 │  + New graph   │
 ```
-  - `↑` / `↓` select, `→` / `Enter` opens that graph on today's journal. That graph becomes the "last graph used".
-  - On *+ New graph* → an inline name field. Errors: empty, or name already used.
-  - Arrow keys are the navigation keys on purpose: more NAV actions will come later.
+  - `↑` / `↓` select, `Enter` opens that graph on today's journal. That graph becomes the "last graph used".
+  - On *+ New graph* → an inline name field. `Enter` creates and opens it, `Esc` cancels. Errors: empty, or name already used.
+  - `Esc` → back to NAV.
 
-**Full screen:** `Ctrl-F` toggles full screen for the focused section (page area in EDIT, side panel in NAV).
+**Full screen:** `Ctrl-F` toggles full screen for what has the focus (page area in EDIT, the focused column in NAV).
 
 ### Rename (and merge)
 ```
@@ -213,7 +222,7 @@ Room for later, **not built now**: stable `id`s allow `((block refs))`, FTS5 can
 
 ### Block identity: what is and isn't guaranteed
 - **Linked references: exact.** Each one is its own editor bound to a block `id`, so there's no guessing.
-- **Page editor: best effort.** The page is one `tui-textarea`, so it only knows text, not block ids. On save, the new text is parsed into blocks and diffed against the last saved blocks:
+- **Page editor: best effort.** The page's own blocks are one `tui-textarea`, so it only knows text, not block ids. On save, the new text is parsed into blocks and diffed against the last saved blocks:
   - unchanged blocks keep their `id`
   - an edited block keeps its `id` when the diff pairs it one-to-one with an old block
   - otherwise it's a new block with a new `id`. Cut-and-paste moves get new `id`s.
@@ -231,7 +240,7 @@ Room for later, **not built now**: stable `id`s allow `((block refs))`, FTS5 can
    - Silent if the page was created during the current visit to the page being edited (e.g. typing `[[Ali` → `[[Alice]]` briefly creates and removes `Ali`).
    - Journals are removed silently.
 3. **The open page is never removed while it is open.** Rule 1 is checked for it when you leave it.
-4. **Pages are only created by references.** A page appears the moment a saved block contains `[[name]]`.
+4. **Pages are created by references.** A page appears the moment a saved block contains `[[name]]`. The only other way is writing into the page that is open (that is how a journal starts, today's or a past day's).
 5. **The index always equals the text.** The reference index must be exactly what re-parsing every block would give.
 6. **No orphans.** Every block belongs to an existing page. A block's parent is in the same page. Every reference points to an existing block and page. Every page belongs to an existing graph. Nothing crosses graphs.
 7. **Every write is one transaction.** Block changes and their index updates go together. A crash leaves the old state or the new state, never half.
@@ -247,7 +256,7 @@ Room for later, **not built now**: stable `id`s allow `((block refs))`, FTS5 can
 | Do this | Must be true after |
 |---|---|
 | Edit one block in a 100-block page | 1 row updated. All other `id`s unchanged. |
-| Insert a block in the middle | Existing `id`s unchanged. 1 new row. |
+| Insert a block in the middle | Existing `id`s unchanged. 1 new row. (Later siblings get a new `position`; nothing else about them is written.) |
 | Indent a block under its sibling | Same `id`, new `parent_id`. |
 | Edit a linked reference on *Alice* | Only that journal block (and its children) written. The journal's other `id`s unchanged. |
 | Delete a parent block | Its children are gone too. Their references are gone. Unreferenced empty pages removed. |
@@ -267,7 +276,7 @@ Room for later, **not built now**: stable `id`s allow `((block refs))`, FTS5 can
 ## Mouse
 Mouse capture is on (crossterm):
 - Click a field to focus it.
-- Click a side-panel item to open it.
+- Click a journal, a page or a graph in a list to open it.
 - Click in the page area to move the cursor. Click a `[[reference]]` to open it.
 - The scroll wheel scrolls whatever is under the pointer.
 
@@ -276,19 +285,21 @@ Draw the cursor through ratatui (`Frame::set_cursor_position`). Never write raw 
 ## Keys
 | Key | Where | Action |
 |---|---|---|
-| `Ctrl-Q` | anywhere | quit (finishes a pending save first) |
+| `Ctrl-Q` | anywhere | quit (finishes a pending save first). If that save fails, the error shows and `Ctrl-Q` again quits without saving. |
 | `Tab` / `Shift-Tab` | database screens | next / previous field |
-| `Ctrl-N` / `Ctrl-O` | database screens | create / open screen |
-| `Ctrl-B` | EDIT | NAV mode |
-| `→` / `Esc` | NAV | back to EDIT |
-| `←` | NAV | graphs list |
+| `Esc` | EDIT / NAV | switch between EDIT and NAV |
+| `←` / `→` | NAV | the column to the left / right |
+| `↑` / `↓` | NAV | journals: day after / before. Pages: page above / below. Page area: box above / below |
+| `PageUp` / `PageDown` | NAV, lists | a screenful at a time |
+| `Enter` | NAV | back to EDIT |
+| `g` | NAV | graphs list |
 | `r` | NAV, on a page | rename |
 | `Ctrl-F` | editor | toggle full screen |
 | `Ctrl-]` | EDIT | open reference under cursor |
 | `Ctrl-O` | EDIT | back to previous page |
 
 ## Config file
-`config.toml` in the OS config dir (e.g. `~/.config/log-vault/config.toml`). Optional; built-in defaults if missing.
+`~/.config/log-vault/config.toml` (or `$XDG_CONFIG_HOME/log-vault/config.toml`). Optional; built-in defaults if missing.
 ```toml
 [layout]
 editor_width_percent = 66
@@ -298,25 +309,35 @@ accent = "cyan"
 border = "darkgray"
 error  = "red"
 ```
-Only these keys for now. Unknown keys or bad values → defaults plus a one-line warning.
+Only these keys for now. `editor_width_percent` is 20–90: the page area's share of the width. The two lists split the rest (each at least 14 columns when the terminal has room, enough for a date). Colors are names (`cyan`, `darkgray`, …) or `#rrggbb`. Unknown keys or bad values → defaults plus a one-line warning.
 
 ---
 
 ## Code shape (testable)
-- **`lv-core` (pure):** block parsing and printing, reference extraction, rename rewriting.
+- **`lv-core` (pure):** block parsing and printing, reference extraction, rename rewriting, block diff.
 - **`lv-store`:** SQLCipher schema, transactions, the reference index, `check_integrity`.
 - **App:** each screen is plain state, changed only by `update(state, event) → effects`. No terminal and no I/O inside.
-- **Effects** (unlock, save page, rename…) run on a background worker. Results come back as events.
+- **Effects** (unlock, save page, rename…) run on one background worker thread, in order. Each effect gets exactly one reply, which comes back as an event. Plain threads and channels; no async runtime.
+- The lists are windows: the worker keeps which rows are in view and sends just those with every page load and save.
+- Linked references are saved through a key the worker hands out with the page. The worker keeps which source blocks each key means, so saves can be queued without waiting for replies.
 - **Flow tests** without a terminal, e.g.:
   - wrong password → error, password cleared
   - 7-character password → error, no file
-  - type `- see [[Alice]]` in a journal → page *Alice* appears in the side panel
+  - type `- see [[Alice]]` in a journal → page *Alice* appears in the pages list
   - remove that reference → *Alice* removed + alert
   - give *Alice* own content, then remove the reference → *Alice* stays
   - edit a linked reference on *Alice* → the journal's block changes
   - rename *Alice* → *Alicia* → every journal now says `[[Alicia]]`
-- **Render tests** with ratatui's `TestBackend` for each screen.
+  - `Esc`, `←`, `↓` twice, `Enter`, type → a journal two days back; a day passed over empty is not kept
+  - 5 pages, a list 3 rows high → 3 names loaded, the 5th page still reachable with `↓`
+- **Render tests** with ratatui's `TestBackend` for each screen, including terminals of any size (down to 0×0).
 - Passwords are wiped from memory after use (`zeroize`).
+
+## Known limits
+- **Today is fixed at start.** Leave the app open past midnight and "today" is still the day it started.
+- **One password copy we can't wipe.** Our own copies are wiped, but handing the password to SQLCipher goes through a short-lived string inside the SQLite library.
+- **Selection can't cross sections.** Each section (own blocks, each linked reference) selects on its own.
+- **No auto-bullet.** `Enter` starts a plain new line; you type `- ` yourself. A line without it continues the block above.
 
 ## Not in this spec
 Full-text search UI, block references `((id))`, `#tags`, case-insensitive `[[` autocomplete, page delete, own text editor.

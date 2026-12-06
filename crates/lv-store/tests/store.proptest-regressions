@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4964c13feedfea7eecb3797d840b552528442bdbf31d590f28f6fa474227b17f # shrinks to ops = [Save { page: 1, blocks: [Block { depth: 0, content: "x" }] }, EditSubtree { page: 1, pick: 0, blocks: [Block { depth: 0, content: "x" }, Block { depth: 0, content: "see [[B]] and [[C]]" }] }, Save { page: 1, blocks: [Block { depth: 0, content: "" }, Block { depth: 0, content: "y\nsecond line" }] }]
+cc ea0472d70bbbc91fd9eb0a2d09840113620409bbb2e7ba597012565010e3e493 # shrinks to ops = [Save { page: 0, blocks: [Block { depth: 0, content: "see [[B]] and [[C]]" }] }, Rename { from: 1, to: 2 }]

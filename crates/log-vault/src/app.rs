@@ -1,0 +1,260 @@
+//! The whole UI as plain state. `update` is the only way it changes.
+
+use std::collections::VecDeque;
+
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+
+use crate::backend::{Effect, Reply};
+use crate::config::Config;
+use crate::editor::Editor;
+use crate::input::LineInput;
+
+pub const MIN_PASSWORD_CHARS: usize = 8;
+/// Screen row of the database file line, and of the first form field.
+/// Shared by drawing and mouse clicks.
+pub const FORM_PATH_ROW: u16 = 4;
+pub const FORM_FIRST_ROW: u16 = 6;
+
+pub enum Event {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Resize(u16, u16),
+    /// Every 100 ms: drives the spinner, autosave and alert timeouts.
+    Tick,
+    Reply(Reply),
+}
+
+pub enum Screen {
+    Database(DbForm),
+    Editor(Box<Editor>),
+}
+
+/// The "Open database" / "Create database" form. Which one depends only on
+/// whether the database file exists.
+pub struct DbForm {
+    pub create: bool,
+    /// The database file. Shown on screen, never typed.
+    pub path: String,
+    pub fields: Vec<(&'static str, LineInput)>,
+    pub focus: usize,
+    pub error: Option<String>,
+}
+
+impl DbForm {
+    #[must_use]
+    pub fn new(create: bool, path: String) -> Self {
+        let mut fields = vec![("Password", LineInput::masked())];
+        if create {
+            fields.push(("Confirm", LineInput::masked()));
+            fields.push(("Graph", LineInput::new("")));
+        }
+        Self {
+            create,
+            path,
+            fields,
+            focus: 0,
+            error: None,
+        }
+    }
+
+    fn text(&self, field: usize) -> &str {
+        self.fields[field].1.text()
+    }
+
+    /// Checks the form. On success returns the effect to run.
+    fn submit(&mut self) -> Option<Effect> {
+        let problem = if self
+            .fields
+            .iter()
+            .any(|(_, input)| input.text().trim().is_empty())
+        {
+            Some("Fill in every field")
+        } else if self.create && self.text(0).chars().count() < MIN_PASSWORD_CHARS {
+            Some("Password must be at least 8 characters")
+        } else if self.create && self.text(0) != self.text(1) {
+            Some("Passwords don't match")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.error = Some(problem.into());
+            return None;
+        }
+        self.error = None;
+        let path = self.path.clone();
+        let password = self.fields[0].1.take();
+        Some(if self.create {
+            self.fields[1].1.clear();
+            Effect::CreateDb {
+                path,
+                password,
+                graph: self.text(2).trim().to_string(),
+            }
+        } else {
+            Effect::OpenDb { path, password }
+        })
+    }
+
+    fn failed(&mut self, message: String) {
+        self.error = Some(message);
+        for (_, input) in self.fields.iter_mut().filter(|(_, input)| input.masked) {
+            input.clear();
+        }
+        self.focus = 0;
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let count = self.fields.len();
+        match key.code {
+            KeyCode::Tab | KeyCode::Down => self.focus = (self.focus + 1) % count,
+            KeyCode::BackTab | KeyCode::Up => self.focus = (self.focus + count - 1) % count,
+            KeyCode::Enter => return self.submit(),
+            _ => {
+                self.fields[self.focus].1.key(key);
+            }
+        }
+        None
+    }
+}
+
+pub struct App {
+    pub screen: Screen,
+    pub config: Config,
+    pub today: String,
+    pub size: (u16, u16),
+    /// Labels of the effects still running, oldest first. Drives the spinner.
+    pub busy: VecDeque<&'static str>,
+    pub ticks: usize,
+    /// A message to show once at start (e.g. a broken config file).
+    pub warning: Option<String>,
+    /// Set when the app should exit.
+    pub quit: bool,
+    quitting: bool,
+    /// The last save before quitting failed: the next key, if it is Ctrl-Q,
+    /// quits without saving. Any other key cancels this.
+    quit_unsaved: bool,
+}
+
+impl App {
+    /// `path` is the database file; `exists` picks the Open or Create screen.
+    #[must_use]
+    pub fn new(
+        config: Config,
+        warning: Option<String>,
+        today: String,
+        path: String,
+        exists: bool,
+    ) -> Self {
+        let form = DbForm::new(!exists, path);
+        Self {
+            screen: Screen::Database(form),
+            config,
+            today,
+            size: (80, 24),
+            busy: VecDeque::new(),
+            ticks: 0,
+            warning,
+            quit: false,
+            quitting: false,
+            quit_unsaved: false,
+        }
+    }
+
+    /// Applies one event and returns the work to hand to the backend.
+    pub fn update(&mut self, event: Event) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        match event {
+            Event::Resize(width, height) => self.size = (width, height),
+            Event::Tick => {
+                self.ticks = self.ticks.wrapping_add(1);
+                if let Screen::Editor(editor) = &mut self.screen {
+                    editor.tick(self.size, &mut fx);
+                }
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release && !self.quitting => {
+                self.key(key, &mut fx);
+            }
+            Event::Mouse(mouse) if !self.quitting => self.mouse(mouse, &mut fx),
+            Event::Reply(reply) => self.reply(reply),
+            Event::Key(_) | Event::Mouse(_) => {}
+        }
+        self.busy.extend(fx.iter().map(Effect::label));
+        fx
+    }
+
+    fn key(&mut self, key: KeyEvent, fx: &mut Vec<Effect>) {
+        let quit_unsaved = std::mem::take(&mut self.quit_unsaved);
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
+            match &mut self.screen {
+                Screen::Database(_) => self.quit = true,
+                Screen::Editor(_) if quit_unsaved => self.quit = true,
+                Screen::Editor(editor) => {
+                    // Finish pending saves first; the backend answers `Bye`.
+                    editor.flush(fx);
+                    fx.push(Effect::Quit {
+                        leave: Some(editor.page.clone()),
+                    });
+                    self.quitting = true;
+                }
+            }
+            return;
+        }
+        match &mut self.screen {
+            // The form ignores input while the database is being opened.
+            Screen::Database(form) if self.busy.is_empty() => fx.extend(form.key(key)),
+            Screen::Database(_) => {}
+            Screen::Editor(editor) => editor.key(key, self.size, fx),
+        }
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent, fx: &mut Vec<Effect>) {
+        match &mut self.screen {
+            Screen::Database(form) => {
+                let field = usize::from(mouse.row.saturating_sub(FORM_FIRST_ROW));
+                let clicked = mouse.kind == MouseEventKind::Down(MouseButton::Left);
+                if clicked
+                    && mouse.row >= FORM_FIRST_ROW
+                    && field < form.fields.len()
+                    && self.busy.is_empty()
+                {
+                    form.focus = field;
+                }
+            }
+            Screen::Editor(editor) => editor.mouse(mouse, self.size, fx),
+        }
+    }
+
+    fn reply(&mut self, reply: Reply) {
+        self.busy.pop_front();
+        match (reply, &mut self.screen) {
+            // Only quit if nothing went wrong on the way (see the error arm below).
+            (Reply::Bye, _) => self.quit = self.quitting,
+            (Reply::Session(Ok(session)), _) => {
+                let mut editor = Editor::new(
+                    *session,
+                    self.today.clone(),
+                    self.config.editor_width_percent,
+                );
+                if let Some(warning) = self.warning.take() {
+                    editor.set_alert(warning);
+                }
+                self.screen = Screen::Editor(Box::new(editor));
+            }
+            (Reply::Session(Err(message)) | Reply::Error(message), Screen::Database(form)) => {
+                form.failed(message);
+            }
+            // A save failed while quitting: stay open, say why, and offer a way out.
+            (Reply::Error(message), Screen::Editor(editor)) if self.quitting => {
+                self.quitting = false;
+                self.quit_unsaved = true;
+                editor.set_alert(format!(
+                    "Couldn't save: {message}. Ctrl-Q again quits without saving"
+                ));
+            }
+            (reply, Screen::Editor(editor)) => editor.reply(reply, self.size),
+            (_, Screen::Database(_)) => {}
+        }
+    }
+}

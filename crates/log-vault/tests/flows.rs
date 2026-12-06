@@ -1,0 +1,669 @@
+//! Whole user flows, without a terminal: key events go in, and the state (and
+//! the real, encrypted database behind it) is checked. Effects run inline, in
+//! the same order the worker thread would run them.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use log_vault::app::{App, Event, Screen};
+use log_vault::backend::Backend;
+use log_vault::config::Config;
+use log_vault::editor::{Column, Editor, Mode, Popup, SAVE_AFTER_TICKS};
+use log_vault::ui;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+
+const TODAY: &str = "2026-12-06";
+const PASSWORD: &str = "correct horse";
+
+struct Harness {
+    app: App,
+    backend: Backend,
+    path: PathBuf,
+}
+
+impl Harness {
+    /// The app as started with `log-vault <path>`.
+    fn start(path: PathBuf) -> Self {
+        let (text, exists) = (path.to_string_lossy().into_owned(), path.exists());
+        let app = App::new(Config::default(), None, TODAY.into(), text, exists);
+        Self {
+            app,
+            backend: Backend::new(TODAY.into()),
+            path,
+        }
+    }
+
+    fn new_path() -> PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "lv-flow-{}-{}.db",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// A fresh database, unlocked, in the editor on today's journal.
+    fn in_editor() -> Self {
+        let mut h = Self::start(Self::new_path());
+        h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+        h
+    }
+
+    fn send(&mut self, event: Event) {
+        let mut queue = VecDeque::from([event]);
+        while let Some(event) = queue.pop_front() {
+            for effect in self.app.update(event) {
+                queue.push_back(Event::Reply(self.backend.handle(effect)));
+            }
+        }
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        self.send(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn ctrl(&mut self, c: char) {
+        self.send(Event::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::CONTROL,
+        )));
+    }
+
+    /// Types text. `\n` is Enter, `\t` is Tab, `\x08` is Backspace.
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.key(match c {
+                '\n' => KeyCode::Enter,
+                '\t' => KeyCode::Tab,
+                '\x08' => KeyCode::Backspace,
+                c => KeyCode::Char(c),
+            });
+        }
+    }
+
+    /// Lets enough time pass for the automatic save.
+    fn wait_for_save(&mut self) {
+        for _ in 0..SAVE_AFTER_TICKS {
+            self.send(Event::Tick);
+        }
+    }
+
+    fn click(&mut self, column: u16, row: u16) {
+        let kind = MouseEventKind::Down(MouseButton::Left);
+        self.send(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    fn editor(&self) -> &Editor {
+        match &self.app.screen {
+            Screen::Editor(editor) => editor,
+            Screen::Database(form) => panic!("still on the database screen: {:?}", form.error),
+        }
+    }
+
+    fn form_error(&self) -> Option<&str> {
+        match &self.app.screen {
+            Screen::Database(form) => form.error.as_deref(),
+            Screen::Editor(_) => panic!("already in the editor"),
+        }
+    }
+
+    /// What the lists have loaded: the written days in view, then the pages in view.
+    fn side(&self) -> Vec<String> {
+        let lists = &self.editor().lists;
+        [lists.journals.clone(), lists.pages.clone()].concat()
+    }
+
+    /// The text of every section of the page area.
+    fn sections(&self) -> Vec<String> {
+        self.editor()
+            .sections
+            .iter()
+            .map(log_vault::editor::Section::content)
+            .collect()
+    }
+
+    /// Opens a page through NAV mode, like a user would: to its list, then
+    /// up or down to it.
+    fn open(&mut self, page: &str) {
+        if matches!(self.editor().mode, Mode::Edit) {
+            self.key(KeyCode::Esc);
+        }
+        if lv_core::is_journal_name(page) {
+            self.key(KeyCode::Left);
+            self.key(KeyCode::Left);
+            while self.editor().page != page {
+                let open = self.editor().page.as_str();
+                let newer = lv_core::is_journal_name(open) && open < page;
+                self.key(if newer { KeyCode::Up } else { KeyCode::Down });
+            }
+        } else {
+            self.key(KeyCode::Right);
+            self.key(KeyCode::Right);
+            for _ in 0..=self.editor().lists.pages_total {
+                self.key(KeyCode::Up);
+            }
+            while self.editor().page != page {
+                let before = self.editor().page.clone();
+                self.key(KeyCode::Down);
+                assert_ne!(self.editor().page, before, "no page named {page}");
+            }
+        }
+        self.key(KeyCode::Esc);
+    }
+
+    fn screen(&self) -> String {
+        self.screen_at(80, 20)
+    }
+
+    fn screen_at(&self, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| ui::render(&self.app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = buffer
+            .content()
+            .chunks(usize::from(buffer.area.width.max(1)));
+        rows.map(|row| {
+            row.iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[test]
+fn create_then_open_a_database() {
+    // No file yet: the Create screen, showing which file it will be.
+    let mut h = Harness::start(Harness::new_path());
+    let file = h.path.file_name().unwrap().to_string_lossy().into_owned();
+    let screen = h.screen();
+    assert!(
+        screen.contains("Create database") && screen.contains(&file),
+        "{screen}"
+    );
+
+    h.type_text("short77\tshort77\tPersonal\n");
+    assert_eq!(
+        h.form_error(),
+        Some("Password must be at least 8 characters")
+    );
+    assert!(!h.path.exists());
+
+    let mut h = Harness::start(h.path.clone());
+    h.type_text(&format!("{PASSWORD}\tanother password\tPersonal\n"));
+    assert_eq!(h.form_error(), Some("Passwords don't match"));
+    assert!(!h.path.exists());
+    assert!(h.screen().contains("✗ Passwords don't match"));
+
+    let mut h = Harness::start(h.path.clone());
+    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+    assert_eq!(
+        (h.editor().graph.name.as_str(), h.editor().page.as_str()),
+        ("Personal", TODAY)
+    );
+    assert!(h.path.exists());
+
+    // The file exists now: the Open screen, password only. A wrong password
+    // is refused and wiped, and the cursor stays in the password field.
+    let mut h = Harness::start(h.path.clone());
+    let screen = h.screen();
+    assert!(
+        screen.contains("Open database") && screen.contains(&file),
+        "{screen}"
+    );
+    h.type_text("wrong password\n");
+    assert_eq!(
+        h.form_error(),
+        Some("Wrong password, or not a log-vault database")
+    );
+    let Screen::Database(form) = &h.app.screen else {
+        panic!()
+    };
+    assert_eq!((form.fields[0].1.text(), form.focus), ("", 0));
+    h.type_text(&format!("{PASSWORD}\n"));
+    assert_eq!(h.editor().page, TODAY);
+
+    let mut h = Harness::start(h.path.clone());
+    h.ctrl('q');
+    assert!(h.app.quit);
+}
+
+#[test]
+fn references_create_and_remove_pages() {
+    let mut h = Harness::in_editor();
+    h.type_text("- see [[Alice]]");
+    assert!(h.side().is_empty(), "nothing is saved until typing pauses");
+    h.wait_for_save();
+    assert_eq!(h.side(), [TODAY, "Alice"]);
+
+    // Removed again during the same visit: gone, without an alert.
+    h.type_text("\x08\x08");
+    h.wait_for_save();
+    assert_eq!(h.side(), [TODAY]);
+    assert_eq!(h.editor().alert, None);
+
+    // A page from an earlier visit: its removal is announced.
+    h.type_text("]]");
+    h.open("Alice");
+    h.open(TODAY);
+    h.type_text("\x08\x08");
+    h.wait_for_save();
+    assert_eq!(h.side(), [TODAY]);
+    assert_eq!(
+        h.editor().alert.as_deref(),
+        Some("Removed page \"Alice\": no content, no references")
+    );
+
+    // A page with its own content stays when the reference goes.
+    h.type_text("]]");
+    h.ctrl(']'); // follow the reference under the cursor
+    assert_eq!(h.editor().page, "Alice");
+    h.type_text("- met at RustConf");
+    h.ctrl('o'); // back
+    assert_eq!(h.editor().page, TODAY);
+    h.type_text("\x08\x08");
+    h.wait_for_save();
+    assert_eq!(h.side(), [TODAY, "Alice"]);
+
+    // An emptied page is removed when you leave it, not while you are in it.
+    h.open("Alice");
+    h.ctrl('a'); // start of line
+    h.ctrl('k'); // delete to end of line: the page is empty again
+    h.wait_for_save();
+    assert_eq!(h.side(), [TODAY, "Alice"]);
+    h.open(TODAY);
+    assert_eq!(h.side(), [TODAY]);
+}
+
+#[test]
+fn editing_a_linked_reference_edits_the_journal() {
+    let mut h = Harness::in_editor();
+    h.type_text("- Morning\n  - coffee with [[Alice]]\n- call mom");
+    h.open("Alice");
+    assert_eq!(h.sections(), ["", "- coffee with [[Alice]]"]);
+    assert!(h.screen().contains("Linked references"));
+
+    // Down from the last line of the page's own text moves into the reference.
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().focus, 1);
+    h.key(KeyCode::End);
+    h.type_text(" at noon");
+    h.wait_for_save();
+    h.open(TODAY);
+    assert_eq!(
+        h.sections()[0],
+        "- Morning\n  - coffee with [[Alice]] at noon\n- call mom"
+    );
+
+    // Emptying a linked reference deletes the block once you move off it.
+    h.open("Alice");
+    h.key(KeyCode::Down);
+    h.ctrl('k'); // delete to end of line
+    h.wait_for_save();
+    assert_eq!(h.sections().len(), 2, "still there while focused");
+    h.key(KeyCode::Up);
+    assert_eq!(h.sections().len(), 1);
+    h.open(TODAY);
+    assert_eq!(h.sections()[0], "- Morning\n- call mom");
+    assert_eq!(h.side(), [TODAY], "Alice had nothing left");
+
+    // Editing the reference out of a linked block: it stays on screen while
+    // you are on the page, and the journal gets the edit.
+    h.type_text("\n- tea with [[Bob]]");
+    h.open("Bob");
+    h.key(KeyCode::Down);
+    h.key(KeyCode::End);
+    h.type_text(&"\x08".repeat("[[Bob]]".len()));
+    h.wait_for_save();
+    h.key(KeyCode::Up); // move off it: still listed
+    assert_eq!(h.sections(), ["", "- tea with "]);
+    h.open(TODAY);
+    assert_eq!(h.sections()[0], "- Morning\n- call mom\n- tea with");
+}
+
+#[test]
+fn rename_and_merge_from_nav_mode() {
+    let mut h = Harness::in_editor();
+    h.type_text("- [[Alice]] and [[Bob]]");
+    h.open("Alice");
+    h.key(KeyCode::Esc);
+
+    // Journals can't be renamed; pages can.
+    h.key(KeyCode::Char('r'));
+    assert!(matches!(h.editor().popup, Some(Popup::Rename { .. })));
+    assert!(h.screen().contains("Rename page"));
+    h.type_text("\x08ia\n"); // Alice -> Alicia
+    assert!(h.editor().popup.is_none());
+    assert_eq!(
+        (h.editor().page.as_str(), h.side()),
+        (
+            "Alicia",
+            vec![TODAY.to_string(), "Alicia".into(), "Bob".into()]
+        )
+    );
+
+    // A date is refused in the popup.
+    h.key(KeyCode::Char('r'));
+    h.type_text("\x08\x08\x08\x08\x08\x082026-01-01\n");
+    let Some(Popup::Rename { error, .. }) = &h.editor().popup else {
+        panic!()
+    };
+    assert_eq!(error.as_deref(), Some("A page can't be renamed to a date"));
+
+    // An existing name asks before merging.
+    h.type_text("\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08Bob\n");
+    assert!(matches!(h.editor().popup, Some(Popup::Merge { .. })));
+    assert!(h.screen().contains("Merge \"Alicia\" into it?"));
+    h.key(KeyCode::Char('y'));
+    assert_eq!(h.side(), [TODAY, "Bob"]);
+    assert_eq!(h.editor().page, "Bob");
+
+    h.open(TODAY);
+    assert_eq!(h.sections()[0], "- [[Bob]] and [[Bob]]");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('r'));
+    assert_eq!(
+        h.editor().alert.as_deref(),
+        Some("Journals can't be renamed")
+    );
+}
+
+#[test]
+fn graphs_are_switched_from_the_side_panel() {
+    let mut h = Harness::in_editor();
+    h.type_text("- personal note");
+
+    // NAV, then g shows the graphs. "+ New graph" opens a name field.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('g'));
+    assert!(h.screen().contains("+ New graph"));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    h.type_text("Personal\n");
+    let Mode::Graphs { error, .. } = &h.editor().mode else {
+        panic!()
+    };
+    assert_eq!(error.as_deref(), Some("That name is already used"));
+    h.type_text("\x08\x08\x08\x08\x08\x08\x08\x08Work\n");
+    assert_eq!(
+        (h.editor().graph.name.as_str(), h.sections()),
+        ("Work", vec![String::new()])
+    );
+    h.type_text("- work note");
+    h.ctrl('q');
+    assert!(h.app.quit, "quitting saves first");
+
+    // Reopening lands in the last graph used, with what was typed before quitting.
+    let mut h = Harness::start(h.path.clone());
+    h.type_text(&format!("{PASSWORD}\n"));
+    assert_eq!(
+        (h.editor().graph.name.as_str(), h.sections()[0].as_str()),
+        ("Work", "- work note")
+    );
+
+    // Back to the first graph: its journal is untouched.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('g'));
+    h.key(KeyCode::Up);
+    h.key(KeyCode::Enter);
+    assert_eq!(
+        (h.editor().graph.name.as_str(), h.sections()[0].as_str()),
+        ("Personal", "- personal note")
+    );
+}
+
+#[test]
+fn layout_mouse_and_spinner() {
+    let mut h = Harness::in_editor();
+    h.send(Event::Resize(80, 20));
+    h.type_text("- see [[Alice]]\n- second line");
+    h.wait_for_save();
+    let screen = h.screen();
+    for expected in [
+        "Personal",
+        "Journals",
+        "▶ 2026-12-06",
+        "Pages",
+        "  Alice",
+        "┌ 2026-12-06 ",
+        "│ - see [[Alice]]",
+        "Linked references",
+        "(none)",
+        "EDIT",
+    ] {
+        assert!(
+            screen.contains(expected),
+            "missing {expected:?} in:\n{screen}"
+        );
+    }
+
+    // Full screen: the focused column takes the whole width.
+    let width = |h: &Harness| {
+        let regions = h.editor().regions((80, 20));
+        (
+            regions.journals_frame.width,
+            regions.page.width,
+            regions.pages_frame.width,
+        )
+    };
+    assert_eq!(width(&h), (14, 52, 14));
+    h.ctrl('f');
+    assert_eq!(width(&h), (0, 80, 0));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Left);
+    assert_eq!(width(&h), (80, 0, 0));
+    assert!(h.screen().contains("NAV"));
+    h.ctrl('f');
+    h.key(KeyCode::Esc);
+
+    // Click in the text: the cursor moves there. Click a reference: it opens.
+    h.click(14 + 2 + 3, 2); // second line, 4th column
+    assert_eq!(h.editor().sections[0].text.cursor(), (1, 3));
+    h.click(14 + 2 + 9, 1); // inside [[Alice]]
+    assert_eq!(h.editor().page, "Alice");
+    // Click a row of a list: that page opens. The first journal is today's.
+    h.click(3, 1);
+    assert_eq!(h.editor().page, TODAY);
+    h.click(80 - 14 + 3, 1);
+    assert_eq!(h.editor().page, "Alice");
+    h.click(3, 1);
+
+    // The wheel scrolls the page area without moving the cursor.
+    let scroll = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 40,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    };
+    h.send(Event::Mouse(scroll));
+    assert_eq!(h.editor().top, 3);
+
+    // While work is running, the spinner says what it is. Here the effect is
+    // produced but not run yet, as when the worker thread is busy.
+    h.type_text("!");
+    let pending: Vec<_> = (0..SAVE_AFTER_TICKS)
+        .flat_map(|_| h.app.update(Event::Tick))
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert!(h.screen().contains("Saving…"));
+    // Typing is not blocked meanwhile.
+    h.type_text("?");
+    assert!(h.sections()[0].ends_with("!?"));
+}
+
+#[test]
+fn arrows_reach_every_day_page_and_box() {
+    let mut h = Harness::in_editor();
+    h.type_text("- [[A]] [[B]] [[C]] [[D]] [[E]]");
+
+    // Esc: the arrows now move around the screen, starting in the page.
+    h.key(KeyCode::Esc);
+    assert!(matches!(h.editor().mode, Mode::Nav(Column::Editor)));
+
+    // ←: the journals. ↑↓ go from day to day, written or not. Today is the newest.
+    h.key(KeyCode::Left);
+    h.key(KeyCode::Up);
+    assert_eq!(h.editor().page, TODAY);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().page, "2026-12-04");
+    h.key(KeyCode::Enter);
+    h.type_text("- written late");
+
+    // A day left empty is not kept; the written one is.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Left);
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().page, "2026-12-03");
+    h.key(KeyCode::Up);
+    assert_eq!(h.sections()[0], "- written late");
+    assert_eq!(h.editor().lists.journals, [TODAY, "2026-12-04"]);
+
+    // Emptying a journal removes it when you leave, without an alert.
+    h.key(KeyCode::Enter);
+    h.ctrl('a');
+    h.ctrl('k');
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Left);
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().lists.journals, [TODAY]);
+    assert_eq!(h.editor().alert, None);
+
+    // →→: the pages. ↑↓ go from page to page and stop at the ends.
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Right);
+    for (key, expected) in [
+        (KeyCode::Down, "A"),
+        (KeyCode::Down, "B"),
+        (KeyCode::Up, "A"),
+        (KeyCode::Up, "A"),
+    ] {
+        h.key(key);
+        assert_eq!(h.editor().page, expected);
+    }
+
+    // ←: the page. ↑↓ go from box to box; Enter writes in the selected one.
+    h.key(KeyCode::Left);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    assert!(matches!(h.editor().mode, Mode::Edit));
+    assert_eq!(h.editor().focus, 1);
+    let screen = h.screen();
+    for expected in ["┌ A ", "┌ 2026-12-06 ", "▶ A", "  2026-12-05"] {
+        assert!(
+            screen.contains(expected),
+            "missing {expected:?} in:\n{screen}"
+        );
+    }
+
+    // Only the rows in view are loaded, yet every page can be reached.
+    h.send(Event::Resize(80, 6));
+    h.send(Event::Tick);
+    let loaded = |h: &Harness| (h.editor().lists.pages.clone(), h.editor().lists.pages_total);
+    assert_eq!(loaded(&h), (vec!["A".into(), "B".into(), "C".into()], 5));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::PageDown);
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().page, "E");
+    assert_eq!(loaded(&h), (vec!["C".into(), "D".into(), "E".into()], 5));
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().page, "E", "the list stops at the last page");
+}
+
+#[test]
+fn a_later_journal_tops_the_list() {
+    let mut h = Harness::in_editor();
+    h.type_text("- plan [[2027-01-01]]");
+    h.wait_for_save();
+    assert_eq!(h.editor().day_at(0).as_deref(), Some("2027-01-01"));
+    assert_eq!(h.editor().day_at(26).as_deref(), Some(TODAY));
+}
+
+/// Every screen must survive any terminal size, including none at all.
+#[test]
+fn tiny_terminals_do_not_crash() {
+    const SIZES: [(u16, u16); 6] = [(0, 0), (1, 1), (3, 2), (12, 4), (30, 3), (200, 60)];
+    let check = |h: &mut Harness| {
+        for (width, height) in SIZES {
+            h.send(Event::Resize(width, height));
+            h.type_text("x");
+            h.click(width / 2, height / 2);
+            h.ctrl('v'); // the editor's own page-down, which knows nothing of our layout
+            h.key(KeyCode::PageUp);
+            h.screen_at(width, height);
+        }
+    };
+    check(&mut Harness::start(Harness::new_path())); // Create database
+
+    let mut h = Harness::in_editor();
+    h.type_text("- [[Alice]] [[Bob]]\n- more");
+    check(&mut h); // EDIT
+    h.open("Alice");
+    check(&mut h); // a page with linked references
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('r'));
+    check(&mut h); // rename popup
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('g'));
+    check(&mut h); // graphs list
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    check(&mut h); // new graph field
+}
+
+/// If saving fails (e.g. macOS blocks the folder), Ctrl-Q must still get you out:
+/// the first press shows why, pressing it again quits without saving.
+#[test]
+fn quit_works_even_when_saving_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Harness::new_path().with_extension("dir");
+    std::fs::create_dir(&folder).unwrap();
+    let mut h = Harness::start(folder.join("journal.db"));
+    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+    h.type_text("- written");
+    h.wait_for_save();
+
+    // From now on SQLite can't create its journal file next to the database,
+    // which is exactly "unable to open database file".
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    h.type_text(" more");
+    h.ctrl('q');
+    let stuck = !h.app.quit;
+    let alert = h.editor().alert.clone().unwrap_or_default();
+    h.ctrl('q');
+    let quit = h.app.quit;
+
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(
+        stuck,
+        "the first Ctrl-Q must not silently drop unsaved text"
+    );
+    assert!(
+        alert.contains("Ctrl-Q again"),
+        "the user must be told how to get out: {alert:?}"
+    );
+    assert!(quit, "the second Ctrl-Q must quit");
+}

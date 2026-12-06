@@ -1,1 +1,490 @@
-//! Persistence: `SQLCipher`-encrypted `SQLite` + FTS5. See docs/concepts.md
+//! Persistence: one `SQLCipher`-encrypted `SQLite` file. See docs/concepts.md.
+//!
+//! Blocks are rows. Every write is one transaction that also keeps the
+//! reference index (`block_ref`) and page lifetimes correct.
+
+mod integrity;
+mod write;
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use lv_core::Block;
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub type Id = i64;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Wrong password, or not a log-vault database")]
+    Unlock,
+    #[error("A file already exists at that location")]
+    Exists,
+    #[error("That folder doesn't exist")]
+    NoFolder,
+    #[error("That name is already used")]
+    NameTaken,
+    #[error("That name is not allowed")]
+    InvalidName,
+    #[error("Journals can't be renamed")]
+    JournalRename,
+    #[error("A page can't be renamed to a date")]
+    DateName,
+    #[error("\"{0}\" already exists")]
+    MergeNeeded(String),
+    #[error("That no longer exists")]
+    NotFound,
+    #[error("Database error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("File error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphInfo {
+    pub id: Id,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageInfo {
+    pub name: String,
+    pub is_journal: bool,
+}
+
+/// A stored block, in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlock {
+    pub id: Id,
+    pub parent: Option<Id>,
+    pub position: i64,
+    pub depth: usize,
+    pub content: String,
+}
+
+/// A block elsewhere in the graph that references the viewed page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedRef {
+    /// The referencing block.
+    pub root: Id,
+    /// That block and its children, depths relative to the root.
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedGroup {
+    pub source: PageInfo,
+    pub refs: Vec<LinkedRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageView {
+    pub name: String,
+    pub blocks: Vec<StoredBlock>,
+    pub linked: Vec<LinkedGroup>,
+}
+
+/// What a write changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub inserted: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    /// Pages that came into existence because a block now references them.
+    pub created: Vec<String>,
+    /// Pages removed because they have no content and no references.
+    pub removed: Vec<PageInfo>,
+}
+
+pub struct Db {
+    conn: Connection,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE graph (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE page (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    graph_id   INTEGER NOT NULL REFERENCES graph(id),
+    name       TEXT NOT NULL,
+    is_journal INTEGER NOT NULL,
+    UNIQUE (graph_id, name)
+);
+CREATE TABLE block (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    page_id   INTEGER NOT NULL REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
+    parent_id INTEGER REFERENCES block(id) DEFERRABLE INITIALLY DEFERRED,
+    position  INTEGER NOT NULL,
+    content   TEXT NOT NULL
+);
+CREATE INDEX block_page ON block(page_id);
+CREATE INDEX block_parent ON block(parent_id);
+CREATE TABLE block_ref (
+    block_id INTEGER NOT NULL REFERENCES block(id) ON DELETE CASCADE,
+    page_id  INTEGER NOT NULL REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
+    PRIMARY KEY (block_id, page_id)
+) WITHOUT ROWID;
+CREATE INDEX block_ref_page ON block_ref(page_id);
+INSERT INTO meta VALUES ('app', 'log-vault'), ('schema', '1');
+";
+
+impl Db {
+    /// Creates a new encrypted database with its first graph.
+    ///
+    /// # Errors
+    /// `Exists` (never overwrites), `NoFolder`, `InvalidName`, or a database error.
+    pub fn create(path: &Path, password: &str, first_graph: &str) -> Result<Self> {
+        if first_graph.trim().is_empty() {
+            return Err(Error::InvalidName);
+        }
+        if path.exists() {
+            return Err(Error::Exists);
+        }
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if folder.is_some_and(|p| !p.is_dir()) {
+            return Err(Error::NoFolder);
+        }
+        // `create_new` fails if the file appeared meanwhile, and lets us
+        // restrict permissions before anything is written.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+
+        let mut db = Self {
+            conn: Self::connect(path, password)?,
+        };
+        let tx = db.conn.transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        tx.execute("INSERT INTO graph (name) VALUES (?1)", [first_graph.trim()])?;
+        tx.execute(
+            "INSERT INTO meta VALUES ('last_graph', ?1)",
+            [tx.last_insert_rowid()],
+        )?;
+        tx.commit()?;
+        Ok(db)
+    }
+
+    /// Opens an existing database.
+    ///
+    /// # Errors
+    /// `Unlock` for a wrong password or a file that isn't a log-vault database.
+    pub fn open(path: &Path, password: &str) -> Result<Self> {
+        if !path.is_file() {
+            return Err(Error::Unlock);
+        }
+        let conn = Self::connect(path, password)?;
+        let app: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'app'", [], |r| r.get(0))
+            .optional()
+            .map_err(|_| Error::Unlock)?;
+        if app.as_deref() != Some("log-vault") {
+            return Err(Error::Unlock);
+        }
+        Ok(Self { conn })
+    }
+
+    fn connect(path: &Path, password: &str) -> Result<Connection> {
+        let conn = Connection::open(path)?;
+        // The key must be the first statement on the connection.
+        conn.pragma_update(None, "key", password)?;
+        conn.pragma_update(None, "cipher_memory_security", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        // The first real read fails if the key is wrong.
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .map_err(|_| Error::Unlock)?;
+        Ok(conn)
+    }
+
+    /// All graphs, A→Z.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn graphs(&self) -> Result<Vec<GraphInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name FROM graph ORDER BY name")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GraphInfo {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// # Errors
+    /// `InvalidName` if empty, `NameTaken` if used.
+    pub fn create_graph(&mut self, name: &str) -> Result<GraphInfo> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidName);
+        }
+        let taken: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM graph WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(Error::NameTaken);
+        }
+        self.conn
+            .execute("INSERT INTO graph (name) VALUES (?1)", [name])?;
+        Ok(GraphInfo {
+            id: self.conn.last_insert_rowid(),
+            name: name.to_string(),
+        })
+    }
+
+    /// The graph to open on start: the last one used.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn last_graph(&self) -> Result<GraphInfo> {
+        let graph = self.conn.query_row(
+            "SELECT id, name FROM graph
+             ORDER BY id = (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'last_graph') DESC, id
+             LIMIT 1",
+            [],
+            |r| Ok(GraphInfo { id: r.get(0)?, name: r.get(1)? }),
+        )?;
+        Ok(graph)
+    }
+
+    /// # Errors
+    /// Database errors.
+    pub fn set_last_graph(&mut self, graph: Id) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('last_graph', ?1)",
+            [graph],
+        )?;
+        Ok(())
+    }
+
+    /// Every page of the graph, A→Z.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn pages(&self, graph: Id) -> Result<Vec<PageInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, is_journal FROM page WHERE graph_id = ?1 ORDER BY name")?;
+        let rows = stmt.query_map([graph], |r| {
+            Ok(PageInfo {
+                name: r.get(0)?,
+                is_journal: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stored journals dated `from..=to`, newest first. For a list that
+    /// shows a window of days, so it never loads them all.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn journals_between(&self, graph: Id, from: &str, to: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM page WHERE graph_id = ?1 AND is_journal
+             AND name BETWEEN ?2 AND ?3 ORDER BY name DESC",
+        )?;
+        let rows = stmt.query_map((graph, from, to), |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest stored journal, if any.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn latest_journal(&self, graph: Id) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT max(name) FROM page WHERE graph_id = ?1 AND is_journal",
+            [graph],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// `rows` names of non-journal pages, A→Z, starting at position `top`.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn page_names(&self, graph: Id, top: usize, rows: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM page WHERE graph_id = ?1 AND NOT is_journal
+             ORDER BY name LIMIT ?2 OFFSET ?3",
+        )?;
+        let (rows, top) = (
+            i64::try_from(rows).unwrap_or(0),
+            i64::try_from(top).unwrap_or(0),
+        );
+        let names = stmt.query_map((graph, rows, top), |r| r.get(0))?;
+        Ok(names.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many non-journal pages sort before `name`: its position in the
+    /// A→Z list. With no name, how many there are.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn pages_before(&self, graph: Id, name: Option<&str>) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM page WHERE graph_id = ?1 AND NOT is_journal
+             AND (?2 IS NULL OR name < ?2)",
+            (graph, name),
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// A page's own blocks plus its linked references. A page that doesn't
+    /// exist yet (e.g. today's empty journal) loads as empty.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn load_page(&self, graph: Id, name: &str) -> Result<PageView> {
+        let Some(page) = page_id(&self.conn, graph, name)? else {
+            return Ok(PageView {
+                name: name.to_string(),
+                blocks: Vec::new(),
+                linked: Vec::new(),
+            });
+        };
+        Ok(PageView {
+            name: name.to_string(),
+            blocks: load_blocks(&self.conn, page)?,
+            linked: self.linked_refs(page)?,
+        })
+    }
+
+    /// Blocks on other pages that reference `page`, top-most only, grouped by
+    /// source page: journals newest first, then pages A→Z.
+    fn linked_refs(&self, page: Id) -> Result<Vec<LinkedGroup>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.page_id, p.name, p.is_journal
+             FROM block_ref r
+             JOIN block b ON b.id = r.block_id
+             JOIN page p ON p.id = b.page_id
+             WHERE r.page_id = ?1 AND b.page_id != ?1",
+        )?;
+        let mut sources: HashMap<Id, (PageInfo, Vec<Id>)> = HashMap::new();
+        let rows = stmt.query_map([page], |r| {
+            Ok((
+                r.get::<_, Id>(0)?,
+                r.get::<_, Id>(1)?,
+                PageInfo {
+                    name: r.get(2)?,
+                    is_journal: r.get(3)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (block, source, info) = row?;
+            sources
+                .entry(source)
+                .or_insert_with(|| (info, Vec::new()))
+                .1
+                .push(block);
+        }
+
+        let mut groups = Vec::new();
+        for (source, (info, referencing)) in sources {
+            let blocks = load_blocks(&self.conn, source)?;
+            let mut refs = Vec::new();
+            let mut i = 0;
+            while i < blocks.len() {
+                if referencing.contains(&blocks[i].id) {
+                    // Take the whole subtree; referencing descendants stay inside it.
+                    let end = subtree_end(&blocks, i);
+                    let base = blocks[i].depth;
+                    refs.push(LinkedRef {
+                        root: blocks[i].id,
+                        blocks: blocks[i..end]
+                            .iter()
+                            .map(|b| Block {
+                                depth: b.depth - base,
+                                content: b.content.clone(),
+                            })
+                            .collect(),
+                    });
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            groups.push(LinkedGroup { source: info, refs });
+        }
+        groups.sort_by(|a, b| {
+            let (a, b) = (&a.source, &b.source);
+            b.is_journal.cmp(&a.is_journal).then_with(|| {
+                if a.is_journal {
+                    b.name.cmp(&a.name)
+                } else {
+                    a.name.cmp(&b.name)
+                }
+            })
+        });
+        Ok(groups)
+    }
+}
+
+fn page_id(conn: &Connection, graph: Id, name: &str) -> Result<Option<Id>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM page WHERE graph_id = ?1 AND name = ?2",
+            params![graph, name],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// A page's blocks in document order (parents before children, siblings by position).
+fn load_blocks(conn: &Connection, page: Id) -> Result<Vec<StoredBlock>> {
+    let mut stmt = conn
+        .prepare("SELECT id, parent_id, position, content FROM block WHERE page_id = ?1 ORDER BY position DESC, id DESC")?;
+    let mut children: HashMap<Option<Id>, Vec<StoredBlock>> = HashMap::new();
+    let rows = stmt.query_map([page], |r| {
+        Ok(StoredBlock {
+            id: r.get(0)?,
+            parent: r.get(1)?,
+            position: r.get(2)?,
+            depth: 0,
+            content: r.get(3)?,
+        })
+    })?;
+    for row in rows {
+        let block = row?;
+        children.entry(block.parent).or_default().push(block);
+    }
+    // Depth-first walk. Child lists are in reverse order, so `pop` yields them in order.
+    let mut out = Vec::new();
+    let mut stack = children.remove(&None).unwrap_or_default();
+    while let Some(block) = stack.pop() {
+        for mut child in children.remove(&Some(block.id)).unwrap_or_default() {
+            child.depth = block.depth + 1;
+            stack.push(child);
+        }
+        out.push(block);
+    }
+    Ok(out)
+}
+
+/// Index just past the subtree that starts at `start`.
+fn subtree_end(blocks: &[StoredBlock], start: usize) -> usize {
+    let depth = blocks[start].depth;
+    blocks[start + 1..]
+        .iter()
+        .position(|b| b.depth <= depth)
+        .map_or(blocks.len(), |n| start + 1 + n)
+}

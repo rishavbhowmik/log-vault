@@ -1,0 +1,114 @@
+//! Verifies the data rules from scratch. Used by tests and debug builds.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use lv_core::{extract_refs, is_journal_name, is_valid_name};
+
+use crate::{Db, Id, load_blocks};
+
+impl Db {
+    /// Checks data rules 1, 5, 6 and 8 for a graph by re-reading everything.
+    /// `open` is the page the editor has open (exempt from rule 1).
+    ///
+    /// # Errors
+    /// A description of the first violation found.
+    pub fn check_integrity(&self, graph: Id, open: Option<&str>) -> Result<(), String> {
+        self.check(graph, open).map_err(|e| e.to_string())?
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn check(&self, graph: Id, open: Option<&str>) -> crate::Result<Result<(), String>> {
+        let conn = &self.conn;
+
+        // Rule 6: no dangling ids anywhere, nothing crossing graphs.
+        if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Ok(Err("a row points to something that doesn't exist".into()));
+        }
+        let crossing: bool = conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM block_ref r
+                 JOIN block b ON b.id = r.block_id
+                 JOIN page source ON source.id = b.page_id
+                 JOIN page target ON target.id = r.page_id
+                 WHERE source.graph_id != target.graph_id)",
+            [],
+            |r| r.get(0),
+        )?;
+        if crossing {
+            return Ok(Err("a reference crosses graphs".into()));
+        }
+
+        let pages: Vec<(Id, String, bool)> = conn
+            .prepare("SELECT id, name, is_journal FROM page WHERE graph_id = ?1")?
+            .query_map([graph], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let page_ids: HashMap<&str, Id> = pages
+            .iter()
+            .map(|(id, name, _)| (name.as_str(), *id))
+            .collect();
+
+        for (page, name, is_journal) in &pages {
+            if !is_valid_name(name) || *is_journal != is_journal_name(name) {
+                return Ok(Err(format!(
+                    "page \"{name}\" has a bad name or journal flag"
+                )));
+            }
+
+            // Rule 8: a sound tree. Every row must be reachable from the top
+            // (so no cycles, and parents are in the same page), and sibling
+            // positions must be unique.
+            let blocks = load_blocks(conn, *page)?;
+            let rows: i64 = conn.query_row(
+                "SELECT count(*) FROM block WHERE page_id = ?1",
+                [page],
+                |r| r.get(0),
+            )?;
+            if i64::try_from(blocks.len()) != Ok(rows) {
+                return Ok(Err(format!("page \"{name}\" has blocks outside its tree")));
+            }
+            let mut seen = HashSet::new();
+            if !blocks.iter().all(|b| seen.insert((b.parent, b.position))) {
+                return Ok(Err(format!(
+                    "page \"{name}\" has two siblings at one position"
+                )));
+            }
+
+            // Rule 5: the index equals what the text says.
+            for block in &blocks {
+                let mut expected = BTreeSet::new();
+                for target in extract_refs(&block.content) {
+                    match page_ids.get(target.as_str()) {
+                        Some(id) => expected.insert(*id),
+                        None => {
+                            return Ok(Err(format!("[[{target}]] is referenced but has no page")));
+                        }
+                    };
+                }
+                let indexed: BTreeSet<Id> = conn
+                    .prepare_cached("SELECT page_id FROM block_ref WHERE block_id = ?1")?
+                    .query_map([block.id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                if indexed != expected {
+                    return Ok(Err(format!(
+                        "index is stale for block {} of \"{name}\"",
+                        block.id
+                    )));
+                }
+            }
+
+            // Rule 1: content or references (or open in the editor).
+            let has_content = blocks.iter().any(|b| !b.content.is_empty());
+            let referenced: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM block_ref WHERE page_id = ?1)",
+                [page],
+                |r| r.get(0),
+            )?;
+            if !has_content && !referenced && open != Some(name.as_str()) {
+                return Ok(Err(format!(
+                    "page \"{name}\" has no content and no references"
+                )));
+            }
+        }
+        Ok(Ok(()))
+    }
+}

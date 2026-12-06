@@ -13,3 +13,8 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+
+# Dependencies (incl. the bundled SQLCipher/OpenSSL C code) are optimised even
+# in debug builds, so unlocking a database isn't artificially slow.
+[profile.dev.package."*"]
+opt-level = 2

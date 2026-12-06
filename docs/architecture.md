@@ -2,8 +2,25 @@
 
 ```
 log-vault   the app: screens, keys, editor (ratatui + tui-textarea)
-lv-store    the encrypted database (SQLCipher)
-lv-core     plain data types
+lv-store    the encrypted database (SQLCipher): blocks, reference index, integrity check
+lv-core     pure logic: block text format, [[references]], block diff
 ```
 
-The screen never freezes: database work runs on its own thread, and results come back to the app as messages.
+## The app, in four parts
+| Part | Job |
+|---|---|
+| `app`, `editor` | All UI state. `update(event)` changes it and returns *effects*. No terminal, no I/O. |
+| `backend` | Runs effects against the database. One effect in, one reply out. |
+| `ui` | Draws the state. Never changes it. |
+| `main` | Terminal setup and the loop that connects the three. |
+
+## Never frozen
+Three threads, joined by channels:
+- **main** handles events and draws
+- **input** reads keys and mouse
+- **worker** does all database work, one effect at a time, in order
+
+Anything slow (unlocking, saving, renaming) happens on the worker. While it runs, the status bar shows a spinner and what it is doing.
+
+## Tested without a terminal
+Because `update` is plain state-in, effects-out, the flow tests feed it key presses and run the effects inline against a real encrypted database.

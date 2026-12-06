@@ -6,12 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 color-eyre = "0.6.5"
 lv-core = { version = "0.1.0", path = "../lv-core" }
 lv-store = { version = "0.1.0", path = "../lv-store" }
 ratatui = "0.29.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
 tui-textarea = "0.7.0"
+unicode-width = "0.2.0"
+zeroize = "1.9.2"
 
 [lints]
 workspace = true

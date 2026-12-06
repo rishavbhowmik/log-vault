@@ -1,0 +1,389 @@
+//! All writes. Each public function is one transaction.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use lv_core::{Block, extract_refs, is_journal_name, is_valid_name, match_blocks, rewrite_refs};
+use rusqlite::{Transaction, params};
+
+use crate::{
+    Db, Error, Id, Outcome, PageInfo, Result, StoredBlock, load_blocks, page_id, subtree_end,
+};
+
+/// A block to store: the old id it continues (if any), its depth and content.
+type Planned<'a> = (Option<Id>, usize, &'a str);
+
+impl Db {
+    /// Replaces a page's own blocks with `new`. Only changed blocks are written.
+    ///
+    /// `open` is the page currently open in the editor; it is never removed.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn save_page(
+        &mut self,
+        graph: Id,
+        name: &str,
+        new: &[Block],
+        open: Option<&str>,
+    ) -> Result<Outcome> {
+        let tx = self.conn.transaction()?;
+        let mut out = Outcome::default();
+        let page = match page_id(&tx, graph, name)? {
+            Some(id) => id,
+            None if new.is_empty() => return Ok(out),
+            None => ensure_page(&tx, graph, name)?.0,
+        };
+        let old = load_blocks(&tx, page)?;
+        let matches = match_blocks(
+            &contents(&old),
+            &new.iter().map(|b| b.content.as_str()).collect::<Vec<_>>(),
+        );
+        let plan: Vec<Planned> = new
+            .iter()
+            .zip(matches)
+            .map(|(b, m)| (m.map(|i| old[i].id), b.depth, b.content.as_str()))
+            .collect();
+
+        let mut lost = BTreeSet::from([page]);
+        write_blocks(&tx, graph, page, &old, &plan, &mut out, &mut lost)?;
+        sweep(&tx, &lost, open, &mut out)?;
+        tx.commit()?;
+        self.debug_check(graph, open);
+        Ok(out)
+    }
+
+    /// Replaces the sibling subtrees rooted at `roots` (as shown in a linked
+    /// reference) with `new`, whose depths are relative to the roots.
+    /// Blocks outside those subtrees keep their ids and are not written.
+    ///
+    /// Returns the new top-level block ids, to use as `roots` next time.
+    ///
+    /// # Errors
+    /// `NotFound` if `roots` are no longer adjacent siblings of one page in `graph`.
+    pub fn save_subtree(
+        &mut self,
+        graph: Id,
+        roots: &[Id],
+        new: &[Block],
+        open: Option<&str>,
+    ) -> Result<(Outcome, Vec<Id>)> {
+        let tx = self.conn.transaction()?;
+        let first = *roots.first().ok_or(Error::NotFound)?;
+        let page: Id = tx
+            .query_row(
+                "SELECT b.page_id FROM block b JOIN page p ON p.id = b.page_id WHERE b.id = ?1 AND p.graph_id = ?2",
+                params![first, graph],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::NotFound)?;
+        let old = load_blocks(&tx, page)?;
+
+        // Locate the range [start, end) the roots cover, and check they are
+        // exactly its top-level blocks.
+        let start = old
+            .iter()
+            .position(|b| b.id == first)
+            .ok_or(Error::NotFound)?;
+        let base = old[start].depth;
+        let mut end = start;
+        for root in roots {
+            if old
+                .get(end)
+                .is_none_or(|b| b.id != *root || b.depth != base)
+            {
+                return Err(Error::NotFound);
+            }
+            end = subtree_end(&old, end);
+        }
+
+        let inside = &old[start..end];
+        let matches = match_blocks(
+            &contents(inside),
+            &new.iter().map(|b| b.content.as_str()).collect::<Vec<_>>(),
+        );
+        let mut plan: Vec<Planned> = old[..start].iter().map(keep).collect();
+        plan.extend(
+            new.iter()
+                .zip(matches)
+                .map(|(b, m)| (m.map(|i| inside[i].id), base + b.depth, b.content.as_str())),
+        );
+        plan.extend(old[end..].iter().map(keep));
+
+        let mut out = Outcome::default();
+        let mut lost = BTreeSet::from([page]);
+        let ids = write_blocks(&tx, graph, page, &old, &plan, &mut out, &mut lost)?;
+        let new_roots = new
+            .iter()
+            .zip(&ids[start..])
+            .filter(|(b, _)| b.depth == 0)
+            .map(|(_, id)| *id)
+            .collect();
+        sweep(&tx, &lost, open, &mut out)?;
+        tx.commit()?;
+        self.debug_check(graph, open);
+        Ok((out, new_roots))
+    }
+
+    /// Call when the editor leaves a page: removes it if it has no content and
+    /// no references. Returns the page if it was removed.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn leave_page(&mut self, graph: Id, name: &str) -> Result<Option<PageInfo>> {
+        let tx = self.conn.transaction()?;
+        let mut out = Outcome::default();
+        if let Some(page) = page_id(&tx, graph, name)? {
+            sweep(&tx, &BTreeSet::from([page]), None, &mut out)?;
+        }
+        tx.commit()?;
+        self.debug_check(graph, None);
+        Ok(out.removed.pop())
+    }
+
+    /// Renames a page and rewrites every `[[old]]` to `[[new]]`. Only blocks
+    /// in the reference index for `old` are touched.
+    ///
+    /// If `new` exists: fails with `MergeNeeded` unless `merge` is set, in
+    /// which case `old`'s blocks move to the end of `new` and `old` is removed.
+    ///
+    /// # Errors
+    /// `InvalidName`, `DateName`, `JournalRename`, `NotFound`, `MergeNeeded`.
+    pub fn rename_page(
+        &mut self,
+        graph: Id,
+        old: &str,
+        new: &str,
+        merge: bool,
+        open: Option<&str>,
+    ) -> Result<Outcome> {
+        if !is_valid_name(new) || new == old {
+            return Err(Error::InvalidName);
+        }
+        if is_journal_name(new) {
+            return Err(Error::DateName);
+        }
+        if is_journal_name(old) {
+            return Err(Error::JournalRename);
+        }
+        let tx = self.conn.transaction()?;
+        let old_id = page_id(&tx, graph, old)?.ok_or(Error::NotFound)?;
+        let target = page_id(&tx, graph, new)?;
+        if target.is_some() && !merge {
+            return Err(Error::MergeNeeded(new.to_string()));
+        }
+
+        let mut out = Outcome::default();
+        let referencing: Vec<(Id, String)> = tx
+            .prepare("SELECT b.id, b.content FROM block b JOIN block_ref r ON r.block_id = b.id WHERE r.page_id = ?1")?
+            .query_map([old_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (block, content) in referencing {
+            if let Some(rewritten) = rewrite_refs(&content, old, new) {
+                tx.execute(
+                    "UPDATE block SET content = ?1 WHERE id = ?2",
+                    params![rewritten, block],
+                )?;
+                out.updated += 1;
+            }
+        }
+
+        match target {
+            None => {
+                tx.execute(
+                    "UPDATE page SET name = ?1 WHERE id = ?2",
+                    params![new, old_id],
+                )?;
+            }
+            Some(target) => {
+                // Append old's top-level blocks after the target's.
+                tx.execute(
+                    "UPDATE block SET position = position + (
+                         SELECT COALESCE(MAX(position) + 1, 0) FROM block WHERE page_id = ?2 AND parent_id IS NULL
+                     ) WHERE page_id = ?1 AND parent_id IS NULL",
+                    params![old_id, target],
+                )?;
+                tx.execute(
+                    "UPDATE block SET page_id = ?2 WHERE page_id = ?1",
+                    params![old_id, target],
+                )?;
+                // A block may already reference both pages: keep one index row.
+                tx.execute(
+                    "UPDATE OR IGNORE block_ref SET page_id = ?2 WHERE page_id = ?1",
+                    params![old_id, target],
+                )?;
+                tx.execute("DELETE FROM block_ref WHERE page_id = ?1", [old_id])?;
+                tx.execute("DELETE FROM page WHERE id = ?1", [old_id])?;
+            }
+        }
+        tx.commit()?;
+        self.debug_check(graph, if open == Some(old) { Some(new) } else { open });
+        Ok(out)
+    }
+
+    /// Debug builds re-verify every data rule after every write.
+    #[cfg_attr(not(debug_assertions), allow(clippy::unused_self))]
+    fn debug_check(&self, graph: Id, open: Option<&str>) {
+        #[cfg(debug_assertions)]
+        if let Err(problem) = self.check_integrity(graph, open) {
+            panic!("integrity violated: {problem}");
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (graph, open);
+    }
+}
+
+/// A stored block that stays exactly as it is.
+fn keep(b: &StoredBlock) -> Planned<'_> {
+    (Some(b.id), b.depth, b.content.as_str())
+}
+
+fn contents(blocks: &[StoredBlock]) -> Vec<&str> {
+    blocks.iter().map(|b| b.content.as_str()).collect()
+}
+
+/// Returns the page's id, creating the page if needed (`true` if created).
+fn ensure_page(tx: &Transaction, graph: Id, name: &str) -> Result<(Id, bool)> {
+    if let Some(id) = page_id(tx, graph, name)? {
+        return Ok((id, false));
+    }
+    tx.execute(
+        "INSERT INTO page (graph_id, name, is_journal) VALUES (?1, ?2, ?3)",
+        params![graph, name, is_journal_name(name)],
+    )?;
+    Ok((tx.last_insert_rowid(), true))
+}
+
+/// Makes the page's blocks equal `plan`, writing only rows that differ from
+/// `old`, and keeps the reference index in step. Returns the id of every
+/// planned block, in order. Pages that lost a reference are added to `lost`.
+fn write_blocks(
+    tx: &Transaction,
+    graph: Id,
+    page: Id,
+    old: &[StoredBlock],
+    plan: &[Planned],
+    out: &mut Outcome,
+    lost: &mut BTreeSet<Id>,
+) -> Result<Vec<Id>> {
+    let old_by_id: HashMap<Id, &StoredBlock> = old.iter().map(|b| (b.id, b)).collect();
+    let mut ids = Vec::with_capacity(plan.len());
+    let mut ancestors: Vec<Id> = Vec::new(); // ids of the current block's ancestors
+    let mut next_position: Vec<i64> = Vec::new(); // per depth, under the current parent
+
+    for &(keep, depth, content) in plan {
+        let depth = depth.min(ancestors.len());
+        ancestors.truncate(depth);
+        next_position.truncate(depth + 1);
+        if next_position.len() == depth {
+            next_position.push(0);
+        }
+        let parent = ancestors.last().copied();
+        let position = next_position[depth];
+        next_position[depth] += 1;
+
+        let id = if let Some(before) = keep.and_then(|id| old_by_id.get(&id)) {
+            if before.parent != parent || before.position != position || before.content != content {
+                tx.execute(
+                    "UPDATE block SET parent_id = ?1, position = ?2, content = ?3 WHERE id = ?4",
+                    params![parent, position, content, before.id],
+                )?;
+                out.updated += 1;
+            }
+            if before.content != content {
+                index_block(tx, graph, before.id, content, out, lost)?;
+            }
+            before.id
+        } else {
+            tx.execute(
+                "INSERT INTO block (page_id, parent_id, position, content) VALUES (?1, ?2, ?3, ?4)",
+                params![page, parent, position, content],
+            )?;
+            out.inserted += 1;
+            let id = tx.last_insert_rowid();
+            index_block(tx, graph, id, content, out, lost)?;
+            id
+        };
+        ids.push(id);
+        ancestors.push(id);
+    }
+
+    let kept: HashSet<Id> = ids.iter().copied().collect();
+    for gone in old.iter().filter(|b| !kept.contains(&b.id)) {
+        lost.extend(ref_targets(tx, gone.id)?);
+        // The index rows go with the block (ON DELETE CASCADE).
+        tx.execute("DELETE FROM block WHERE id = ?1", [gone.id])?;
+        out.deleted += 1;
+    }
+    Ok(ids)
+}
+
+fn ref_targets(tx: &Transaction, block: Id) -> Result<BTreeSet<Id>> {
+    let mut stmt = tx.prepare_cached("SELECT page_id FROM block_ref WHERE block_id = ?1")?;
+    let targets = stmt
+        .query_map([block], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(targets)
+}
+
+/// Makes the index rows of one block match its content.
+fn index_block(
+    tx: &Transaction,
+    graph: Id,
+    block: Id,
+    content: &str,
+    out: &mut Outcome,
+    lost: &mut BTreeSet<Id>,
+) -> Result<()> {
+    let before = ref_targets(tx, block)?;
+    let mut after = BTreeSet::new();
+    for name in extract_refs(content) {
+        let (page, created) = ensure_page(tx, graph, &name)?;
+        if created {
+            out.created.push(name);
+        }
+        after.insert(page);
+    }
+    for page in before.difference(&after) {
+        tx.execute(
+            "DELETE FROM block_ref WHERE block_id = ?1 AND page_id = ?2",
+            params![block, page],
+        )?;
+        lost.insert(*page);
+    }
+    for page in after.difference(&before) {
+        tx.execute(
+            "INSERT INTO block_ref (block_id, page_id) VALUES (?1, ?2)",
+            params![block, page],
+        )?;
+    }
+    Ok(())
+}
+
+/// Data rule 1: removes each candidate page that has neither content nor
+/// references, except the open page.
+fn sweep(
+    tx: &Transaction,
+    candidates: &BTreeSet<Id>,
+    open: Option<&str>,
+    out: &mut Outcome,
+) -> Result<()> {
+    for page in candidates {
+        let (name, is_journal, alive): (String, bool, bool) = tx.query_row(
+            "SELECT name, is_journal,
+                    EXISTS (SELECT 1 FROM block WHERE page_id = ?1 AND content != '')
+                    OR EXISTS (SELECT 1 FROM block_ref WHERE page_id = ?1)
+             FROM page WHERE id = ?1",
+            [page],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if alive || open == Some(name.as_str()) {
+            continue;
+        }
+        // Only empty blocks can remain, and those reference nothing.
+        tx.execute("DELETE FROM block WHERE page_id = ?1", [page])?;
+        tx.execute("DELETE FROM page WHERE id = ?1", [page])?;
+        out.created.retain(|created| *created != name);
+        out.removed.push(PageInfo { name, is_journal });
+    }
+    Ok(())
+}
