@@ -8,8 +8,9 @@ use ratatui::crossterm::event::{
 
 use crate::backend::{Effect, IMPORTING, Reply};
 use crate::config::Config;
-use crate::editor::Editor;
+use crate::editor::{Editor, Memory, Mode};
 use crate::input::LineInput;
+use crate::options::{Options, Outcome};
 
 pub const MIN_PASSWORD_CHARS: usize = 8;
 /// Screen row of the database file line, and of the first form field.
@@ -20,6 +21,8 @@ pub const FORM_FIRST_ROW: u16 = 6;
 pub enum Event {
     Key(KeyEvent),
     Mouse(MouseEvent),
+    /// Text pasted into the terminal, all at once.
+    Paste(String),
     Resize(u16, u16),
     /// Every 100 ms: drives the spinner, autosave and alert timeouts.
     Tick,
@@ -131,6 +134,8 @@ pub struct App {
     pub warning: Option<String>,
     /// An export file to import once the database is open (`--import`).
     pub import: Option<String>,
+    /// The options screen, when it is open.
+    pub options: Option<Options>,
     /// Set when the app should exit.
     pub quit: bool,
     quitting: bool,
@@ -159,6 +164,7 @@ impl App {
             ticks: 0,
             warning,
             import: None,
+            options: None,
             quit: false,
             quitting: false,
             quit_unsaved: false,
@@ -180,8 +186,13 @@ impl App {
                 self.key(key, &mut fx);
             }
             Event::Mouse(mouse) if !self.quitting => self.mouse(mouse, &mut fx),
+            Event::Paste(text) if !self.quitting && !self.importing() && self.options.is_none() => {
+                if let Screen::Editor(editor) = &mut self.screen {
+                    editor.paste(&text, self.size);
+                }
+            }
             Event::Reply(reply) => self.reply(reply, &mut fx),
-            Event::Key(_) | Event::Mouse(_) => {}
+            Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => {}
         }
         self.busy.extend(fx.iter().map(Effect::label));
         fx
@@ -213,6 +224,25 @@ impl App {
         if self.importing() {
             return;
         }
+        if let Screen::Editor(editor) = &mut self.screen {
+            if let Some(options) = &mut self.options {
+                match options.key(key, &mut self.config) {
+                    Outcome::Nothing => {}
+                    Outcome::Close => self.options = None,
+                    // Applied at once, and written to the file at once.
+                    Outcome::Changed(change) => {
+                        editor.apply(&self.config);
+                        fx.push(Effect::SetConfig(change));
+                    }
+                }
+                return;
+            }
+            let moving = matches!(editor.mode, Mode::Nav(_)) && editor.popup.is_none();
+            if moving && !editor.loading && key.code == KeyCode::Char('o') {
+                self.options = Some(Options::default());
+                return;
+            }
+        }
         match &mut self.screen {
             // The form ignores input while the database is being opened.
             Screen::Database(form) if self.busy.is_empty() => fx.extend(form.key(key)),
@@ -222,7 +252,7 @@ impl App {
     }
 
     fn mouse(&mut self, mouse: MouseEvent, fx: &mut Vec<Effect>) {
-        if self.importing() {
+        if self.importing() || self.options.is_some() {
             return;
         }
         match &mut self.screen {
@@ -248,11 +278,15 @@ impl App {
             (Reply::Bye, _) => self.quit = self.quitting,
             (Reply::Session(Ok(mut session)), _) => {
                 let notice = session.notice.take();
-                let mut editor = Editor::new(
-                    *session,
-                    self.today.clone(),
-                    self.config.editor_width_percent,
-                );
+                // What was remembered about pages lasts until the app quits.
+                let memory = match &mut self.screen {
+                    Screen::Editor(old) => {
+                        old.remember();
+                        std::mem::take(&mut old.memory)
+                    }
+                    Screen::Database(_) => Memory::default(),
+                };
+                let mut editor = Editor::new(*session, self.today.clone(), &self.config, memory);
                 if let Some(message) = self.warning.take().or(notice) {
                     editor.set_alert(message);
                 }

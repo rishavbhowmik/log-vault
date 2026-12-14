@@ -1,9 +1,133 @@
 //! The optional `config.toml`. See the spec, "Config file".
 
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
 use serde::Deserialize;
+
+/// The colours the options screen steps through, as written in the file.
+pub const COLORS: [&str; 16] = [
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "gray",
+    "darkgray",
+    "lightred",
+    "lightgreen",
+    "lightyellow",
+    "lightblue",
+    "lightmagenta",
+    "lightcyan",
+    "white",
+];
+
+/// Ctrl + these letters already do something (or are how a terminal sends
+/// Tab, Enter and Backspace), so they can't be given to undo or redo.
+const TAKEN: &str = "qfocxyaekjimh";
+
+/// Which long text continues on the next row instead of being cut with `…`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent on/off settings, one per key of [wrap]"
+)]
+pub struct Wrap {
+    pub blocks: bool,
+    pub focused_block: bool,
+    /// Page names in the titles of the boxes.
+    pub titles: bool,
+    /// Names in the pages list.
+    pub pages_list: bool,
+}
+
+/// A key for an action: Ctrl or Alt plus a letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyBind {
+    pub alt: bool,
+    pub letter: char,
+}
+
+impl KeyBind {
+    const fn ctrl(letter: char) -> Self {
+        Self { alt: false, letter }
+    }
+
+    /// Reads `ctrl-z` or `alt-z`.
+    ///
+    /// # Errors
+    /// Says what is wrong with it.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let lower = text.trim().to_lowercase();
+        let (alt, letter) = match lower.split_once('-') {
+            Some(("ctrl", letter)) => (false, letter),
+            Some(("alt", letter)) => (true, letter),
+            _ => return Err(format!("\"{text}\" is not a key like ctrl-z or alt-z")),
+        };
+        let mut letters = letter.chars();
+        match (letters.next(), letters.next()) {
+            (Some(letter), None) if letter.is_ascii_lowercase() => Self { alt, letter }.allowed(),
+            _ => Err(format!("\"{text}\" must end in one letter")),
+        }
+    }
+
+    /// The key that was pressed, if it can be used for an action.
+    ///
+    /// # Errors
+    /// Says why it can't.
+    pub fn pressed(key: KeyEvent) -> Result<Self, String> {
+        let alt = key.modifiers == KeyModifiers::ALT;
+        match key.code {
+            KeyCode::Char(c)
+                if c.is_ascii_alphabetic() && (alt || key.modifiers == KeyModifiers::CONTROL) =>
+            {
+                Self {
+                    alt,
+                    letter: c.to_ascii_lowercase(),
+                }
+                .allowed()
+            }
+            _ => Err("Use Ctrl or Alt with a letter".into()),
+        }
+    }
+
+    fn allowed(self) -> Result<Self, String> {
+        if !self.alt && TAKEN.contains(self.letter) {
+            return Err(format!("{} is already used", self.label()));
+        }
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn matches(self, key: KeyEvent) -> bool {
+        let modifier = if self.alt {
+            KeyModifiers::ALT
+        } else {
+            KeyModifiers::CONTROL
+        };
+        key.modifiers == modifier
+            && matches!(key.code, KeyCode::Char(c) if c.to_ascii_lowercase() == self.letter)
+    }
+
+    /// As shown on screen: `Ctrl-Z`.
+    #[must_use]
+    pub fn label(self) -> String {
+        let modifier = if self.alt { "Alt" } else { "Ctrl" };
+        format!("{modifier}-{}", self.letter.to_ascii_uppercase())
+    }
+}
+
+/// As written in the file: `ctrl-z`.
+impl fmt::Display for KeyBind {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.label().to_lowercase())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -11,6 +135,9 @@ pub struct Config {
     pub accent: Color,
     pub border: Color,
     pub error: Color,
+    pub wrap: Wrap,
+    pub undo: KeyBind,
+    pub redo: KeyBind,
 }
 
 impl Default for Config {
@@ -20,8 +147,32 @@ impl Default for Config {
             accent: Color::Cyan,
             border: Color::DarkGray,
             error: Color::Red,
+            wrap: Wrap {
+                blocks: true,
+                focused_block: true,
+                titles: false,
+                pages_list: false,
+            },
+            undo: KeyBind::ctrl('z'),
+            redo: KeyBind::ctrl('r'),
         }
     }
+}
+
+/// A value to write into the config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Setting {
+    Bool(bool),
+    Number(u16),
+    Text(String),
+}
+
+/// One changed setting: `[table]`, `key`, and its new value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub table: &'static str,
+    pub key: &'static str,
+    pub value: Setting,
 }
 
 #[derive(Deserialize, Default)]
@@ -31,6 +182,26 @@ struct File {
     layout: Layout,
     #[serde(default)]
     theme: Theme,
+    #[serde(default)]
+    wrap: WrapFile,
+    #[serde(default)]
+    keys: Keys,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct WrapFile {
+    blocks: Option<bool>,
+    focused_block: Option<bool>,
+    titles: Option<bool>,
+    pages_list: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Keys {
+    undo: Option<String>,
+    redo: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -73,7 +244,81 @@ impl Config {
         color(file.theme.accent, &mut config.accent)?;
         color(file.theme.border, &mut config.border)?;
         color(file.theme.error, &mut config.error)?;
+        let wrap = &mut config.wrap;
+        wrap.blocks = file.wrap.blocks.unwrap_or(wrap.blocks);
+        wrap.focused_block = file.wrap.focused_block.unwrap_or(wrap.focused_block);
+        wrap.titles = file.wrap.titles.unwrap_or(wrap.titles);
+        wrap.pages_list = file.wrap.pages_list.unwrap_or(wrap.pages_list);
+        if let Some(key) = file.keys.undo {
+            config.undo = KeyBind::parse(&key)?;
+        }
+        if let Some(key) = file.keys.redo {
+            config.redo = KeyBind::parse(&key)?;
+        }
+        if config.undo == config.redo {
+            return Err("undo and redo can't be the same key".into());
+        }
         Ok(config)
+    }
+
+    /// The text of a config file with one setting changed. Everything else
+    /// (comments, spacing, order, other settings) stays byte for byte.
+    ///
+    /// # Errors
+    /// The text is not valid TOML, or `[table]` is something else than a table.
+    pub fn edit(text: &str, change: &Change) -> Result<String, String> {
+        let broken = || "config.toml has a mistake. Fix it there first".to_string();
+        let mut file: toml_edit::DocumentMut = text.parse().map_err(|_| broken())?;
+        let new: toml_edit::Value = match &change.value {
+            Setting::Bool(value) => (*value).into(),
+            Setting::Number(value) => i64::from(*value).into(),
+            Setting::Text(value) => value.as_str().into(),
+        };
+        if !file.contains_key(change.table) {
+            // A new table goes at the end, after any comments that close the file.
+            let mut table = toml_edit::Table::new();
+            let closing = file.trailing().as_str().unwrap_or("").to_string();
+            if !closing.is_empty() {
+                table.decor_mut().set_prefix(format!("{closing}\n"));
+                file.set_trailing("");
+            }
+            file.insert(change.table, toml_edit::Item::Table(table));
+        }
+        let table = file
+            .get_mut(change.table)
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .ok_or_else(broken)?;
+        match table.get_mut(change.key).map(toml_edit::Item::as_value_mut) {
+            // Keep what is written around the old value, e.g. a comment after it.
+            Some(Some(old)) => {
+                let around = old.decor().clone();
+                *old = new;
+                *old.decor_mut() = around;
+            }
+            Some(None) => return Err(broken()),
+            None => {
+                table.insert(change.key, toml_edit::value(new));
+            }
+        }
+        Ok(file.to_string())
+    }
+
+    /// Changes one setting in the config file, creating the file if needed.
+    ///
+    /// # Errors
+    /// The file can't be read as TOML, or can't be written.
+    pub fn write(path: &Path, change: &Change) -> Result<(), String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("Can't read config.toml: {error}")),
+        };
+        let text = Self::edit(&text, change)?;
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(path, text));
+        written.map_err(|error| format!("Can't write config.toml: {error}"))
     }
 
     /// Where the config file lives: `$XDG_CONFIG_HOME/log-vault/config.toml`,
@@ -146,6 +391,75 @@ mod tests {
         assert!(Config::parse("[layout]\neditor_width_percent = 5").is_err());
         assert!(Config::parse("[theme]\naccent = \"not a color\"").is_err());
         assert!(Config::parse("[theme]\nunknown = 1").is_err());
+
+        let config = Config::parse("[wrap]\ntitles = true\n[keys]\nundo = \"alt-u\"").unwrap();
+        assert!(config.wrap.titles && config.wrap.blocks);
+        assert_eq!(
+            (config.undo.label(), config.redo.label()),
+            ("Alt-U".into(), "Ctrl-R".into())
+        );
+        for bad in [
+            "undo = \"ctrl-q\"",
+            "undo = \"z\"",
+            "undo = \"ctrl-zz\"",
+            "undo = \"ctrl-r\"",
+        ] {
+            assert!(Config::parse(&format!("[keys]\n{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn changing_a_setting_keeps_the_rest_of_the_file() {
+        let change = |table, key, value| Change { table, key, value };
+        let wrap = change("wrap", "blocks", Setting::Bool(false));
+        // However the setting is written, only its value changes.
+        for (before, after) in [
+            (
+                "# mine\n[wrap]   # how text wraps\nblocks = true  # long lines\n\ntitles=false\n",
+                "# mine\n[wrap]   # how text wraps\nblocks = false  # long lines\n\ntitles=false\n",
+            ),
+            (
+                "wrap.blocks = true # dotted\n",
+                "wrap.blocks = false # dotted\n",
+            ),
+            (
+                "wrap = { titles = true, blocks = true } # inline\n",
+                "wrap = { titles = true, blocks = false } # inline\n",
+            ),
+            // Not there yet: added under its table.
+            (
+                "[wrap]\ntitles = true\n",
+                "[wrap]\ntitles = true\nblocks = false\n",
+            ),
+            (
+                "# only a comment\n",
+                "# only a comment\n\n[wrap]\nblocks = false\n",
+            ),
+            ("", "[wrap]\nblocks = false\n"),
+        ] {
+            assert_eq!(
+                Config::edit(before, &wrap).as_deref(),
+                Ok(after),
+                "{before}"
+            );
+        }
+        let text = Config::edit(
+            "",
+            &change("layout", "editor_width_percent", Setting::Number(50)),
+        );
+        let text = Config::edit(
+            &text.unwrap(),
+            &change("keys", "undo", Setting::Text("alt-u".into())),
+        );
+        let config = Config::parse(&text.unwrap()).unwrap();
+        assert_eq!(
+            (config.editor_width_percent, config.undo.label()),
+            (50, "Alt-U".into())
+        );
+
+        // A file with a mistake is never written over.
+        assert!(Config::edit("[wrap\nblocks = true", &wrap).is_err());
+        assert!(Config::edit("wrap = 3", &wrap).is_err());
     }
 
     #[cfg(unix)]

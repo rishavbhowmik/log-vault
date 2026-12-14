@@ -8,6 +8,8 @@ use lv_core::{Block, is_journal_name, parse, render};
 use lv_store::{Db, Error, GraphInfo, Id, PageInfo, PageView};
 use zeroize::Zeroizing;
 
+use crate::config::{Change, Config};
+
 /// The spinner's words while an import runs.
 pub const IMPORTING: &str = "Importing…";
 
@@ -63,6 +65,8 @@ pub enum Effect {
         path: String,
         leave: String,
     },
+    /// Write one changed setting into the config file.
+    SetConfig(Change),
     Quit {
         leave: Option<String>,
     },
@@ -78,7 +82,7 @@ impl Effect {
             Self::SavePage { .. } | Self::SaveLinked { .. } | Self::Quit { .. } => "Saving…",
             Self::OpenPage { .. } | Self::StepPage { .. } => "Opening page…",
             // Too quick and too frequent to announce.
-            Self::View { .. } => "",
+            Self::View { .. } | Self::SetConfig(_) => "",
             Self::OpenGraph { .. } => "Opening graph…",
             Self::CreateGraph { .. } => "Creating graph…",
             Self::Rename { .. } => "Renaming…",
@@ -157,6 +161,8 @@ pub enum Reply {
     Lists(Lists),
     /// Answer to [`Effect::StepPage`] when there is no page to step to.
     Stay,
+    /// Done, with nothing to show.
+    Done,
     NeedsMerge {
         old: String,
         new: String,
@@ -176,6 +182,8 @@ pub struct Backend {
     next_key: u64,
     view: View,
     pages_top: usize,
+    /// The config file the options screen writes to.
+    pub config_path: Option<PathBuf>,
 }
 
 impl Backend {
@@ -190,6 +198,7 @@ impl Backend {
             next_key: 0,
             view: View::default(),
             pages_top: 0,
+            config_path: None,
         }
     }
 
@@ -291,6 +300,13 @@ impl Backend {
                 })
             }
             Effect::Import { path, leave } => self.import(&path, &leave),
+            Effect::SetConfig(change) => {
+                let written = match &self.config_path {
+                    Some(path) => Config::write(path, &change),
+                    None => Err("Can't find where config.toml goes".into()),
+                };
+                Ok(written.map_or_else(Reply::Error, |()| Reply::Done))
+            }
             Effect::Quit { leave } => {
                 if let (Some(leave), Some(db)) = (leave, self.db.as_mut()) {
                     db.leave_page(self.graph, &leave)?;

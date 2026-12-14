@@ -9,5 +9,8 @@ pub mod app;
 pub mod backend;
 pub mod config;
 pub mod editor;
+pub mod history;
 pub mod input;
+pub mod options;
+pub mod outline;
 pub mod ui;

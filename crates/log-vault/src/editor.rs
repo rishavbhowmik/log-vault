@@ -1,19 +1,21 @@
 //! The editor screen's state: the two lists, page area, modes, popups.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
-use lv_core::{is_journal_name, is_valid_name, ref_spans};
-use lv_store::GraphInfo;
+use lv_core::{is_journal_name, is_valid_name, parse, ref_spans, render};
+use lv_store::{GraphInfo, Id};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use tui_textarea::{CursorMove, TextArea};
-use unicode_width::UnicodeWidthChar;
 
 use crate::backend::{Effect, Lists, PageData, Reply, Session, View};
+use crate::config::{Config, KeyBind, Wrap};
+use crate::history::{History, Kind, Place};
 use crate::input::LineInput;
+use crate::outline::{self, Row, line_of, position_at, screen_lines, text_line, width};
 
 /// Ticks (100 ms each) without typing before an automatic save.
 pub const SAVE_AFTER_TICKS: usize = 8;
@@ -21,9 +23,14 @@ pub const SAVE_AFTER_TICKS: usize = 8;
 const ALERT_TICKS: usize = 60;
 /// Columns the text sits inside its section's box: the border and a space.
 pub const TEXT_INDENT: u16 = 2;
+/// Columns of the `- ` drawn before a block.
+pub const MARKER: usize = 2;
+/// Columns always left for a block's text, however deep it is.
+const MIN_TEXT: usize = 10;
 /// The narrowest a side list gets, when the terminal has room: a date plus its marker.
 const MIN_LIST_WIDTH: u16 = 14;
 const WHEEL_LINES: usize = 3;
+const STALE: &str = "Nothing to undo: this page was changed from another page";
 
 /// The three columns of the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,48 +73,78 @@ pub enum SectionKind {
     Linked { key: u64, source: String },
 }
 
-/// One editable part of the page area.
+/// One editable part of the page area: a box of blocks.
 pub struct Section {
     pub kind: SectionKind,
-    pub text: TextArea<'static>,
+    /// Its blocks. Never empty: an empty section has one empty block.
+    pub rows: Vec<Row>,
     pub dirty: bool,
 }
 
 impl Section {
     fn new(kind: SectionKind, text: &str) -> Self {
-        let mut area = TextArea::new(text.split('\n').map(String::from).collect());
-        area.set_tab_length(2);
         Self {
             kind,
-            text: area,
+            rows: outline::rows_from_text(text),
             dirty: false,
         }
     }
 
+    /// The text that is stored for this section.
     #[must_use]
     pub fn content(&self) -> String {
-        self.text.lines().join("\n")
+        outline::text_from_rows(&self.rows)
     }
 
     fn is_blank(&self) -> bool {
-        self.text.lines().iter().all(|line| line.trim().is_empty())
+        self.rows.iter().all(|row| row.text.trim().is_empty())
+    }
+
+    /// A linked reference emptied of all text. It is deleted from its source
+    /// page, but only when you leave this page: until then you may be
+    /// retyping it, or undo the emptying.
+    fn waits(&self) -> bool {
+        matches!(self.kind, SectionKind::Linked { .. }) && self.is_blank()
     }
 }
 
 /// One row of the page area, which scrolls as a single document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocLine {
+    /// Screen line `line` of a block: the bytes `range` of its text.
     Text {
         section: usize,
         row: usize,
+        line: usize,
+        range: Range<usize>,
     },
-    /// The top and bottom border of a section's box.
-    Top(usize),
+    /// The top border of a section's box, with this part of its title.
+    Top(usize, Range<usize>),
+    /// More of a long title, when titles wrap.
+    TitleRest(usize, Range<usize>),
     Bottom(usize),
     /// The "Linked references" title.
     Title,
     /// "(none)".
     Empty,
+}
+
+/// What is remembered about a page after leaving it, until the app quits.
+struct Remembered {
+    /// The page as it should come back from the database. If it comes back
+    /// different, it was changed from elsewhere and the rest is dropped.
+    expect: Vec<(String, String)>,
+    rows: Vec<Vec<Row>>,
+    cursor: Place,
+    top: usize,
+    history: History,
+}
+
+/// Per-page memory for the session: cursor and undo history. In memory
+/// only, so deleted text held for undo is gone when the app quits.
+#[derive(Default)]
+pub struct Memory {
+    pages: HashMap<(Id, String), Remembered>,
 }
 
 /// Where things are on screen. Shared by drawing and mouse handling.
@@ -133,7 +170,12 @@ pub struct Editor {
     pub page: String,
     /// `sections[0]` is the page's own blocks; the rest are linked references.
     pub sections: Vec<Section>,
-    pub focus: usize,
+    /// The block being edited and the position in its text.
+    pub cursor: Place,
+    /// Where the selection started, in the cursor's block.
+    anchor: Option<usize>,
+    /// The screen column Up and Down try to stay in.
+    goal: Option<usize>,
     pub mode: Mode,
     pub popup: Option<Popup>,
     pub fullscreen: bool,
@@ -148,17 +190,28 @@ pub struct Editor {
     pub loading: bool,
     alert_ticks: usize,
     idle_ticks: usize,
-    history: Vec<String>,
+    /// Pages to go back to with Ctrl-O.
+    back: Vec<String>,
     /// Pages created by references typed during this visit (data rule 2).
     created: HashSet<String>,
     page_percent: u16,
+    pub wrap: Wrap,
+    undo_key: KeyBind,
+    redo_key: KeyBind,
+    /// Undo steps of the open page.
+    history: History,
+    /// The open page's undo steps were dropped: it changed while you were away.
+    stale: bool,
+    /// Text last copied or cut here.
+    clipboard: String,
+    pub memory: Memory,
     /// The view the backend was last told about.
     view: View,
 }
 
 impl Editor {
     #[must_use]
-    pub fn new(session: Session, today: String, page_percent: u16) -> Self {
+    pub fn new(session: Session, today: String, config: &Config, memory: Memory) -> Self {
         let mut editor = Self {
             graph: session.graph,
             graphs: session.graphs,
@@ -166,7 +219,9 @@ impl Editor {
             today,
             page: String::new(),
             sections: Vec::new(),
-            focus: 0,
+            cursor: Place::default(),
+            anchor: None,
+            goal: None,
             mode: Mode::Edit,
             popup: None,
             fullscreen: false,
@@ -177,16 +232,65 @@ impl Editor {
             loading: false,
             alert_ticks: 0,
             idle_ticks: 0,
-            history: Vec::new(),
+            back: Vec::new(),
             created: HashSet::new(),
-            page_percent,
+            page_percent: config.editor_width_percent,
+            wrap: config.wrap,
+            undo_key: config.undo,
+            redo_key: config.redo,
+            history: History::default(),
+            stale: false,
+            clipboard: String::new(),
+            memory,
             view: View::default(),
         };
         editor.set_page(session.page);
         editor
     }
 
+    /// Takes over settings changed on the options screen.
+    pub fn apply(&mut self, config: &Config) {
+        self.page_percent = config.editor_width_percent;
+        self.wrap = config.wrap;
+        (self.undo_key, self.redo_key) = (config.undo, config.redo);
+    }
+
+    /// What the database should give back for the page as it is now.
+    fn expected(&self) -> Vec<(String, String)> {
+        let sections = self.sections.iter().enumerate();
+        sections
+            .map(|(index, section)| {
+                let stored = render(&parse(&section.content()));
+                (self.section_title(index).to_string(), stored)
+            })
+            .collect()
+    }
+
+    /// Keeps the cursor and the undo steps of the open page for when you
+    /// come back to it. Call after its last save.
+    pub fn remember(&mut self) {
+        self.settle();
+        if self.sections.is_empty() {
+            return;
+        }
+        let key = (self.graph.id, self.page.clone());
+        // A deleted linked reference won't come back: nothing to return to.
+        if self.sections.iter().any(Section::waits) {
+            self.memory.pages.remove(&key);
+            return;
+        }
+        let remembered = Remembered {
+            expect: self.expected(),
+            rows: self.sections.iter().map(|s| s.rows.clone()).collect(),
+            cursor: self.cursor,
+            top: self.top,
+            history: std::mem::take(&mut self.history),
+        };
+        self.memory.pages.insert(key, remembered);
+    }
+
     fn set_page(&mut self, page: PageData) {
+        self.remember();
         self.page = page.name;
         self.sections = vec![Section::new(SectionKind::Own, &page.own)];
         self.sections.extend(page.linked.into_iter().map(|l| {
@@ -198,11 +302,48 @@ impl Editor {
                 &l.text,
             )
         }));
-        self.sections[0].text.move_cursor(CursorMove::Bottom);
-        self.sections[0].text.move_cursor(CursorMove::End);
-        (self.focus, self.top, self.hscroll) = (0, 0, 0);
+        (self.hscroll, self.anchor, self.goal) = (0, None, None);
         self.created.clear();
         self.loading = false;
+
+        let before = self
+            .memory
+            .pages
+            .remove(&(self.graph.id, self.page.clone()));
+        self.stale = before.is_some();
+        match before {
+            // Unchanged since you left: as you left it, to the letter.
+            Some(before) if before.expect == self.expected() => {
+                for (section, rows) in self.sections.iter_mut().zip(before.rows) {
+                    section.rows = rows;
+                }
+                (self.cursor, self.top) = (before.cursor, before.top);
+                self.history = before.history;
+                self.stale = false;
+            }
+            _ => {
+                self.history = History::default();
+                self.top = 0;
+                let own = &mut self.sections[0].rows;
+                // A journal opens ready to write: in a new block at its end.
+                if is_journal_name(&self.page) && own.last().is_some_and(|r| !r.text.is_empty()) {
+                    own.push(Row {
+                        depth: 0,
+                        text: String::new(),
+                    });
+                }
+                let row = if is_journal_name(&self.page) {
+                    own.len() - 1
+                } else {
+                    0
+                };
+                self.cursor = Place {
+                    section: 0,
+                    row,
+                    at: 0,
+                };
+            }
+        }
     }
 
     pub fn set_alert(&mut self, text: String) {
@@ -275,22 +416,113 @@ impl Editor {
         }
     }
 
+    /// The block with the cursor.
+    fn row(&self) -> &Row {
+        &self.sections[self.cursor.section].rows[self.cursor.row]
+    }
+
+    /// The selected part of the cursor's block, if any.
+    #[must_use]
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor.filter(|anchor| *anchor != self.cursor.at)?;
+        Some(anchor.min(self.cursor.at)..anchor.max(self.cursor.at))
+    }
+
+    /// Where a block's text sits in a page area `page_width` wide: the
+    /// columns it is indented by (before its `- `), and the columns it has.
+    #[must_use]
+    pub fn text_room(page_width: u16, depth: usize) -> (usize, usize) {
+        let inner = usize::from(page_width.saturating_sub(2 * TEXT_INDENT));
+        let indent = (depth * 2).min(inner.saturating_sub(MARKER + MIN_TEXT));
+        (indent, inner.saturating_sub(indent + MARKER).max(1))
+    }
+
+    /// Whether a block's long lines continue on the next row.
+    #[must_use]
+    pub fn wraps(&self, section: usize, row: usize) -> bool {
+        if (section, row) == (self.cursor.section, self.cursor.row) {
+            self.wrap.focused_block
+        } else {
+            self.wrap.blocks
+        }
+    }
+
+    /// The screen lines of a block. `focused` says whether to lay it out as
+    /// the block with the cursor.
+    fn lines(
+        &self,
+        section: usize,
+        row: usize,
+        focused: bool,
+        page_width: u16,
+    ) -> Vec<Range<usize>> {
+        let block = &self.sections[section].rows[row];
+        let (_, room) = Self::text_room(page_width, block.depth);
+        let wrap = if focused {
+            self.wrap.focused_block
+        } else {
+            self.wrap.blocks
+        };
+        screen_lines(&block.text, room, wrap)
+    }
+
     /// The page area, row by row: one box per section.
     #[must_use]
-    pub fn doc(&self) -> Vec<DocLine> {
+    pub fn doc(&self, page_width: u16) -> Vec<DocLine> {
+        let title_room = usize::from(page_width.saturating_sub(4));
         let mut doc = Vec::new();
         for (section, s) in self.sections.iter().enumerate() {
             if section == 1 {
                 doc.push(DocLine::Title);
             }
-            doc.push(DocLine::Top(section));
-            doc.extend((0..s.text.lines().len()).map(|row| DocLine::Text { section, row }));
+            let title = screen_lines(self.section_title(section), title_room, self.wrap.titles);
+            let mut title = title.into_iter();
+            doc.push(DocLine::Top(section, title.next().unwrap_or(0..0)));
+            doc.extend(title.map(|part| DocLine::TitleRest(section, part)));
+            for row in 0..s.rows.len() {
+                let focused = (section, row) == (self.cursor.section, self.cursor.row);
+                let lines = self.lines(section, row, focused, page_width).into_iter();
+                doc.extend(lines.enumerate().map(|(line, range)| DocLine::Text {
+                    section,
+                    row,
+                    line,
+                    range,
+                }));
+            }
             doc.push(DocLine::Bottom(section));
         }
         if self.sections.len() == 1 {
             doc.extend([DocLine::Title, DocLine::Empty]);
         }
         doc
+    }
+
+    /// The rows of the pages list, top to bottom: the index of a name in
+    /// `lists.pages`, and the part of it on that row. A wrapped name takes
+    /// several rows, so fewer names fit than were loaded: the list then
+    /// starts late enough to show the open page whole.
+    #[must_use]
+    pub fn pages_rows(&self, area: Rect) -> Vec<(usize, Range<usize>)> {
+        let room = usize::from(area.width).saturating_sub(MARKER);
+        let mut rows: Vec<(usize, Range<usize>)> = Vec::new();
+        for (index, name) in self.lists.pages.iter().enumerate() {
+            let parts = screen_lines(name, room, self.wrap.pages_list);
+            rows.extend(parts.into_iter().map(|part| (index, part)));
+        }
+        let height = usize::from(area.height);
+        let open = self.lists.pages.iter().position(|name| *name == self.page);
+        let end = open
+            .and_then(|open| rows.iter().rposition(|(i, _)| *i == open))
+            .map_or(0, |last| last + 1);
+        let mut first = end.saturating_sub(height);
+        // Don't start halfway through a name, unless it is the open page.
+        while rows
+            .get(first)
+            .is_some_and(|(i, part)| part.start > 0 && Some(*i) != open)
+        {
+            first += 1;
+        }
+        rows.into_iter().skip(first).take(height).collect()
     }
 
     #[must_use]
@@ -344,37 +576,33 @@ impl Editor {
         });
     }
 
-    /// Saves everything unsaved. Used before leaving the page or quitting.
-    pub fn flush(&mut self, fx: &mut Vec<Effect>) {
+    /// Saves what is unsaved. `leaving` the page also deletes the linked
+    /// references that were emptied.
+    fn save(&mut self, leaving: bool, fx: &mut Vec<Effect>) {
+        self.settle();
         for index in 0..self.sections.len() {
-            if self.sections[index].dirty {
+            let section = &self.sections[index];
+            if section.dirty && (leaving || !section.waits()) {
                 self.save_section(index, fx);
             }
         }
     }
 
-    /// Saves a section when focus moves away. A linked reference that was
-    /// emptied is deleted from its source and dropped from the view.
-    /// Returns `true` if the section was dropped.
-    fn leave_section(&mut self, index: usize, fx: &mut Vec<Effect>) -> bool {
-        if self.sections[index].dirty {
-            self.save_section(index, fx);
-        }
-        let drop = index > 0 && self.sections[index].is_blank();
-        if drop {
-            self.sections.remove(index);
-        }
-        drop
+    /// Saves everything unsaved. Used before leaving the page or quitting.
+    pub fn flush(&mut self, fx: &mut Vec<Effect>) {
+        self.save(true, fx);
     }
 
+    /// Moves the cursor to another section, saving the one it leaves.
     fn focus_section(&mut self, to: usize, fx: &mut Vec<Effect>) {
-        if to != self.focus {
-            let dropped = self.leave_section(self.focus, fx);
-            self.focus = if dropped && self.focus < to {
-                to - 1
-            } else {
-                to
+        if to != self.cursor.section {
+            self.save(false, fx);
+            self.cursor = Place {
+                section: to,
+                row: 0,
+                at: 0,
             };
+            (self.anchor, self.goal) = (None, None);
         }
     }
 
@@ -388,14 +616,8 @@ impl Editor {
         }
         self.idle_ticks = self.idle_ticks.saturating_add(1);
         if self.idle_ticks == SAVE_AFTER_TICKS {
-            for index in 0..self.sections.len() {
-                // An emptied linked reference waits until focus leaves it, so
-                // clearing a block to retype it doesn't delete it mid-edit.
-                let waits = index > 0 && self.sections[index].is_blank();
-                if self.sections[index].dirty && !waits {
-                    self.save_section(index, fx);
-                }
-            }
+            // A pause also ends the run of typing that one undo takes back.
+            self.save(false, fx);
         }
     }
 
@@ -408,7 +630,7 @@ impl Editor {
         }
         self.flush(fx);
         if remember {
-            self.history.push(self.page.clone());
+            self.back.push(self.page.clone());
         }
         fx.push(Effect::OpenPage {
             name,
@@ -418,9 +640,7 @@ impl Editor {
     }
 
     fn follow_reference(&mut self, fx: &mut Vec<Effect>) {
-        let section = &self.sections[self.focus];
-        let (row, column) = section.text.cursor();
-        match reference_at(&section.text.lines()[row], column) {
+        match reference_at(&self.row().text, self.cursor.at) {
             Some(name) => self.go(name, true, fx),
             None => self.set_alert("No reference under the cursor".into()),
         }
@@ -432,9 +652,9 @@ impl Editor {
             // From box to box.
             Column::Editor => {
                 let to = if down {
-                    self.focus + 1
+                    self.cursor.section + 1
                 } else {
-                    self.focus.wrapping_sub(1)
+                    self.cursor.section.wrapping_sub(1)
                 };
                 if to < self.sections.len() {
                     self.focus_section(to, fx);
@@ -455,7 +675,7 @@ impl Editor {
             // Only the rows in view are loaded, so the backend finds the page.
             Column::Pages => {
                 self.flush(fx);
-                self.history.push(self.page.clone());
+                self.back.push(self.page.clone());
                 let by = isize::try_from(steps).unwrap_or(1);
                 fx.push(Effect::StepPage {
                     by: if down { by } else { -by },
@@ -489,51 +709,286 @@ impl Editor {
 
     fn edit_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let plain = key.modifiers.is_empty();
-        let (row, _) = self.sections[self.focus].text.cursor();
-        let last_row = self.sections[self.focus].text.lines().len() - 1;
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let page_width = self.regions(size).page.width;
         let page_rows = usize::from(self.regions(size).page.height.max(1));
+        if self.undo_key.matches(key) || self.redo_key.matches(key) {
+            self.undo(self.redo_key.matches(key));
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
                 // Save first, so the lists are up to date before you move in them.
-                self.flush(fx);
+                self.save(false, fx);
                 self.mode = Mode::Nav(Column::Editor);
             }
             // Terminals send Ctrl-] as Ctrl-5.
             KeyCode::Char(']' | '5') if ctrl => self.follow_reference(fx),
             KeyCode::Char('o') if ctrl => {
-                if let Some(previous) = self.history.pop() {
+                if let Some(previous) = self.back.pop() {
                     self.go(previous, false, fx);
                 }
             }
-            // Arrows cross section borders, so the page reads as one document.
-            KeyCode::Up if plain && row == 0 && self.focus > 0 => {
-                self.focus_section(self.focus - 1, fx);
-                self.sections[self.focus]
-                    .text
-                    .move_cursor(CursorMove::Bottom);
-            }
-            KeyCode::Down if plain && row == last_row && self.focus + 1 < self.sections.len() => {
-                self.focus_section(self.focus + 1, fx);
-                self.sections[self.focus].text.move_cursor(CursorMove::Top);
-            }
-            KeyCode::PageUp | KeyCode::PageDown => {
-                let target = if key.code == KeyCode::PageUp {
-                    row.saturating_sub(page_rows)
-                } else {
-                    (row + page_rows).min(last_row)
-                };
-                let jump = CursorMove::Jump(u16::try_from(target).unwrap_or(u16::MAX), 0);
-                self.sections[self.focus].text.move_cursor(jump);
-            }
-            _ => {
-                let section = &mut self.sections[self.focus];
-                if section.text.input(key) {
-                    section.dirty = true;
-                    self.idle_ticks = 0;
+            KeyCode::Char('c' | 'x') if ctrl => {
+                if let Some(selected) = self.selection() {
+                    self.clipboard = self.row().text[selected].to_string();
+                    if key.code == KeyCode::Char('x') {
+                        self.delete_selection();
+                    }
                 }
             }
+            KeyCode::Char('y') if ctrl => self.insert(&self.clipboard.clone()),
+            KeyCode::Char('k') if ctrl => {
+                // To the end of the line; at the end, the line break itself.
+                let (text, at) = (&self.row().text, self.cursor.at);
+                let end = text_line(text, at).end;
+                let to = if end == at {
+                    outline::after(text, at)
+                } else {
+                    end
+                };
+                self.delete(at..to);
+            }
+            // A new line inside the block. Not every terminal can tell
+            // Shift+Enter from Enter, so Alt+Enter and Ctrl-J do the same.
+            KeyCode::Enter if shift || alt => self.insert("\n"),
+            KeyCode::Char('j') if ctrl => self.insert("\n"),
+            KeyCode::Enter => self.edit(Kind::Structure, |rows, cursor| {
+                cursor.row = outline::open_below(rows, cursor.row);
+                cursor.at = 0;
+            }),
+            KeyCode::Tab => self.edit(Kind::Structure, |rows, cursor| {
+                outline::indent(rows, cursor.row);
+            }),
+            KeyCode::BackTab => self.edit(Kind::Structure, |rows, cursor| {
+                outline::outdent(rows, cursor.row);
+            }),
+            KeyCode::Backspace | KeyCode::Delete => self.delete_key(key.code == KeyCode::Delete),
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End => self.move_cursor(key.code, shift, page_width, fx),
+            KeyCode::Char('a') if ctrl => self.move_cursor(KeyCode::Home, false, page_width, fx),
+            KeyCode::Char('e') if ctrl => self.move_cursor(KeyCode::End, false, page_width, fx),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let step = if key.code == KeyCode::PageUp {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                };
+                for _ in 0..page_rows {
+                    self.move_cursor(step, false, page_width, fx);
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !alt => self.type_char(c),
+            _ => {}
         }
+    }
+
+    // ---- Editing -------------------------------------------------------
+
+    /// Ends the run of edits that one undo takes back.
+    fn settle(&mut self) {
+        if let Some(section) = self.history.open_section() {
+            self.history
+                .commit(&self.sections[section].rows, self.cursor);
+        }
+    }
+
+    /// Changes the cursor's section, as one undo step or part of a run.
+    fn edit(&mut self, kind: Kind, change: impl FnOnce(&mut Vec<Row>, &mut Place)) {
+        let section = self.cursor.section;
+        if !self.history.continues(kind, section) {
+            self.settle();
+            self.history
+                .begin(kind, self.cursor, &self.sections[section].rows);
+        }
+        change(&mut self.sections[section].rows, &mut self.cursor);
+        self.sections[section].dirty = true;
+        (self.idle_ticks, self.anchor, self.goal) = (0, None, None);
+        if kind == Kind::Structure {
+            self.settle();
+        }
+    }
+
+    fn delete(&mut self, range: Range<usize>) {
+        if !range.is_empty() {
+            self.edit(Kind::Deleting, |rows, cursor| {
+                rows[cursor.row].text.replace_range(range.clone(), "");
+                cursor.at = range.start;
+            });
+        }
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let selected = self.selection();
+        self.anchor = None;
+        selected.map(|range| self.delete(range)).is_some()
+    }
+
+    fn type_char(&mut self, c: char) {
+        self.delete_selection();
+        let (text, at) = (&self.row().text, self.cursor.at);
+        let line = text_line(text, at).start;
+        // `- ` at the start of a line means "a new block", as in the stored text.
+        if c == ' ' && text[line..at].trim_start() == "-" {
+            self.edit(Kind::Structure, |rows, cursor| {
+                (cursor.row, cursor.at) = outline::marker(rows, cursor.row, cursor.at);
+            });
+        } else {
+            self.edit(Kind::Typing, |rows, cursor| {
+                rows[cursor.row].text.insert(cursor.at, c);
+                cursor.at += c.len_utf8();
+            });
+        }
+    }
+
+    /// Puts text at the cursor, as when pasting. Lines stay in the block;
+    /// lines starting with `- ` become blocks.
+    fn insert(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        self.edit(Kind::Structure, |rows, cursor| {
+            (cursor.row, cursor.at) = outline::paste(rows, cursor.row, cursor.at, text);
+        });
+    }
+
+    /// Text pasted into the terminal.
+    pub fn paste(&mut self, text: &str, size: (u16, u16)) {
+        if matches!(self.mode, Mode::Edit) && self.popup.is_none() && !self.loading {
+            self.insert(text);
+            self.keep_cursor_visible(size);
+        }
+    }
+
+    /// Backspace, or Delete with `forward`.
+    fn delete_key(&mut self, forward: bool) {
+        if self.delete_selection() {
+            return;
+        }
+        let (text, at, row) = (&self.row().text, self.cursor.at, self.cursor.row);
+        let rows = self.sections[self.cursor.section].rows.len();
+        if forward && at < text.len() {
+            self.delete(at..outline::after(text, at));
+        } else if !forward && at > 0 {
+            self.delete(outline::before(text, at)..at);
+        } else if forward && row + 1 < rows {
+            // At the end of a block: the block below joins it.
+            self.edit(Kind::Structure, |rows, cursor| {
+                outline::join_up(rows, cursor.row + 1);
+            });
+        } else if !forward && row > 0 {
+            self.edit(Kind::Structure, |rows, cursor| {
+                if let Some(meet) = outline::join_up(rows, cursor.row) {
+                    (cursor.row, cursor.at) = (cursor.row - 1, meet);
+                }
+            });
+        }
+    }
+
+    fn undo(&mut self, redo: bool) {
+        self.settle();
+        let rows = self
+            .history
+            .next_section(redo)
+            .and_then(|section| self.sections.get_mut(section));
+        let stepped = match rows {
+            Some(section) => {
+                section.dirty = true;
+                self.history.step(redo, &mut section.rows)
+            }
+            None if std::mem::take(&mut self.stale) && !redo => Err(()),
+            None => Ok(None),
+        };
+        match stepped {
+            Ok(Some(place)) => {
+                self.cursor = place;
+                (self.idle_ticks, self.anchor, self.goal) = (0, None, None);
+            }
+            Ok(None) => {}
+            Err(()) => self.set_alert(STALE.into()),
+        }
+    }
+
+    // ---- Moving the cursor ---------------------------------------------
+
+    /// Moves the cursor one step. With `select`, it extends the selection
+    /// and stays inside the block.
+    fn move_cursor(&mut self, to: KeyCode, select: bool, page_width: u16, fx: &mut Vec<Effect>) {
+        self.settle();
+        self.anchor = match (select, self.anchor) {
+            (true, None) => Some(self.cursor.at),
+            (true, anchor) => anchor,
+            (false, _) => None,
+        };
+        let Place { section, row, at } = self.cursor;
+        let text = &self.sections[section].rows[row].text;
+        let lines = self.lines(section, row, true, page_width);
+        let line = line_of(&lines, at);
+        if !matches!(to, KeyCode::Up | KeyCode::Down) {
+            self.goal = None;
+        }
+        match to {
+            KeyCode::Left if at > 0 => self.cursor.at = outline::before(text, at),
+            KeyCode::Right if at < text.len() => self.cursor.at = outline::after(text, at),
+            KeyCode::Home => self.cursor.at = lines[line].start,
+            KeyCode::End => self.cursor.at = position_at(text, &lines, line, usize::MAX),
+            KeyCode::Up | KeyCode::Down => {
+                let down = to == KeyCode::Down;
+                let x = *self
+                    .goal
+                    .get_or_insert_with(|| width(&text[lines[line].start..at]));
+                if down && line + 1 < lines.len() {
+                    self.cursor.at = position_at(text, &lines, line + 1, x);
+                } else if !down && line > 0 {
+                    self.cursor.at = position_at(text, &lines, line - 1, x);
+                } else if select {
+                    self.cursor.at = if down { text.len() } else { 0 };
+                } else if self.other_block(down, fx) {
+                    // The same column, on the nearest line of that block.
+                    let Place { section, row, .. } = self.cursor;
+                    let text = &self.sections[section].rows[row].text;
+                    let lines = self.lines(section, row, true, page_width);
+                    let line = if down { 0 } else { lines.len() - 1 };
+                    self.cursor.at = position_at(text, &lines, line, x);
+                    self.goal = Some(x);
+                }
+            }
+            // Left and Right at the ends of a block go on to its neighbour.
+            KeyCode::Left | KeyCode::Right if !select => {
+                let down = to == KeyCode::Right;
+                if self.other_block(down, fx) && !down {
+                    self.cursor.at = self.row().text.len();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves to the start of the block above or below, crossing from one
+    /// section to the next so the page reads as one document. `false` at
+    /// the ends of the page.
+    fn other_block(&mut self, down: bool, fx: &mut Vec<Effect>) -> bool {
+        let Place { section, row, .. } = self.cursor;
+        if down && row + 1 < self.sections[section].rows.len() {
+            self.cursor.row += 1;
+        } else if !down && row > 0 {
+            self.cursor.row -= 1;
+        } else if down && section + 1 < self.sections.len() {
+            self.focus_section(section + 1, fx);
+        } else if !down && section > 0 {
+            self.focus_section(section - 1, fx);
+            self.cursor.row = self.sections[section - 1].rows.len() - 1;
+        } else {
+            return false;
+        }
+        self.cursor.at = 0;
+        true
     }
 
     fn nav_key(&mut self, column: Column, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
@@ -732,13 +1187,15 @@ impl Editor {
                         pages_top: Some(top),
                     });
                 } else if in_page {
-                    let len = self.doc().len();
+                    let len = self.doc(regions.page.width).len();
                     scroll(&mut self.top, down, len);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if in_pages => {
                 let row = usize::from(mouse.row - regions.pages.y);
-                if let Some(name) = self.lists.pages.get(row).cloned() {
+                let rows = self.pages_rows(regions.pages);
+                let index = rows.get(row).map(|(index, _)| *index);
+                if let Some(name) = index.and_then(|i| self.lists.pages.get(i)).cloned() {
                     self.go(name, true, fx);
                 }
             }
@@ -759,27 +1216,31 @@ impl Editor {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if in_page => {
-                let row = self.top + usize::from(mouse.row - regions.page.y);
-                let Some(DocLine::Text { section, row }) = self.doc().into_iter().nth(row) else {
+                let width = regions.page.width;
+                let clicked = self.top + usize::from(mouse.row - regions.page.y);
+                let Some(DocLine::Text {
+                    section, row, line, ..
+                }) = self.doc(width).into_iter().nth(clicked)
+                else {
                     return;
                 };
+                let focused = (section, row) == (self.cursor.section, self.cursor.row);
+                let lines = self.lines(section, row, focused, width);
+                let block = &self.sections[section].rows[row];
+                let (indent, _) = Self::text_room(width, block.depth);
+                let scrolled = if focused { self.hscroll } else { 0 };
                 let x = usize::from(mouse.column - regions.page.x)
-                    .saturating_sub(usize::from(TEXT_INDENT));
-                let column = column_at(&self.sections[section].text.lines()[row], self.hscroll + x);
-                if let Some(name) = reference_at(&self.sections[section].text.lines()[row], column)
-                {
+                    .saturating_sub(usize::from(TEXT_INDENT) + indent + MARKER)
+                    + scrolled;
+                let at = position_at(&block.text, &lines, line, x);
+                if let Some(name) = reference_at(&block.text, at) {
                     self.go(name, true, fx);
                     return;
                 }
-                // Focusing may drop an emptied section before this one.
-                let before = self.sections.len();
+                self.settle();
                 self.focus_section(section, fx);
-                let jump = CursorMove::Jump(
-                    u16::try_from(row).unwrap_or(u16::MAX),
-                    u16::try_from(column).unwrap_or(u16::MAX),
-                );
-                self.sections[self.focus].text.move_cursor(jump);
-                debug_assert!(self.sections.len() == before || self.focus == section - 1);
+                self.cursor = Place { section, row, at };
+                (self.anchor, self.goal) = (None, None);
                 self.mode = Mode::Edit;
                 self.keep_cursor_visible(size);
             }
@@ -792,22 +1253,31 @@ impl Editor {
     /// Scrolls the page area and the lists so the cursor and the selection are in view.
     fn keep_cursor_visible(&mut self, size: (u16, u16)) {
         let regions = self.regions(size);
-        let (row, column) = self.sections[self.focus].text.cursor();
-        let line = self
-            .doc()
-            .iter()
-            .position(|l| {
-                *l == DocLine::Text {
-                    section: self.focus,
-                    row,
-                }
-            })
-            .unwrap_or(0);
-        fit(&mut self.top, line, usize::from(regions.page.height));
+        let Place { section, row, at } = self.cursor;
+        let lines = self.lines(section, row, true, regions.page.width);
+        let line = line_of(&lines, at);
+        // A hidden page area (full screen on a list) keeps its scroll position.
+        if regions.page.width > 0 {
+            let doc = self.doc(regions.page.width);
+            let shown = doc.iter().position(|l| {
+                matches!(l, DocLine::Text { section: s, row: r, line: n, .. }
+                    if (*s, *r, *n) == (section, row, line))
+            });
+            let rows = usize::from(regions.page.height);
+            // No empty rows below the page while part of it is scrolled away.
+            self.top = self.top.min(doc.len().saturating_sub(rows));
+            fit(&mut self.top, shown.unwrap_or(0), rows);
+        }
 
-        let x = display_width(&self.sections[self.focus].text.lines()[row], column);
-        let width = regions.page.width.saturating_sub(2 * TEXT_INDENT);
-        fit(&mut self.hscroll, x, usize::from(width));
+        // Only a block that doesn't wrap scrolls sideways.
+        let block = &self.sections[section].rows[row];
+        let (_, room) = Self::text_room(regions.page.width, block.depth);
+        let x = width(&block.text[lines[line].start..at]);
+        if self.wrap.focused_block {
+            self.hscroll = 0;
+        } else {
+            fit(&mut self.hscroll, x, room);
+        }
 
         // The pages list is scrolled by the backend, which knows where the page is in it.
         let selected = match &self.mode {
@@ -873,7 +1343,7 @@ impl Editor {
                     _ => self.set_alert(message),
                 }
             }
-            Reply::Session(Ok(_)) | Reply::Bye => {} // handled by `App`
+            Reply::Session(Ok(_)) | Reply::Bye | Reply::Done => {} // handled by `App`, or nothing to do
         }
         self.keep_cursor_visible(size);
     }
@@ -892,39 +1362,11 @@ fn fit(start: &mut usize, target: usize, len: usize) {
     }
 }
 
-/// A tab is drawn as one space.
-#[must_use]
-pub fn char_width(c: char) -> usize {
-    if c == '\t' { 1 } else { c.width().unwrap_or(0) }
-}
-
-/// Screen columns taken by the first `chars` characters of `line`.
-#[must_use]
-pub fn display_width(line: &str, chars: usize) -> usize {
-    line.chars().take(chars).map(char_width).sum()
-}
-
-/// The character index at screen column `x` of `line` (clamped to its end).
-fn column_at(line: &str, x: usize) -> usize {
-    let mut width = 0;
-    for (index, c) in line.chars().enumerate() {
-        width += char_width(c);
-        if width > x {
-            return index;
-        }
-    }
-    line.chars().count()
-}
-
-/// The page referenced at character `column` of `line`, if any.
-fn reference_at(line: &str, column: usize) -> Option<String> {
-    let byte = line
-        .char_indices()
-        .nth(column)
-        .map_or(line.len(), |(i, _)| i);
+/// The page referenced at position `at` of a block's text, if any.
+fn reference_at(text: &str, at: usize) -> Option<String> {
     // Inclusive end: the cursor right after `]]` still counts.
-    ref_spans(line)
+    ref_spans(text)
         .into_iter()
-        .find(|span| span.range.start <= byte && byte <= span.range.end)
+        .find(|span| span.range.start <= at && at <= span.range.end)
         .map(|span| span.name)
 }

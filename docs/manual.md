@@ -42,31 +42,40 @@ Left: journals, one row per day, newest first (days with nothing written are dim
 `Esc` switches between writing (EDIT) and moving around (NAV). That is the only mode key. In NAV the arrow keys take you anywhere.
 
 ### Writing (EDIT mode)
-```
-- a block
-  - a child block (2 spaces deeper)
-    a second line of the same block
-- [[Alice]] links this block to the page Alice
-```
-- Start each block with `- `. `Tab` inserts 2 spaces.
-- It saves by itself shortly after you stop typing, when you change page, and when you quit.
-- Typing `[[Name]]` creates the page *Name*.
+Each block is a row you type into. The `- ` in front is drawn for you: don't type it.
 
 | Key | Action |
 |---|---|
+| `Enter` | a new block below |
+| `Shift+Enter` | a new line in the same block (also `Alt+Enter` or `Ctrl-J`, if your terminal can't tell `Shift+Enter` from `Enter`) |
+| `Tab` / `Shift+Tab` | the block and its children one level deeper / back |
+| `Backspace` at the start of a block | join it to the block above |
+| `Delete` at the end of a block | join the block below to it |
+| `Ctrl-Z` / `Ctrl-R` | undo / redo, for the whole page |
+| `Ctrl-A` / `Ctrl-E` | start / end of the line |
+| `Ctrl-K` | delete to the end of the line |
+| `Shift` + arrows | select, inside one block; `Ctrl-C` copy, `Ctrl-X` cut, `Ctrl-Y` paste |
 | `Ctrl-]` | open the reference under the cursor |
 | `Ctrl-O` | back to the previous page |
 | `Esc` | NAV mode |
 | `Ctrl-F` | full screen on / off |
-| `Ctrl-U` / `Ctrl-R` | undo / redo |
-| `Shift` + arrows | select; `Ctrl-C` copy, `Ctrl-X` cut, `Ctrl-Y` paste |
 | `Ctrl-Q` | save and quit |
 
+- It saves by itself shortly after you stop typing, when you change page, and when you quit.
+- Typing `[[Name]]` creates the page *Name*.
+- Typing `- ` at the start of a line inside a block makes that line a new block.
+- Pasting from your terminal puts the lines into the block you are in. From the first pasted line that starts with `- `, the rest becomes blocks.
+- Empty blocks at the end of a page are not kept.
+- A journal opens with the cursor in a new block at its end. A page you have already visited opens where you left it.
+- Undo is kept per page until you quit, also when you go to another page and come back. If the page was changed from somewhere else in between, its undo steps are dropped and the status bar says so.
+
+Every rule (what `Tab` does to the blocks below, how joins and pastes work, what one undo step is): `docs/concepts.md`, *The editor, in detail*.
+
 ### Linked references
-A page is a stack of small editors, each in its own box: first the page's own text, then one box for every block elsewhere that references it, titled with its source page.
+A page is a stack of boxes: first the page's own blocks, then one box for every block elsewhere that references it, titled with its source page.
 - `↓` on the last line of a box moves into the next box. `↑` on the first line moves back.
 - Edit one, and the source page (e.g. the journal) changes.
-- Empty one and move off it: the block is deleted from its source page.
+- Empty one and leave the page: the block is deleted from its source page. Until then the empty box stays, and undo brings the text back.
 
 ### Moving around (NAV mode)
 The screen has three columns: journals, the page, pages. `Esc` starts you in the page.
@@ -81,6 +90,7 @@ The screen has three columns: journals, the page, pages. `Esc` starts you in the
 | `Enter` or `Esc` | write, in the selected page and box |
 | `r` | rename the open page (not journals) |
 | `g` | graphs list |
+| `o` | options |
 | `Ctrl-F` | full screen on / off |
 
 **Writing on a past day:** `Esc`, `←`, `↓` until you reach the day, `Enter`, write. A day you leave empty is not kept.
@@ -110,18 +120,51 @@ A page with no text of its own and no references left is removed. The status bar
 - Click in the text to put the cursor there. Click a `[[reference]]` to open it.
 - The wheel scrolls what is under the pointer.
 
+### Options
+`o` in NAV mode. `↑` `↓` select a setting, `←` `→` or `Enter` change it, `Esc` closes. For the undo and redo keys: `Enter`, then press the new key (Ctrl or Alt with a letter).
+
+A change works at once and is written to the config file at once. Your comments and layout in that file are kept.
+
 ## Config file
-`~/.config/log-vault/config.toml` (optional).
+`~/.config/log-vault/config.toml` (optional). Everything here can also be set on the options screen, except `#rrggbb` colours.
 ```toml
 [layout]
 editor_width_percent = 66     # 20 to 90
+
+[wrap]
+blocks = true                 # long blocks continue on the next row
+focused_block = true          # the block you are typing in
+titles = false                # long page names in box titles
+pages_list = false            # long names in the pages list
+
+[keys]
+undo = "ctrl-z"               # "ctrl-<letter>" or "alt-<letter>"
+redo = "ctrl-r"
 
 [theme]
 accent = "cyan"               # color names or "#rrggbb"
 border = "darkgray"
 error  = "red"
 ```
-A mistake in the file: defaults are used and a one-line warning is shown.
+- Text that is not wrapped is cut with `…`. The block you are typing in scrolls sideways instead.
+- Letters that already do something (like `q`, `c`, `x`, `y`) can't be used for undo or redo.
+- A mistake in the file: defaults are used and a one-line warning is shown. The options screen will not write to a file with a mistake in it: fix the file first.
+
+### Cmd+Z on a Mac
+The Cmd key belongs to the terminal, so tell the terminal to send Ctrl-Z for it.
+- **iTerm2:** Settings → Keys → Key Bindings → `+`. Shortcut `⌘Z`, action *Send Hex Code*, value `0x1a`. For redo: `⇧⌘Z`, value `0x12`.
+- **Alacritty** (`alacritty.toml`):
+  ```toml
+  [[keyboard.bindings]]
+  key = "Z"
+  mods = "Command"
+  chars = "\u001a"
+
+  [[keyboard.bindings]]
+  key = "Z"
+  mods = "Command|Shift"
+  chars = "\u0012"
+  ```
 
 ## If something goes wrong
 | You see | Meaning |

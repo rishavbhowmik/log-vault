@@ -17,8 +17,12 @@ use log_vault::app::{App, Event};
 use log_vault::backend::{Backend, Effect, read_export};
 use log_vault::config::Config;
 use log_vault::ui;
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
 const TICK: Duration = Duration::from_millis(100);
 
@@ -57,17 +61,29 @@ fn main() -> Result<()> {
     app.import = import;
 
     let terminal = ratatui::init();
-    execute!(stdout(), EnableMouseCapture)?;
-    // On a panic, also give the mouse back before the message is printed.
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    // Ask the terminal to tell Shift+Enter from Enter, where it can.
+    let enhanced = supports_keyboard_enhancement().unwrap_or(false);
+    if enhanced {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        execute!(stdout(), PushKeyboardEnhancementFlags(flags))?;
+    }
+    let give_back = move || {
+        if enhanced {
+            let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(stdout(), DisableBracketedPaste, DisableMouseCapture);
+    };
+    // On a panic, also give the terminal back before the message is printed.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(stdout(), DisableMouseCapture);
+        give_back();
         hook(info);
     }));
 
     let result = run(terminal, app, today);
 
-    let _ = execute!(stdout(), DisableMouseCapture);
+    give_back();
     ratatui::restore();
     result
 }
@@ -97,6 +113,7 @@ fn run(mut terminal: ratatui::DefaultTerminal, mut app: App, today: String) -> R
     let replies = events_tx.clone();
     let worker = thread::spawn(move || {
         let mut backend = Backend::new(today);
+        backend.config_path = Config::path();
         for effect in effects_rx {
             if replies.send(Event::Reply(backend.handle(effect))).is_err() {
                 break;
@@ -108,6 +125,7 @@ fn run(mut terminal: ratatui::DefaultTerminal, mut app: App, today: String) -> R
             let event = match input {
                 event::Event::Key(key) => Event::Key(key),
                 event::Event::Mouse(mouse) => Event::Mouse(mouse),
+                event::Event::Paste(text) => Event::Paste(text),
                 event::Event::Resize(width, height) => Event::Resize(width, height),
                 _ => continue,
             };

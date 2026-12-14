@@ -9,8 +9,10 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DbForm, FORM_FIRST_ROW, FORM_PATH_ROW, Screen};
 use crate::backend::graph_name;
-use crate::editor::{Column, DocLine, Editor, Mode, Popup, TEXT_INDENT, char_width, display_width};
+use crate::editor::{Column, DocLine, Editor, MARKER, Mode, Popup, TEXT_INDENT};
 use crate::input::LineInput;
+use crate::options::{self, Options};
+use crate::outline::{char_width, line_of, screen_lines, width};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LABEL_WIDTH: u16 = 10;
@@ -193,8 +195,19 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
             .title(" Pages ")
             .border_style(frame_style(column == Some(Column::Pages)));
         frame.render_widget(block, regions.pages_frame);
-        let lines = editor.lists.pages.iter();
-        let lines = lines.map(|name| format!("{}{name}", mark(*name == editor.page)).into());
+        // A long name wraps onto more rows, or is cut with `…`.
+        let room = usize::from(regions.pages.width).saturating_sub(MARKER);
+        let rows = editor.pages_rows(regions.pages).into_iter();
+        let lines = rows.map(|(index, part)| {
+            let name = &editor.lists.pages[index];
+            let first = part.start == 0;
+            let mark = if first {
+                mark(*name == editor.page)
+            } else {
+                "  "
+            };
+            format!("{mark}{}", cut(&name[part], room)).into()
+        });
         list(frame, regions.pages, lines.collect(), 0);
     }
     if regions.page.width > 0 {
@@ -206,6 +219,10 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
     status_bar(app, editor, frame, regions.status);
     if let Some(popup) = &editor.popup {
         cursor = self::popup(popup, frame, theme.accent, theme.error);
+    }
+    if let Some(options) = &app.options {
+        options_screen(app, options, frame);
+        cursor = None;
     }
     if let Some(cursor) = cursor.filter(|_| !editor.loading) {
         frame.set_cursor_position(cursor);
@@ -272,7 +289,7 @@ fn box_edge(left: char, right: char, title: &str, width: usize) -> String {
     let label = if title.is_empty() {
         String::new()
     } else {
-        clip(&format!(" {title} "), 0, inner)
+        format!(" {} ", cut(title, inner.saturating_sub(2)))
     };
     let fill = "─".repeat(inner.saturating_sub(label.width()));
     format!("{left}{label}{fill}{right}")
@@ -287,19 +304,24 @@ fn page_area(
     accent: Color,
     dim: Color,
 ) -> Option<Position> {
-    let focused = &editor.sections[editor.focus];
-    let (cursor_row, cursor_column) = focused.text.cursor();
-    let selection = focused.text.selection_range();
+    let at = editor.cursor;
     // The box that is edited, or selected when moving around, stands out.
     let editing = matches!(editor.mode, Mode::Edit | Mode::Nav(Column::Editor));
     let border = |section: usize| {
-        let active = editing && section == editor.focus;
+        let active = editing && section == at.section;
         Style::new().fg(if active { accent } else { dim })
+    };
+    let sides = |frame: &mut Frame, y: u16, section: usize| {
+        put(frame, area, area.x, y, Span::styled("│", border(section)));
+        if area.width > 1 {
+            let side = Span::styled("│", border(section));
+            put(frame, area, area.right() - 1, y, side);
+        }
     };
     let mut cursor = None;
 
     for (screen_row, line) in editor
-        .doc()
+        .doc(area.width)
         .into_iter()
         .skip(editor.top)
         .take(usize::from(area.height))
@@ -307,40 +329,61 @@ fn page_area(
     {
         let y = area.y + u16::try_from(screen_row).unwrap_or(0);
         match line {
-            DocLine::Text { section, row } => {
-                let text = &editor.sections[section].text.lines()[row];
-                let x = area.x + TEXT_INDENT;
-                let width = usize::from(area.width.saturating_sub(2 * TEXT_INDENT));
-                // The part of this row inside the selection, as character indexes.
-                let selected = selection.filter(|_| section == editor.focus).and_then(
-                    |((r1, c1), (r2, c2))| {
-                        (r1..=r2).contains(&row).then_some((
-                            if row == r1 { c1 } else { 0 },
-                            if row == r2 { c2 } else { usize::MAX },
-                        ))
-                    },
-                );
-                put(frame, area, area.x, y, Span::styled("│", border(section)));
-                let line = text_line(text, editor.hscroll, width, selected);
-                put(frame, area, x, y, line);
-                if area.width > 1 {
-                    let side = Span::styled("│", border(section));
-                    put(frame, area, area.right() - 1, y, side);
+            DocLine::Text {
+                section,
+                row,
+                line,
+                range,
+            } => {
+                let block = &editor.sections[section].rows[row];
+                let focused = (section, row) == (at.section, at.row);
+                let (indent, room) = Editor::text_room(area.width, block.depth);
+                let x = area.x + TEXT_INDENT + u16::try_from(indent).unwrap_or(0);
+                sides(frame, y, section);
+                if line == 0 {
+                    put(frame, area, x, y, "- ");
                 }
-                if section == editor.focus && row == cursor_row {
-                    let column = display_width(text, cursor_column);
-                    if column >= editor.hscroll && column - editor.hscroll < width {
-                        cursor = Some(Position::new(
-                            x + u16::try_from(column - editor.hscroll).unwrap_or(0),
-                            y,
-                        ));
+                let text = &block.text[range.clone()];
+                let wraps = editor.wraps(section, row);
+                // The selected part of this line, as positions in `text`.
+                let selected = editor.selection().filter(|_| focused).map(|selected| {
+                    let clamp = |p: usize| p.clamp(range.start, range.end) - range.start;
+                    clamp(selected.start)..clamp(selected.end)
+                });
+                let skip = if focused && !wraps { editor.hscroll } else { 0 };
+                let mut shown = text_line(text, skip, room, selected.as_ref());
+                // A line cut at the edge says so.
+                if !wraps && !focused && width(text) > room {
+                    shown = text_line(text, 0, room.saturating_sub(1), None);
+                    shown.push_span("…");
+                }
+                let text_x = x + u16::try_from(MARKER).unwrap_or(0);
+                put(frame, area, text_x, y, shown);
+
+                let lines = screen_lines(&block.text, room, wraps);
+                if focused && line_of(&lines, at.at) == line {
+                    let column = width(&text[..at.at - range.start]);
+                    if column >= skip && column - skip <= room {
+                        let column = u16::try_from(column - skip).unwrap_or(0);
+                        cursor = Some(Position::new(text_x + column, y));
                     }
                 }
             }
-            DocLine::Top(section) => {
-                let title = editor.section_title(section);
+            DocLine::Top(section, part) => {
+                let title = &editor.section_title(section)[part];
                 let edge = box_edge('┌', '┐', title, usize::from(area.width));
                 put(frame, area, area.x, y, Span::styled(edge, border(section)));
+            }
+            DocLine::TitleRest(section, part) => {
+                sides(frame, y, section);
+                let title = editor.section_title(section)[part].to_string();
+                put(
+                    frame,
+                    area,
+                    area.x + TEXT_INDENT,
+                    y,
+                    Span::styled(title, border(section)),
+                );
             }
             DocLine::Bottom(section) => {
                 let edge = box_edge('└', '┘', "", usize::from(area.width));
@@ -365,14 +408,20 @@ fn page_area(
             ),
         }
     }
-    cursor
+    cursor.filter(|at| at.x < area.right().saturating_sub(1))
 }
 
 fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
     let hints = match editor.mode {
-        Mode::Edit => "EDIT · Esc navigate · ^F full screen · ^] open link · ^O back · ^Q quit",
-        Mode::Nav(_) => "NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · r rename · g graphs",
-        Mode::Graphs { .. } => "GRAPHS · ↑↓ select · Enter open · Esc back",
+        Mode::Edit => format!(
+            "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent · {} undo · ^Q quit",
+            app.config.undo.label().replace("Ctrl-", "^")
+        ),
+        Mode::Nav(_) => {
+            "NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · r rename · g graphs · o options"
+                .to_string()
+        }
+        Mode::Graphs { .. } => "GRAPHS · ↑↓ select · Enter open · Esc back".to_string(),
     };
     // Background work wins over alerts: it is short-lived and must be visible.
     let (right, color) = match (busy(app), &editor.alert) {
@@ -382,7 +431,7 @@ fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
         (None, None) => (editor.graph.name.clone(), app.config.border),
     };
     let room = usize::from(area.width).saturating_sub(right.width() + 3);
-    let left = clip(hints, 0, room);
+    let left = clip(&hints, 0, room);
     let gap = usize::from(area.width).saturating_sub(left.width() + right.width() + 2);
     let line = Line::from(vec![
         Span::styled(
@@ -435,6 +484,65 @@ fn popup(popup: &Popup, frame: &mut Frame, accent: Color, error_color: Color) ->
     }
 }
 
+/// Draws the options screen over the middle of the editor.
+fn options_screen(app: &App, options: &Options, frame: &mut Frame) {
+    let theme = &app.config;
+    let screen = frame.area();
+    let rows = u16::try_from(options::ROWS.len()).unwrap_or(0);
+    let width = 46.min(screen.width);
+    let height = (rows + 4).min(screen.height);
+    let area = Rect::new(
+        (screen.width - width) / 2,
+        (screen.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let frame_block = Block::bordered()
+        .title(" Options ")
+        .border_style(theme.accent);
+    frame.render_widget(frame_block, area);
+    // Keep the text off the frame, however small the screen is.
+    let inside = Rect::new(
+        area.x,
+        area.y,
+        area.width.saturating_sub(1),
+        area.height.saturating_sub(1),
+    );
+    for (row, name) in options::ROWS.iter().enumerate() {
+        let y = area.y + 1 + u16::try_from(row).unwrap_or(0);
+        let selected = row == options.selected;
+        let value = if selected && options.capture {
+            "press a key…".to_string()
+        } else {
+            options::shown(theme, row)
+        };
+        let mark = if selected { "▸" } else { " " };
+        let style = if selected {
+            Style::new().fg(theme.accent)
+        } else {
+            Style::new()
+        };
+        let line = Span::styled(format!("{mark} {name:<24} {value}"), style);
+        put(frame, inside, area.x + 2, y, line);
+    }
+    let below = area.y + 2 + rows;
+    let (text, color) = match &options.error {
+        Some(error) => (format!("✗ {error}"), theme.error),
+        None if options.selected >= options::ROWS.len() - 2 => (
+            "↑↓ select · Enter then the new key · Esc close".to_string(),
+            theme.border,
+        ),
+        None => (
+            "↑↓ select · ←→ change · Esc close".to_string(),
+            theme.border,
+        ),
+    };
+    let room = usize::from(width.saturating_sub(4));
+    let hint = Span::styled(clip(&text, 0, room), Style::new().fg(color));
+    put(frame, inside, area.x + 2, below, hint);
+}
+
 /// Says what unlocking will do, before it happens.
 fn import_line(app: &App, file: &str) -> Line<'static> {
     let what = format!(
@@ -458,6 +566,15 @@ fn home_as_tilde(path: &str) -> String {
     }
 }
 
+/// `text` if it fits in `room` columns, otherwise its start and `…`.
+fn cut(text: &str, room: usize) -> String {
+    if width(text) <= room {
+        text.to_string()
+    } else {
+        format!("{}…", clip(text, 0, room.saturating_sub(1)))
+    }
+}
+
 /// The part of `text` from screen column `skip`, at most `width` columns wide.
 fn clip(text: &str, skip: usize, width: usize) -> String {
     text_line(text, skip, width, None)
@@ -468,22 +585,22 @@ fn clip(text: &str, skip: usize, width: usize) -> String {
 }
 
 /// One row of editor text: scrolled sideways by `skip`, cut to `width`, with
-/// the characters in `selected` (a character index range) highlighted.
+/// the `selected` part (positions in `text`) highlighted.
 fn text_line(
     text: &str,
     skip: usize,
     width: usize,
-    selected: Option<(usize, usize)>,
+    selected: Option<&std::ops::Range<usize>>,
 ) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut x = 0;
-    for (index, c) in text.chars().enumerate() {
+    for (index, c) in text.char_indices() {
         let w = char_width(c);
         if x >= skip {
             if x + w > skip + width {
                 break;
             }
-            let highlighted = selected.is_some_and(|(from, to)| (from..to).contains(&index));
+            let highlighted = selected.is_some_and(|range| range.contains(&index));
             let style = if highlighted {
                 Style::new().add_modifier(Modifier::REVERSED)
             } else {

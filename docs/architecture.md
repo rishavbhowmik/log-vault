@@ -1,7 +1,7 @@
 # Architecture
 
 ```
-log-vault   the app: screens, keys, editor (ratatui + tui-textarea)
+log-vault   the app: screens, keys, editor (ratatui)
 lv-store    the encrypted database (SQLCipher): blocks, reference index, integrity check
 lv-core     pure logic: block text format, [[references]], block diff
 lv-import   pure: turns another app's export (Logseq EDN) into pages and blocks
@@ -9,10 +9,13 @@ lv-edn      pure: reads and prints EDN, the format Logseq exports. No dependenci
 ```
 `lv-store` knows nothing about imports' formats: `lv-import` hands the app plain pages, and the app hands them to `lv-store`.
 
-## The app, in four parts
+## The app, in parts
 | Part | Job |
 |---|---|
 | `app`, `editor` | All UI state. `update(event)` changes it and returns *effects*. No terminal, no I/O. |
+| `outline` | The editing core: plain functions on a list of block rows (new block, join, indent, paste, word wrap). No state. |
+| `history` | Undo and redo: for each step, the rows it changed, before and after. |
+| `config`, `options` | Settings, the options screen, and writing one changed value back to `config.toml` (`toml_edit`, so comments stay). |
 | `backend` | Runs effects against the database. One effect in, one reply out. |
 | `ui` | Draws the state. Never changes it. |
 | `main` | Terminal setup and the loop that connects the three. |

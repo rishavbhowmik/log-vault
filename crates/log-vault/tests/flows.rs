@@ -10,6 +10,7 @@ use log_vault::app::{App, Event, Screen};
 use log_vault::backend::Backend;
 use log_vault::config::Config;
 use log_vault::editor::{Column, Editor, Mode, Popup, SAVE_AFTER_TICKS};
+use log_vault::history::Place;
 use log_vault::ui;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -31,11 +32,14 @@ impl Harness {
     fn start(path: PathBuf) -> Self {
         let (text, exists) = (path.to_string_lossy().into_owned(), path.exists());
         let app = App::new(Config::default(), None, TODAY.into(), text, exists);
-        Self {
-            app,
-            backend: Backend::new(TODAY.into()),
-            path,
-        }
+        let mut backend = Backend::new(TODAY.into());
+        backend.config_path = Some(path.with_extension("toml"));
+        Self { app, backend, path }
+    }
+
+    /// Where the options screen writes its settings.
+    fn config_file(&self) -> PathBuf {
+        self.path.with_extension("toml")
     }
 
     fn new_path() -> PathBuf {
@@ -68,6 +72,10 @@ impl Harness {
 
     fn key(&mut self, code: KeyCode) {
         self.send(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn with(&mut self, modifiers: KeyModifiers, code: KeyCode) {
+        self.send(Event::Key(KeyEvent::new(code, modifiers)));
     }
 
     fn ctrl(&mut self, c: char) {
@@ -188,6 +196,7 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.config_file());
     }
 }
 
@@ -298,14 +307,16 @@ fn references_create_and_remove_pages() {
 #[test]
 fn editing_a_linked_reference_edits_the_journal() {
     let mut h = Harness::in_editor();
-    h.type_text("- Morning\n  - coffee with [[Alice]]\n- call mom");
+    h.type_text("Morning\n\tcoffee with [[Alice]]\n");
+    h.key(KeyCode::BackTab);
+    h.type_text("call mom");
     h.open("Alice");
     assert_eq!(h.sections(), ["", "- coffee with [[Alice]]"]);
     assert!(h.screen().contains("Linked references"));
 
     // Down from the last line of the page's own text moves into the reference.
     h.key(KeyCode::Down);
-    assert_eq!(h.editor().focus, 1);
+    assert_eq!(h.editor().cursor.section, 1);
     h.key(KeyCode::End);
     h.type_text(" at noon");
     h.wait_for_save();
@@ -315,21 +326,21 @@ fn editing_a_linked_reference_edits_the_journal() {
         "- Morning\n  - coffee with [[Alice]] at noon\n- call mom"
     );
 
-    // Emptying a linked reference deletes the block once you move off it.
+    // Emptying a linked reference deletes the block, but only when you
+    // leave the page: until then it can be retyped, or undone.
     h.open("Alice");
-    h.key(KeyCode::Down);
-    h.ctrl('k'); // delete to end of line
+    h.ctrl('a');
+    h.ctrl('k');
     h.wait_for_save();
-    assert_eq!(h.sections().len(), 2, "still there while focused");
     h.key(KeyCode::Up);
-    assert_eq!(h.sections().len(), 1);
+    assert_eq!(h.sections(), ["", ""], "still there while on the page");
     h.open(TODAY);
     assert_eq!(h.sections()[0], "- Morning\n- call mom");
     assert_eq!(h.side(), [TODAY], "Alice had nothing left");
 
     // Editing the reference out of a linked block: it stays on screen while
     // you are on the page, and the journal gets the edit.
-    h.type_text("\n- tea with [[Bob]]");
+    h.type_text("tea with [[Bob]]");
     h.open("Bob");
     h.key(KeyCode::Down);
     h.key(KeyCode::End);
@@ -436,7 +447,7 @@ fn graphs_are_switched_from_the_side_panel() {
 fn layout_mouse_and_spinner() {
     let mut h = Harness::in_editor();
     h.send(Event::Resize(80, 20));
-    h.type_text("- see [[Alice]]\n- second line");
+    h.type_text("see [[Alice]]\nsecond line");
     h.wait_for_save();
     let screen = h.screen();
     for expected in [
@@ -477,9 +488,10 @@ fn layout_mouse_and_spinner() {
     h.key(KeyCode::Esc);
 
     // Click in the text: the cursor moves there. Click a reference: it opens.
-    h.click(14 + 2 + 3, 2); // second line, 4th column
-    assert_eq!(h.editor().sections[0].text.cursor(), (1, 3));
-    h.click(14 + 2 + 9, 1); // inside [[Alice]]
+    h.click(14 + 2 + 2 + 3, 2); // second block, 4th character
+    let at = |section, row, at| Place { section, row, at };
+    assert_eq!(h.editor().cursor, at(0, 1, 3));
+    h.click(14 + 2 + 2 + 7, 1); // inside [[Alice]]
     assert_eq!(h.editor().page, "Alice");
     // Click a row of a list: that page opens. The first journal is today's.
     h.click(3, 1);
@@ -500,6 +512,7 @@ fn layout_mouse_and_spinner() {
 
     // While work is running, the spinner says what it is. Here the effect is
     // produced but not run yet, as when the worker thread is busy.
+    h.key(KeyCode::End);
     h.type_text("!");
     let pending: Vec<_> = (0..SAVE_AFTER_TICKS)
         .flat_map(|_| h.app.update(Event::Tick))
@@ -567,7 +580,7 @@ fn arrows_reach_every_day_page_and_box() {
     h.key(KeyCode::Down);
     h.key(KeyCode::Enter);
     assert!(matches!(h.editor().mode, Mode::Edit));
-    assert_eq!(h.editor().focus, 1);
+    assert_eq!(h.editor().cursor.section, 1);
     let screen = h.screen();
     for expected in ["┌ A ", "┌ 2026-12-06 ", "▶ A", "  2026-12-05"] {
         assert!(
@@ -617,10 +630,17 @@ fn tiny_terminals_do_not_crash() {
     check(&mut Harness::start(Harness::new_path())); // Create database
 
     let mut h = Harness::in_editor();
-    h.type_text("- [[Alice]] [[Bob]]\n- more");
+    h.type_text("some text");
     check(&mut h); // EDIT
+    h.send(Event::Resize(80, 20));
+    h.type_text("\n[[Alice]] [[Bob]]");
     h.open("Alice");
     check(&mut h); // a page with linked references
+    h.type_text(&"long ".repeat(40));
+    check(&mut h); // a block that wraps over many rows
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    check(&mut h); // options screen
     h.key(KeyCode::Esc);
     h.key(KeyCode::Char('r'));
     check(&mut h); // rename popup
@@ -726,4 +746,337 @@ fn a_file_that_cannot_be_imported_changes_nothing() {
         h.type_text("- still here");
         assert_eq!(h.sections(), ["- still here"]);
     }
+}
+
+/// The text of the open page's own blocks.
+fn own(h: &Harness) -> String {
+    h.sections().remove(0)
+}
+
+#[test]
+fn blocks_are_typed_without_markers() {
+    let mut h = Harness::in_editor();
+    // Enter: a new block. Tab: under the block above. Shift+Enter: a new
+    // line in the same block. Shift+Tab: back out.
+    h.type_text("standup\n\task [[Alice]]");
+    h.with(KeyModifiers::SHIFT, KeyCode::Enter);
+    h.type_text("about rent\n");
+    h.key(KeyCode::BackTab);
+    h.type_text("milk");
+    assert_eq!(
+        own(&h),
+        "- standup\n  - ask [[Alice]]\n    about rent\n- milk"
+    );
+
+    // Enter never splits a block, wherever the cursor is.
+    h.key(KeyCode::Home);
+    h.type_text("\neggs");
+    assert_eq!(
+        own(&h),
+        "- standup\n  - ask [[Alice]]\n    about rent\n- milk\n- eggs"
+    );
+
+    // Up and Down walk lines, then blocks. On a block with children, Enter
+    // opens its first child: the row right below.
+    for _ in 0..4 {
+        h.key(KeyCode::Up);
+    }
+    assert_eq!(h.editor().cursor.row, 0);
+    h.type_text("\nfirst");
+    assert!(own(&h).starts_with("- standup\n  - first\n  - ask [[Alice]]\n    about rent"));
+
+    // `- ` at the start of a line starts a block there too; `-x` is text.
+    h.ctrl('j'); // a new line, for terminals that can't tell Shift+Enter
+    h.type_text("- second");
+    h.with(KeyModifiers::ALT, KeyCode::Enter);
+    h.type_text("-third");
+    assert!(own(&h).starts_with("- standup\n  - first\n  - second\n    -third\n  - ask"));
+
+    // Backspace at the start of a block joins it to the one above; Delete
+    // at the end of a block pulls the next one in.
+    h.ctrl('a');
+    h.key(KeyCode::Up);
+    h.key(KeyCode::Home);
+    h.key(KeyCode::Backspace);
+    assert!(own(&h).starts_with("- standup\n  - firstsecond\n    -third\n  - ask"));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::End);
+    h.key(KeyCode::Delete);
+    assert!(
+        own(&h).starts_with("- standup\n  - firstsecond\n    -thirdask [[Alice]]\n    about rent")
+    );
+
+    // Select inside a block, copy, paste.
+    h.key(KeyCode::Home);
+    for _ in 0..6 {
+        h.with(KeyModifiers::SHIFT, KeyCode::Right);
+    }
+    h.ctrl('c');
+    h.key(KeyCode::End);
+    h.ctrl('y');
+    assert!(own(&h).contains("-thirdask [[Alice]]-third\n"));
+    h.with(KeyModifiers::SHIFT, KeyCode::Home);
+    h.type_text("x"); // typing replaces the selection
+    assert!(own(&h).contains("- firstsecond\n    x\n    about rent"));
+
+    // Text pasted into the terminal: lines stay in the block, `- ` lines are blocks.
+    let before = own(&h);
+    h.send(Event::Paste("1\n2\n- b\n  - c".into()));
+    assert_eq!(
+        own(&h),
+        before.replace(
+            "    x\n    about rent",
+            "    x1\n    2\n    about rent\n  - b\n    - c"
+        )
+    );
+
+    // What is stored is what is shown.
+    let shown = own(&h);
+    h.open("2026-12-05");
+    h.open(TODAY);
+    assert_eq!(own(&h), shown);
+}
+
+#[test]
+fn undo_and_redo_cover_the_page_and_outlive_leaving_it() {
+    let mut h = Harness::in_editor();
+    h.type_text("one");
+    h.wait_for_save(); // a pause ends the run of typing
+    h.type_text(" two\nthree");
+
+    // A run of typing is one step; so is the new block.
+    h.ctrl('z');
+    assert_eq!((own(&h).as_str(), h.editor().cursor.row), ("- one two", 1));
+    h.ctrl('z');
+    assert_eq!((own(&h).as_str(), h.editor().cursor.row), ("- one two", 0));
+    h.ctrl('z');
+    assert_eq!(own(&h), "- one");
+    h.ctrl('r');
+    h.ctrl('r');
+    h.ctrl('r');
+    h.ctrl('r'); // nothing more to redo
+    assert_eq!(own(&h), "- one two\n- three");
+
+    // The steps are still there after going to another page and back, and
+    // so is the cursor.
+    h.type_text("!");
+    let cursor = h.editor().cursor;
+    h.open("2026-12-05");
+    h.open(TODAY);
+    assert_eq!(h.editor().cursor, cursor);
+    for _ in 0..3 {
+        h.ctrl('z');
+    }
+    assert_eq!((own(&h).as_str(), h.editor().cursor.row), ("- one two", 0));
+    h.type_text(" [[Bob]]"); // a new edit: nothing left to redo
+    h.ctrl('r');
+    assert_eq!(own(&h), "- one two [[Bob]]");
+
+    // What undo put back is what is stored.
+    h.open("Bob");
+    assert_eq!(h.sections(), ["", "- one two [[Bob]]"]);
+
+    // Changed from another page (here through a linked reference): the
+    // steps no longer fit, so they are dropped, not guessed at.
+    h.key(KeyCode::Down);
+    h.type_text("see ");
+    h.open(TODAY);
+    h.ctrl('z');
+    assert_eq!(own(&h), "- see one two [[Bob]]");
+    let alert = h.editor().alert.clone().unwrap_or_default();
+    assert!(alert.contains("changed from another page"), "{alert}");
+
+    // The edit made through the linked reference is undone where it was made.
+    h.open("Bob");
+    h.ctrl('z');
+    assert_eq!(h.sections(), ["", "- one two [[Bob]]"]);
+    h.open(TODAY);
+    assert_eq!(own(&h), "- one two [[Bob]]");
+}
+
+#[test]
+fn pages_open_where_you_write_next() {
+    let mut h = Harness::in_editor();
+    h.type_text("yesterday's [[Plan]]\nmore");
+    h.open("Plan");
+    // A page opens on its first block.
+    assert_eq!(h.editor().cursor, Place::default());
+    h.type_text("step one");
+    h.ctrl('q');
+
+    // A journal opens in a new empty block at its end, ready to write.
+    let mut h = Harness::start(h.path.clone());
+    h.type_text(&format!("{PASSWORD}\n"));
+    assert_eq!(h.editor().sections[0].rows.len(), 3);
+    assert_eq!(h.editor().cursor.row, 2);
+    h.type_text("today");
+    assert_eq!(own(&h), "- yesterday's [[Plan]]\n- more\n- today");
+    // An empty block at the end is not stored.
+    h.type_text("\n\n");
+    h.wait_for_save();
+    h.open("Plan");
+    h.open(TODAY);
+    assert_eq!(own(&h), "- yesterday's [[Plan]]\n- more\n- today");
+}
+
+#[test]
+fn long_blocks_wrap_or_scroll() {
+    let mut h = Harness::in_editor();
+    h.send(Event::Resize(60, 12));
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+    h.type_text(&format!("{long}\nshort"));
+    let rows = |h: &Harness| -> Vec<String> {
+        let screen = h.screen_at(60, 12);
+        let page = screen
+            .lines()
+            .map(|line| line.chars().skip(14).take(31).collect::<String>());
+        page.filter(|line| line.starts_with("│ "))
+            .map(|line| line.trim_end().to_string())
+            .collect()
+    };
+    // The page area is 32 columns: 26 for a block's text.
+    assert_eq!(
+        rows(&h),
+        [
+            "│ - alpha beta gamma delta",
+            "│   epsilon zeta eta theta",
+            "│   iota kappa",
+            "│ - short"
+        ]
+    );
+
+    // Up and Down move by the rows you see.
+    h.key(KeyCode::Up);
+    h.key(KeyCode::Up);
+    h.key(KeyCode::Home);
+    let at = h.editor().cursor;
+    assert_eq!((at.row, &long[at.at..at.at + 7]), (0, "epsilon"));
+
+    // Options (o in NAV): no wrapping for other blocks, then for this one.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    assert!(h.screen_at(60, 12).contains("Wrap blocks"));
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    assert_eq!(rows(&h), ["│ - alpha beta gamma delta ep…", "│ - short"]);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Left);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Up);
+    h.key(KeyCode::End);
+    // One row, scrolled sideways to keep the cursor in view.
+    assert_eq!(
+        rows(&h),
+        [
+            format!("│ - {}", &long[long.len() - 25..]),
+            "│ - short".into()
+        ]
+    );
+    assert!(!h.editor().wrap.blocks && !h.editor().wrap.focused_block);
+
+    // A name too long for its box is cut, or continues below when titles wrap.
+    h.type_text("\n[[A page with a very long name that does not fit]]");
+    h.ctrl(']');
+    assert!(
+        h.screen_at(60, 12)
+            .contains("┌ A page with a very long nam… ┐")
+    );
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Esc);
+    assert!(
+        h.screen_at(60, 12)
+            .contains("┌ A page with a very long  ────┐")
+    );
+    assert_eq!(rows(&h)[0], "│ name that does not fit");
+
+    // The pages list: a long name is cut, or wraps.
+    assert!(h.screen_at(60, 12).contains("│▶ A page wi…│"));
+    h.key(KeyCode::Char('o'));
+    for _ in 0..3 {
+        h.key(KeyCode::Down);
+    }
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Esc);
+    let screen = h.screen_at(60, 12);
+    assert!(screen.contains("│▶ A page    │") && screen.contains("│  with a    │"));
+    // A short list still shows the open page, and starts at a whole name.
+    h.key(KeyCode::Enter);
+    h.type_text("[[Zz]]");
+    h.ctrl(']');
+    let screen = h.screen_at(60, 5);
+    assert!(screen.contains("│▶ Zz        │"), "{screen}");
+    assert!(!screen.contains("fit"), "{screen}");
+}
+
+#[test]
+fn options_change_settings_and_keep_your_file() {
+    let mut h = Harness::in_editor();
+    let mine = "# my settings\n[theme]\naccent = \"red\" # loud\n";
+    std::fs::write(h.config_file(), mine).unwrap();
+    h.app.config = Config::parse(mine).unwrap();
+    let file = |h: &Harness| std::fs::read_to_string(h.config_file()).unwrap();
+
+    // In EDIT, o is a letter. In NAV it opens the options.
+    h.type_text("o");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    let screen = h.screen();
+    for expected in ["Options", "Wrap titles", "Accent colour", "red", "Ctrl-Z"] {
+        assert!(
+            screen.contains(expected),
+            "missing {expected:?} in:\n{screen}"
+        );
+    }
+
+    // A change is applied and written at once; the rest of the file stays.
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    assert!(h.editor().wrap.titles);
+    assert_eq!(file(&h), format!("{mine}\n[wrap]\ntitles = true\n"));
+    for _ in 0..3 {
+        h.key(KeyCode::Down);
+    }
+    h.key(KeyCode::Right);
+    assert!(file(&h).contains("accent = \"green\" # loud\n"));
+
+    // A key: Enter, then the key. One that is taken is refused.
+    for _ in 0..3 {
+        h.key(KeyCode::Down);
+    }
+    h.key(KeyCode::Enter);
+    h.ctrl('r');
+    assert!(h.screen().contains("Ctrl-R is already used"));
+    h.key(KeyCode::Enter);
+    h.with(KeyModifiers::ALT, KeyCode::Char('u'));
+    assert!(file(&h).ends_with("\n[keys]\nundo = \"alt-u\"\n"));
+    assert_eq!(Config::parse(&file(&h)).unwrap(), h.app.config);
+
+    // The new key works right away.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    h.type_text("ops");
+    h.with(KeyModifiers::ALT, KeyCode::Char('u'));
+    assert_eq!(own(&h), "- o");
+
+    // A file with a mistake is not written over: the change still applies here.
+    std::fs::write(h.config_file(), "[theme\n").unwrap();
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Esc);
+    assert!(!h.editor().wrap.blocks);
+    assert_eq!(file(&h), "[theme\n");
+    let alert = h.editor().alert.clone().unwrap_or_default();
+    assert!(alert.contains("config.toml has a mistake"), "{alert}");
 }
