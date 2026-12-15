@@ -1,4 +1,5 @@
-//! Storage behaviour: the spec's data rules and regression scenarios.
+//! Storage behaviour: the integrity rules (docs/concepts.md, "Integrity: the
+//! rules that must always hold") and regression scenarios.
 //! `Db` re-checks integrity after every write in debug builds, so every test
 //! here also proves the rules held at each step.
 
@@ -129,7 +130,7 @@ fn create_open_and_encryption() {
         "met alice at the cafe"
     );
     // Graphs are separate worlds.
-    assert!(reopened.pages(work.id).unwrap().is_empty());
+    assert_eq!(reopened.pages(work.id).unwrap(), Vec::new());
 }
 
 #[test]
@@ -188,7 +189,7 @@ fn pages_live_while_they_have_content_or_references() {
 
     // Opening an empty day stores nothing.
     assert_eq!(t.save("2026-12-03", ""), Outcome::default());
-    assert!(t.page_names().is_empty());
+    assert_eq!(t.page_names(), Vec::<String>::new());
 
     // A reference creates the page.
     let out = t.save("2026-12-06", "- coffee with [[Alice]]");
@@ -209,7 +210,7 @@ fn pages_live_while_they_have_content_or_references() {
     // A page with its own content survives losing its references.
     t.save("2026-12-06", "- coffee with [[Alice]]");
     t.save("Alice", "- met at RustConf");
-    assert!(t.save("2026-12-06", "- coffee").removed.is_empty());
+    assert_eq!(t.save("2026-12-06", "- coffee").removed, Vec::new());
     assert_eq!(t.page_names(), ["2026-12-06", "Alice"]);
 
     // Emptying a page removes it, unless it's the open page: then on leaving it.
@@ -217,7 +218,7 @@ fn pages_live_while_they_have_content_or_references() {
     let out =
         t.db.save_page(g, "Alice", &parse("- "), Some("Alice"))
             .unwrap();
-    assert!(out.removed.is_empty());
+    assert_eq!(out.removed, Vec::new());
     assert_eq!(t.page_names(), ["2026-12-06", "Alice"]);
     assert_eq!(t.db.leave_page(g, "Alice").unwrap().unwrap().name, "Alice");
     assert_eq!(t.page_names(), ["2026-12-06"]);
@@ -301,7 +302,7 @@ fn linked_references_edit_the_source_block() {
     // Deleting a parent block: children and their references go, and pages
     // nothing references any more are removed.
     let (out, roots) = t.db.save_subtree(g, &roots, &[], Some("Alice")).unwrap();
-    assert!(roots.is_empty());
+    assert_eq!(roots, Vec::new());
     assert_eq!(out.deleted, 2);
     assert_eq!(
         out.removed
@@ -385,7 +386,7 @@ fn rename_and_merge() {
     assert_eq!(t.page_names(), ["2026-12-01", "2026-12-06", "alice"]);
 }
 
-// ---- Random edits: the data rules must hold after every step. ----
+// ---- Random edits: the integrity rules must hold after every step. ----
 
 #[test]
 fn import_writes_a_new_graph_or_nothing() {

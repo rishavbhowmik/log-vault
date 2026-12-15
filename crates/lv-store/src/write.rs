@@ -6,8 +6,8 @@ use lv_core::{Block, extract_refs, is_journal_name, is_valid_name, match_blocks,
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{
-    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, load_blocks,
-    page_id, subtree_end,
+    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, graph_name,
+    load_blocks, page_id, subtree_end,
 };
 
 /// A block to store: the old id it continues (if any), its depth and content.
@@ -235,18 +235,8 @@ impl Db {
         name: &str,
         pages: &[(String, Vec<Block>)],
     ) -> Result<ImportOutcome> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(Error::InvalidName);
-        }
         let tx = self.conn.transaction()?;
-        if tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM graph WHERE name = ?1)",
-            [name],
-            |r| r.get(0),
-        )? {
-            return Err(Error::NameTaken);
-        }
+        let name = graph_name(&tx, name, None)?;
         tx.execute("INSERT INTO graph (name) VALUES (?1)", [name])?;
         let graph = GraphInfo {
             id: tx.last_insert_rowid(),
@@ -289,7 +279,7 @@ impl Db {
         Ok(out)
     }
 
-    /// Debug builds re-verify every data rule after every write.
+    /// Debug builds re-verify every integrity rule after every write.
     #[cfg_attr(not(debug_assertions), allow(clippy::unused_self))]
     fn debug_check(&self, graph: Id, open: Option<&str>) {
         #[cfg(debug_assertions)]
@@ -428,8 +418,8 @@ fn index_block(
     Ok(())
 }
 
-/// Data rule 1: removes each candidate page that has neither content nor
-/// references, except the open page.
+/// Removes each candidate page that has neither content nor references,
+/// except the open page (docs/concepts.md, "When a page exists").
 fn sweep(
     tx: &Transaction,
     candidates: &BTreeSet<Id>,

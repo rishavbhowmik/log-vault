@@ -118,6 +118,6 @@ mod tests {
             1
         );
         assert_eq!(match_blocks(&[], &["a"]), [None]);
-        assert!(match_blocks(&["a"], &[]).is_empty());
+        assert_eq!(match_blocks(&["a"], &[]), Vec::new());
     }
 }

@@ -1,4 +1,4 @@
-//! The optional `config.toml`. See the spec, "Config file".
+//! The optional `config.toml`. See docs/manual.md, "Config file".
 
 use std::fmt;
 use std::path::{Path, PathBuf};

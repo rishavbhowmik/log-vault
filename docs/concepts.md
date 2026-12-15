@@ -1,13 +1,13 @@
 # Concepts
 
-How log-vault works and why it is built this way. This is the lasting reference; `docs/specs/` is only a development log.
+How log-vault works and why it is built this way. This is the lasting reference. The development log (the `specs` folder next to this file) is temporary.
 
 ## The words
 
 | Word | Meaning |
 |---|---|
 | **Database** | One encrypted file, one password. Holds every graph. |
-| **Graph** | A named collection of pages, like a Logseq graph. Graphs never share pages or references. |
+| **Graph** | A named collection of pages, like a Logseq graph. Graphs never share pages or references. See *Graphs*. |
 | **Page** | A named document made of blocks. Names are case-sensitive: `[[Rust]]` and `[[rust]]` are two pages. |
 | **Journal** | A page whose name is a date, `YYYY-MM-DD`. One per day. Can't be renamed. |
 | **Block** | One entry of a page: a `- ` bullet, its extra lines, and its child blocks. |
@@ -118,14 +118,14 @@ Four settings, in `[wrap]` or on the options screen:
 - **Not wrapped, the cursor's block:** instead of `…`, the line scrolls sideways so the cursor stays in view.
 - Wrapping only changes the screen. The stored text is the same either way.
 - **Titles:** with `titles` on, a long page name in a box title goes on to more rows.
-- **Pages list:** with `pages_list` on, a long name goes on to more rows, lined up after the `▶`. The journals list has only dates, which always fit.
+- **Pages list:** with `pages_list` on, a long name goes on to more rows, lined up under the name, after the `# ` (see *Pages and the pages list (right)*). The journals list has only dates, which always fit.
 
 #### How the pages list wraps without loading more
 The pages list never loads the whole graph: it fetches one name per row on screen (see *What makes the lists fast*). When names wrap, those names take more rows than there are, so not all of them are drawn. The list then starts as late as needed to show the open page in full, and always starts at the beginning of a name. Clicking a row opens the name that row belongs to. `PageUp` / `PageDown` still move by as many names as the list has rows, which with wrapping can be more than one screenful.
 
 ### Typing
 - A character goes in at the cursor. If text is selected, it replaces the selection.
-- **`- ` at the start of a line** is the one special case. When you type a space and everything before the cursor on that line is `-` (spaces before the `-` are allowed):
+- **`- ` at the start of a line** is the one special case. When you type a space and everything before the cursor on that line is `-` (white space before the `-` is allowed):
   - on the block's **first line**, the `-` is removed: the block already is one.
   - on a **later line**, that line and every line after it in the block become a new block, right below. The cursor goes to its start.
 - `-` followed by anything but a space is plain text.
@@ -151,7 +151,7 @@ Why joining keeps the children: deleting a line of text should never delete a wh
 | `↑` / `↓` | One row on screen. In a wrapped block, that is the next row of the same block. On a block's first / last row, it goes to the nearest row of the block above / below. |
 | `Home` / `End` (`Ctrl-A` / `Ctrl-E`) | Start / end of the row on screen. In a wrapped line, that is the wrapped row, not the whole line. |
 | `PageUp` / `PageDown` | As many rows as the page area is high. |
-| Mouse click | Puts the cursor where you clicked. Clicking a `[[reference]]` opens its page instead. |
+| Mouse click | Puts the cursor where you clicked. Clicking a link (`[[x]]` or `#x`) opens its page instead. |
 
 - **`↑` and `↓` keep their column.** Moving through a short row and on to a long one, the cursor comes back to the column it started in. Any other key forgets that column.
 - **Blocks and boxes read as one document.** The arrows cross from one block to the next, and from the last block of a box into the first block of the next box. Moving into another box saves the box you leave.
@@ -167,8 +167,8 @@ Why joining keeps the children: deleting a line of text should never delete a wh
 
 ### Pasting: the rules
 The same for the app's clipboard and the terminal's paste.
-1. Windows line breaks (`\r\n`) become plain line breaks.
-2. Lines up to the first line that starts with `- ` (spaces before it are allowed) go into the block at the cursor, as lines of that block.
+1. Windows line breaks (`\r\n`) become plain line breaks, and so does a `\r` on its own.
+2. Lines up to the first line that starts with `- ` or is only `-` (spaces or tabs before it are allowed) go into the block at the cursor, as lines of that block.
 3. From that line on, the text is read as blocks (*How text is read as blocks*, above). The new blocks go after the block and all its children. Their depth counts from the block's depth: a pasted top-level block becomes its sibling.
 4. **Pasted into an empty block** with no children: the first pasted block takes its place instead of going after it.
 5. The cursor ends at the end of the last pasted text.
@@ -212,16 +212,17 @@ Block after:    - top x
 
 - Writing `[[Alice]]` in a block and saving creates the page *Alice* if it doesn't exist. Nothing else is needed.
 - The name inside `[[ ]]` is trimmed. It can't contain `[`, `]` or a line break.
+- That is the whole rule for a page name, wherever it comes from: not empty, no white space at its ends, no `[`, `]` or line break. Length is not limited.
 - `[[ ]]` inside `` `inline code` `` or inside a ```` ``` ```` fenced code block is not a reference. It is just text.
 - `[[2026-12-01]]` references that day's journal, which creates it if needed. A reference can create a journal for a future date too.
 
 ### Tags: `#name`
 `#Alice` is the same reference as `[[Alice]]`: it creates the page, is in the reference index, shows under linked references, opens with `Ctrl-]` or a click, and follows a rename. The rules for reading one:
 
-- **It starts** with a `#` at the start of a line or after a space. So `a#b` is plain text, and so is the `#` in `https://x.org/#top`.
-- **It ends** at a space or the end of the line. Punctuation at its end is not part of it: `#tag,` and `#tag.` are the tag *tag* (the characters `, . ; : ! ? ) ] }`).
+- **It starts** with a `#` at the start of a line or after white space (a space, a tab). So `a#b` is plain text, and so is the `#` in `https://x.org/#top`.
+- **It ends** at white space or the end of the line. Punctuation at its end is not part of it: `#tag,` and `#tag.` are the tag *tag* (the characters `, . ; : ! ? ) ] }`).
 - **A name with spaces** is written `#[[Rust book]]`.
-- **Not a tag:** `# Heading` (a space after the `#`), `##`, a `#` inside code, and anything with `[` or `]` in it, such as `#[a link](…)`.
+- **Not a tag:** `# Heading` (white space after the `#`), `##`, a `#` inside code, and anything with `[` or `]` in it, such as `#[a link](…)`.
 - A tag is found as soon as it is saved. If you pause while typing `#proj`, the page *proj* may exist for a moment; it goes again, silently, when the tag grows into `#project`.
 
 This rule is our own. Logseq's may differ at the edges (which punctuation ends a tag), so an imported graph can link a few tags differently than Logseq did.
@@ -235,12 +236,28 @@ The index is a copy of what the text says, so it can drift if there is a bug. De
 
 ---
 
+## Graphs
+
+A graph is a named set of pages inside the one database. Use them to keep things apart: *Personal*, *Work*.
+
+- **Graphs share nothing.** A page, a reference, a linked reference, a search and a link suggestion all belong to one graph. `[[Alice]]` in *Work* and `[[Alice]]` in *Personal* are two pages. The integrity check verifies that nothing crosses graphs.
+- **One password for all of them.** Graphs are not separate files and have no password of their own: unlocking the database unlocks every graph.
+- **Names:** not empty, spaces around them are dropped, and no two graphs have the same name. Case counts: *work* and *Work* are two graphs. There are no other limits.
+- **The first graph** is made with the database: the create form asks for its name. More are made with *+ New graph* in the graphs list (`g` in NAV mode).
+- **Which graph opens:** the one you used last. That is stored inside the database (table `meta`), not in a file beside it, so nothing outside the encrypted file says which graphs you have or use.
+- **Switching** saves the open page and leaves it (an empty page is removed, as when you leave any page), then opens the other graph on today's journal. What the editor remembered about pages (cursor, undo) is kept per graph and page until the app quits.
+- **Renaming** (`r` in the graphs list) changes only the name. Pages, references and the search index hang on the graph's number, so nothing else is written, however large the graph is.
+- **Import** makes a new graph, or fills the first graph of a database that is just being created. It never writes into a graph that has pages (see *Import*).
+- **Not there yet:** deleting a graph, moving or linking pages between graphs, searching all graphs at once.
+
+---
+
 ## Journals
 
-- A journal is simply a page named by a date. `is_journal` is stored with the page so lists can filter on it, but it always follows from the name.
+- A journal is simply a page named by a date, written exactly `YYYY-MM-DD`: 10 characters, with the zeros, and a real day. `2026-01-06` is a journal; `2026-1-6` and `2026-02-30` are ordinary pages. `is_journal` is stored with the page so lists can filter on it, but it always follows from the name.
 - **Today's journal opens on start.** It is today when the app started; it does not roll over at midnight.
 - **An empty day is not stored.** Opening a day creates nothing. The page row is written only when you type something into it (or a reference names it). Walk back through a hundred empty days and the database doesn't change.
-- **Journals can't be renamed,** and no page can be renamed to a date. A date name always means "that day".
+- **Journals can't be renamed,** and no page can be renamed to a date. A date name always means "that day". Renaming a page to the name it already has is refused too (`That is the current name`).
 
 ### The journals list (left)
 The list has **one row per day**, newest at the top, going back without end. It is not a list of stored journals: each row is computed from the date (top row minus row number), so building it costs nothing, however far back you scroll.
@@ -256,7 +273,7 @@ The list has **one row per day**, newest at the top, going back without end. It 
 ## Pages and the pages list (right)
 
 - The right list holds every page that is not a journal, A→Z.
-- Each name starts with a drawn `# `, like the `- ` of a block. When a long name wraps, its other rows line up after the `#`, so every name visibly starts at the left.
+- Each name starts with a drawn `# `, like the `- ` of a block. When a long name wraps, its other rows line up under the name, after the `# `, so every name visibly starts at the left.
 - **Only the rows on screen are loaded.** The app asks for "rows *top* to *top + height*" of the A→Z list (`LIMIT`/`OFFSET` on the page-name index), plus the total count. With 10 pages or 50,000, the list holds only what fits on screen.
 - Moving `↑` / `↓` in the list asks the database for the page right before or after the open one. So every page can be reached even though the list never holds them all, and the visible window follows you.
 - The lists are refreshed after every save and page change, with the same window. A page that appears or disappears shows up at once.
@@ -298,7 +315,7 @@ How the app knows which block to write: when the page loads, the database worker
 
 ## Rename and merge
 
-- Renaming *Alice* to *Alicia* rewrites `[[Alice]]` to `[[Alicia]]` everywhere in the graph. It finds those blocks through the reference index, so only blocks that really mention *Alice* are read and written.
+- Renaming *Alice* to *Alicia* rewrites every link to *Alice* (`[[Alice]]` to `[[Alicia]]`) everywhere in the graph. It finds those blocks through the reference index, so only blocks that really mention *Alice* are read and written.
 - **Each reference keeps the form it was written in:** `#Alice` becomes `#Alicia`. If the new name can't be a plain tag (it has a space, or ends in punctuation), the tag becomes `#[[Alicia Smith]]`.
 - Exact, case-sensitive matches only. References inside code are left alone.
 - **If *Alicia* already exists, the pages are merged** after you confirm: *Alice*'s blocks move to the end of *Alicia*, keeping their identity, all references point to *Alicia*, and *Alice* is deleted.
@@ -365,7 +382,7 @@ A terminal app only gets a Cmd key if the terminal passes it on. So there are tw
 
 ## Settings
 
-Settings are in `config.toml` (see the manual), and every one can be changed on the options screen (`o` in NAV mode). A change applies at once and is written to the file at once.
+Settings are in `config.toml` (see the manual), and every one can be changed on the options screen (`o` in NAV mode); for colours, the screen offers the named ones, and a `#rrggbb` colour is set in the file. A change applies at once and is written to the file at once.
 
 **Your file stays yours.** Only the value that changed is touched. Comments, blank lines, order and spacing stay byte for byte, whichever way the setting was written (`[wrap]` + `blocks = true`, `wrap.blocks = true`, or `wrap = { blocks = true }`). This is why the `toml_edit` crate is used for writing: it reads the file in a form that remembers all of that. A file with a mistake in it is never written over, whether it can't be read as TOML or holds a setting the app doesn't accept. The change then applies until you quit, and the status bar says the file has a mistake. The same happens, with the reason, if the file can't be written.
 
@@ -381,7 +398,7 @@ Logseq keeps one Markdown file per page. Each file name, size and modified time 
 log-vault keeps **everything in one SQLCipher file**. SQLCipher encrypts the whole database file: text, page names, dates, the index, everything. Outside the file, only its total size and last change are visible.
 
 - The password is never stored. A wrong password simply fails to decrypt the file; the app can't tell it apart from a file that isn't a log-vault database, and says so.
-- The file is created readable only by you (`0600`), in a folder only you can open (`0700`).
+- The file is created readable only by you (`0600`), in a folder only you can open (`0700`). That holds for the default folder, which the app makes; a folder you name yourself (`log-vault <path>`) is left as it is.
 - SQLite's temporary data is kept in memory, not in temp files. The short-lived rollback file SQLite writes next to the database during a write is encrypted too.
 - Our copies of the password are wiped from memory after use. Password fields are our own small input, not the text editor, because the text editor keeps undo copies.
 - There is no state file outside the database. Even "which graph did I use last" is stored inside it.
@@ -438,9 +455,11 @@ Current limit: a page's linked references are all loaded when the page opens. A 
 3. No orphans: every block is in an existing page, its parent is in the same page, every reference points at an existing block and page, and nothing crosses graphs.
 4. Trees are sound: no cycles, and sibling positions are unique.
 5. Every write is one transaction. A crash leaves the old state or the new state, never half.
+6. Every stored page name is valid (see *References: how pages come to exist*), and the journal flag follows the name: set for a date name, and only for one.
+7. Every name a block references has a page.
 
 How this is checked:
-- An integrity check re-reads the whole graph from scratch and verifies rules 1–4.
+- An integrity check re-reads the whole graph from scratch and verifies rules 1–4, 6 and 7.
 - Debug builds run it after **every** write and stop at once if a rule is broken.
 - Tests run hundreds of random sequences of edits, renames, merges and reference changes, checking after each step.
 
@@ -467,7 +486,8 @@ file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name +
 | Pages `Notes` and `notes` | One page: the first one's blocks, then the second's | Same reason. |
 | A block's properties, exported as `{:owner #{"Rishav"} :year "2026"}` | Lines `owner:: [[Rishav]]` and `year:: 2026` at the end of the block | Logseq exports properties apart from the text. They are written back as text so nothing is lost. Values exported as a set were page references in Logseq, so they are here too. Logseq's own `id` and `collapsed` are left out. |
 | Page properties | A first block holding those lines | |
-| `TODO`, `SCHEDULED:`, `#tag`, `((block ref))` | The same text | log-vault doesn't understand these yet. Kept as text, nothing is lost. |
+| `#tag`, `#[[multi word]]` | The same text, and a link | Tags are links here too, so they follow the renames above: `#RUST` becomes `#rust` when `rust` was written first, and `#[[Dec 4th, 2026]]` becomes `#[[2026-12-04]]`. Each keeps its form. |
+| `TODO`, `SCHEDULED:`, `((block ref))` | The same text | log-vault doesn't understand these yet. Kept as text, nothing is lost. |
 | Empty blocks without children | Dropped | Logseq leaves many behind. |
 | Page name with `[` `]` | `(` `)` | Names can't contain brackets here. |
 | A page referenced but never written | Exists while something references it | The normal page rule. |
@@ -527,7 +547,7 @@ The page opens and the cursor goes to the block with that exact text, at the fir
 
 After each key that changes text, the editor looks at the line up to the cursor:
 - an open `[[` with no `]` after it is a link being typed (`#[[` is a tag in that form);
-- otherwise a `#` at the start of the line or after a space, with no space after it, is a tag being typed;
+- otherwise a `#` at the start of the line or after white space, with no white space after it, is a tag being typed;
 - inside inline code, nothing is.
 
 If there is one, the name so far is sent to the database worker (numbered, like search queries) and up to 6 matching page names come back, pages first, then journals. With no name yet, the list is the pages opened last in this session, which needs no lookup.

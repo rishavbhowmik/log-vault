@@ -167,6 +167,9 @@ Status: built. Where the code differs from a decision below, it is listed under 
 - **10, a text result's journal** is shown by its date only (`2026-12-06`); the date in words is shown in the Pages part.
 - **13, cost of the index:** not measured yet.
 
+## Import
+Spec 0002 said a bare `#tag` stays text "until log-vault supports tags". It is a link now, also in imported graphs. The importer needed no change: it finds and renames links through `lv-core`, so tags follow the same case merging and journal renaming as `[[ ]]`. Its tests now cover tags.
+
 ## Added later: rename a graph
 Asked for after the review. Built.
 - In the graphs list, `r` on a graph turns its row into a name field holding the current name. `Enter` renames, `Esc` cancels.

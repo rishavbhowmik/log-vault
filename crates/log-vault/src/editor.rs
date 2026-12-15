@@ -209,7 +209,8 @@ pub struct Editor {
     idle_ticks: usize,
     /// Pages to go back to with Ctrl-O.
     back: Vec<String>,
-    /// Pages created by references typed during this visit (data rule 2).
+    /// Pages created by references typed during this visit. Their removal
+    /// is not announced (docs/concepts.md, "When a page exists").
     created: HashSet<String>,
     page_percent: u16,
     pub wrap: Wrap,
@@ -1598,7 +1599,7 @@ impl Editor {
                 self.lists = lists;
                 self.created.extend(created);
                 for page in removed {
-                    // Data rule 2: pages that only existed during this visit vanish silently.
+                    // Pages that only existed during this visit vanish silently.
                     if !self.created.remove(&page.name) && !page.is_journal {
                         self.set_alert(removed_alert(&page.name));
                     }

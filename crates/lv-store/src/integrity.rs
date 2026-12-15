@@ -1,4 +1,5 @@
-//! Verifies the data rules from scratch. Used by tests and debug builds.
+//! Verifies the integrity rules from scratch (docs/concepts.md, "Integrity:
+//! the rules that must always hold"). Used by tests and debug builds.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -7,8 +8,9 @@ use lv_core::{extract_refs, is_journal_name, is_valid_name};
 use crate::{Db, Id, load_blocks};
 
 impl Db {
-    /// Checks data rules 1, 5, 6 and 8 for a graph by re-reading everything.
-    /// `open` is the page the editor has open (exempt from rule 1).
+    /// Checks every integrity rule but "one transaction" for a graph, by
+    /// re-reading everything. `open` is the page the editor has open: it may
+    /// be empty and unreferenced.
     ///
     /// # Errors
     /// A description of the first violation found.
@@ -20,7 +22,7 @@ impl Db {
     fn check(&self, graph: Id, open: Option<&str>) -> crate::Result<Result<(), String>> {
         let conn = &self.conn;
 
-        // Rule 6: no dangling ids anywhere, nothing crossing graphs.
+        // No orphans: no dangling ids anywhere, nothing crossing graphs.
         if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Ok(Err("a row points to something that doesn't exist".into()));
         }
@@ -54,7 +56,7 @@ impl Db {
                 )));
             }
 
-            // Rule 8: a sound tree. Every row must be reachable from the top
+            // A sound tree. Every row must be reachable from the top
             // (so no cycles, and parents are in the same page), and sibling
             // positions must be unique.
             let blocks = load_blocks(conn, *page)?;
@@ -73,7 +75,8 @@ impl Db {
                 )));
             }
 
-            // Rule 5: the index equals what the text says.
+            // The index equals what the text says, and every referenced
+            // name has a page.
             for block in &blocks {
                 let mut expected = BTreeSet::new();
                 for target in extract_refs(&block.content) {
@@ -96,7 +99,8 @@ impl Db {
                 }
             }
 
-            // Rule 1: content or references (or open in the editor).
+            // A page exists only with content or references (or open in
+            // the editor).
             let has_content = blocks.iter().any(|b| !b.content.is_empty());
             let referenced: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM block_ref WHERE page_id = ?1)",

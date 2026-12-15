@@ -107,13 +107,14 @@ fn the_first_spelling_wins() {
     assert_eq!(
         import(&[
             ("Day", &["[[rust]] and `[[RUST]]`"]),
-            ("Rust", &["about [[RUST]]"]),
+            ("Rust", &["about [[RUST]], #Rust, #[[RUST]]"]),
             ("notes", &["a"]),
             ("Notes", &["b [[NOTES]]"]),
         ]),
         [
             page("Day", "- [[rust]] and `[[RUST]]`"),
-            page("rust", "- about [[rust]]"),
+            // Tags follow too, each in its own form.
+            page("rust", "- about [[rust]], #rust, #[[rust]]"),
             // Two pages that are one in Logseq become one, in file order.
             page("notes", "- a\n- b [[notes]]"),
         ]
@@ -124,7 +125,10 @@ fn the_first_spelling_wins() {
 fn journals_become_dates() {
     assert_eq!(
         import(&[
-            ("Dec 6th, 2026", &["see [[dec 5th, 2026]] and [[Dec 6th]]"]),
+            (
+                "Dec 6th, 2026",
+                &["see [[dec 5th, 2026]] and [[Dec 6th]] #[[Dec 4th, 2026]]"],
+            ),
             ("Dec 6th", &["no year, so not a journal"]),
             ("2026-12-06", &["already a date: same day"]),
             ("06-12-2026", &["another format: stays a page"]),
@@ -132,7 +136,7 @@ fn journals_become_dates() {
         [
             page(
                 "2026-12-06",
-                "- see [[2026-12-05]] and [[Dec 6th]]\n- already a date: same day"
+                "- see [[2026-12-05]] and [[Dec 6th]] #[[2026-12-04]]\n- already a date: same day"
             ),
             page("Dec 6th", "- no year, so not a journal"),
             page("06-12-2026", "- another format: stays a page"),

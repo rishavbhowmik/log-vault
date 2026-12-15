@@ -17,7 +17,7 @@ Wrong password: the error shows, the password is cleared. Type it again.
 
 | Key | Action |
 |---|---|
-| `Tab` / `Shift-Tab` | next / previous field |
+| `Tab` / `Shift-Tab`, or `↓` / `↑` | next / previous field |
 | `Enter` | open / create |
 | `Ctrl-Q` | quit |
 
@@ -31,7 +31,8 @@ A different file: `log-vault <path>`. Its folder must exist.
 - **No database yet:** the form is the usual create form (password, confirm, graph). The import becomes the database's first and only graph, under the name in *Graph*.
 - **A database exists:** the form asks for the password and the graph name. The import always goes into a **new graph**; your other graphs are not touched. A name another graph has is refused (`That name is already used`): type another one and the password again.
 - Logseq journals (`Dec 6th, 2026`) become log-vault journals (`2026-12-06`), and references to them follow.
-- If the import fails, nothing is written, and the message says why. A new database is not created; an existing one opens as it was.
+- A file that can't be read or converted: nothing is written, and the message says why. A new database is not created; an existing one opens as it was.
+- If storing the pages fails after that, none of them are kept and the status bar says `Import failed: …`. A database that was just being created stays, with its first graph empty.
 - The `.edn` file is not encrypted. Delete it when you are done.
 - A database at another place: `log-vault --import <file.edn> <path>`.
 
@@ -53,10 +54,11 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 | `Backspace` at the start of a block | join it to the block above |
 | `Delete` at the end of a block | join the block below to it |
 | `Ctrl-Z` / `Ctrl-R` | undo / redo, for the whole page. On a Mac also `Cmd+Z` / `Cmd+Shift+Z`, if your terminal sends them (see *Cmd+Z on a Mac*) |
-| `Ctrl-A` / `Ctrl-E` | start / end of the line |
+| `Home` / `End` (`Ctrl-A` / `Ctrl-E`) | start / end of the row on screen |
+| `PageUp` / `PageDown` | the cursor a screenful up / down |
 | `Ctrl-K` | delete to the end of the line |
 | `Shift` + arrows | select, inside one block; `Ctrl-C` copy, `Ctrl-X` cut, `Ctrl-Y` paste |
-| `Ctrl-]` | open the reference under the cursor |
+| `Ctrl-]` (also `Ctrl-5`) | open the link under the cursor, `[[x]]` or `#x` |
 | `Ctrl-O` | back to the previous page |
 | `Esc` | NAV mode |
 | `Ctrl-F` | full screen on / off |
@@ -144,26 +146,27 @@ The lists only load the rows you can see, however many journals and pages there 
 
 ### Rename and merge
 1. Open the page, `Esc`, then `r`.
-2. Type the new name, `Enter`. Every `[[old name]]` in the graph changes too.
+2. Type the new name, `Enter`. Every link to the page in the graph changes too, and each keeps its form: `[[old name]]` stays a `[[ ]]` link, `#old` stays a tag.
 3. If the name already exists, you are asked to merge: `y` moves this page's blocks to the end of that page; `n` cancels.
 
-Not allowed: renaming a journal, renaming to a date, names that are empty or contain `[` or `]`.
+Not allowed: renaming a journal, renaming to a date, names that are empty or contain `[` or `]`, and the name the page already has (`That is the current name`). Spaces at the ends of the name are dropped.
 
 ### When pages disappear
 A page with no text of its own and no references left is removed. The status bar says so: `Removed page "Alice": no content, no references`. The page you are on is only checked when you leave it.
 
 ### Mouse
-- Click a field, a journal, a page, or a graph to select it.
-- Click in the text to put the cursor there. Click a `[[reference]]` to open it.
+- Click a field to type in it.
+- Click a journal or a page to open it. In the graphs list, click a graph to open it, or *+ New graph* to name a new one.
+- Click in the text to put the cursor there. Click a link (`[[x]]` or `#x`) to open its page.
 - The wheel scrolls what is under the pointer.
 
 ### Options
-`o` in NAV mode. `↑` `↓` select a setting, `←` `→` or `Enter` change it, `Esc` closes. For the undo and redo keys: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter. Cmd can have Shift too. For the search key: `Enter`, then one plain letter.
+`o` in NAV mode. `↑` `↓` select a setting, `←` `→`, `Enter` or `Space` change it, `Esc` closes. For the undo and redo keys: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter. Cmd can have Shift too. For the search key: `Enter`, then one plain letter.
 
 A change works at once and is written to the config file at once. Your comments and layout in that file are kept.
 
 ## Config file
-`~/.config/log-vault/config.toml` (optional). Everything here can also be set on the options screen, except `#rrggbb` colours.
+`~/.config/log-vault/config.toml`, or `$XDG_CONFIG_HOME/log-vault/config.toml` (optional). Everything here can also be set on the options screen, except `#rrggbb` colours.
 ```toml
 [layout]
 editor_width_percent = 66     # 20 to 90: the page's share of the room beside the journals
@@ -225,6 +228,7 @@ Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, n
 | `Wrong password, or not a log-vault database` | The file can't be decrypted with that password. |
 | `That folder doesn't exist` | Only with `log-vault <path>`: create the folder first. |
 | `Couldn't save: … Ctrl-Q again quits without saving` | Saving failed while quitting. Press `Ctrl-Q` again to leave anyway (the unsaved text is lost), or any other key to stay. |
+| `Import failed: …` | The import file was read, but its pages could not be stored. None of them are kept. |
 | `Can't read <file>: …` | The import file is missing or can't be opened. On macOS, terminal apps may be blocked from Downloads, Desktop and Documents: move the file, or allow your terminal in System Settings → Privacy & Security → Files and Folders. |
 | `Not EDN: line 3, column 7: …` | The import file is damaged or isn't an EDN file. |
 | `This is a Logseq DB-graph export…` | The export comes from a database-based Logseq graph. Not supported yet. |

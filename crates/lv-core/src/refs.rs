@@ -1,12 +1,13 @@
-//! `[[page]]` references inside block content.
+//! References (links) inside block content: `[[page]]`, `#tag` and
+//! `#[[Multi word]]`. Also the page-name and journal-name rules.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-/// One `[[name]]` occurrence.
+/// One link: `[[name]]`, `#name` or `#[[name]]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefSpan {
-    /// Byte range of the whole `[[name]]`.
+    /// Byte range of the whole link, with its `[[ ]]` or `#`.
     pub range: Range<usize>,
     /// The trimmed page name.
     pub name: String,
@@ -108,7 +109,8 @@ pub fn extract_refs(content: &str) -> BTreeSet<String> {
     ref_spans(content).into_iter().map(|s| s.name).collect()
 }
 
-/// Replaces every reference to `old` with `[[new]]`. `None` if nothing changed.
+/// Replaces every reference to `old` with one to `new`, in the form it was
+/// written in (see `map_refs`). `None` if nothing changed.
 #[must_use]
 pub fn rewrite_refs(content: &str, old: &str, new: &str) -> Option<String> {
     map_refs(content, |name| (name == old).then(|| new.to_string()))

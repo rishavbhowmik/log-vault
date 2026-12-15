@@ -175,9 +175,7 @@ impl Db {
     /// # Errors
     /// `Exists` (never overwrites), `NoFolder`, `InvalidName`, or a database error.
     pub fn create(path: &Path, password: &str, first_graph: &str) -> Result<Self> {
-        if first_graph.trim().is_empty() {
-            return Err(Error::InvalidName);
-        }
+        let first_graph = trimmed_graph_name(first_graph)?;
         if path.exists() {
             return Err(Error::Exists);
         }
@@ -204,7 +202,7 @@ impl Db {
         let tx = db.conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(SEARCH_INDEX)?;
-        tx.execute("INSERT INTO graph (name) VALUES (?1)", [first_graph.trim()])?;
+        tx.execute("INSERT INTO graph (name) VALUES (?1)", [first_graph])?;
         tx.execute(
             "INSERT INTO meta VALUES ('last_graph', ?1)",
             [tx.last_insert_rowid()],
@@ -265,18 +263,7 @@ impl Db {
     /// # Errors
     /// `InvalidName` if empty, `NameTaken` if used.
     pub fn create_graph(&mut self, name: &str) -> Result<GraphInfo> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(Error::InvalidName);
-        }
-        let taken: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM graph WHERE name = ?1)",
-            [name],
-            |r| r.get(0),
-        )?;
-        if taken {
-            return Err(Error::NameTaken);
-        }
+        let name = graph_name(&self.conn, name, None)?;
         self.conn
             .execute("INSERT INTO graph (name) VALUES (?1)", [name])?;
         Ok(GraphInfo {
@@ -290,18 +277,7 @@ impl Db {
     /// # Errors
     /// `InvalidName` if empty, `NameTaken` if another graph has it, `NotFound` if no such graph.
     pub fn rename_graph(&mut self, id: Id, name: &str) -> Result<()> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(Error::InvalidName);
-        }
-        let taken: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM graph WHERE name = ?1 AND id != ?2)",
-            params![name, id],
-            |r| r.get(0),
-        )?;
-        if taken {
-            return Err(Error::NameTaken);
-        }
+        let name = graph_name(&self.conn, name, Some(id))?;
         let changed = self.conn.execute(
             "UPDATE graph SET name = ?1 WHERE id = ?2",
             params![name, id],
@@ -489,6 +465,37 @@ impl Db {
         });
         Ok(groups)
     }
+}
+
+/// A graph's name as it is stored: without the spaces around it.
+///
+/// # Errors
+/// `InvalidName` if nothing is left.
+fn trimmed_graph_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::InvalidName);
+    }
+    Ok(name)
+}
+
+/// The rule for a graph's name, in one place: spaces around it are dropped,
+/// it is not empty, and no other graph has it. `except` is the graph that
+/// is being renamed, which may keep its own name.
+///
+/// # Errors
+/// `InvalidName` or `NameTaken`.
+fn graph_name<'a>(conn: &Connection, name: &'a str, except: Option<Id>) -> Result<&'a str> {
+    let name = trimmed_graph_name(name)?;
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM graph WHERE name = ?1 AND id IS NOT ?2)",
+        params![name, except],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return Err(Error::NameTaken);
+    }
+    Ok(name)
 }
 
 fn page_id(conn: &Connection, graph: Id, name: &str) -> Result<Option<Id>> {

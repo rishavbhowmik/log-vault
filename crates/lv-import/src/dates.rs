@@ -4,8 +4,8 @@
 
 use chrono::{Datelike, NaiveDate};
 
-/// Every format Logseq offers, in the order Logseq tries them
-/// (see docs/vendor/logseq-journal-formats.md).
+/// Every format Logseq offers, in the order Logseq tries them. This list
+/// is the only copy in the repo.
 const FORMATS: [&str; 27] = [
     "do MMM yyyy",
     "do MMMM yyyy",

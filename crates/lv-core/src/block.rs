@@ -1,4 +1,4 @@
-//! The block text format (see the spec, "Block text format").
+//! The block text format (see docs/concepts.md, "How text is read as blocks").
 
 /// One block, in document order. `depth` 0 is top level; a block's parent is
 /// the nearest earlier block with a smaller depth.
