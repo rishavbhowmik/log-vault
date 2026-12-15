@@ -31,6 +31,23 @@ pub const COLORS: [&str; 16] = [
 /// Tab, Enter and Backspace), so they can't be given to undo or redo.
 const TAKEN: &str = "qfocxyaekjimh";
 
+/// Letters NAV mode already uses, so the search key can't be one of them.
+const NAV_LETTERS: &str = "rgo";
+
+/// Checks a letter for the search key: one plain letter, pressed in NAV mode.
+///
+/// # Errors
+/// Says why it can't be used.
+pub fn search_key(letter: char) -> Result<char, String> {
+    if !letter.is_ascii_lowercase() {
+        Err("The search key must be one letter, a to z".into())
+    } else if NAV_LETTERS.contains(letter) {
+        Err(format!("{letter} is already used"))
+    } else {
+        Ok(letter)
+    }
+}
+
 /// Which long text continues on the next row instead of being cut with `…`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
@@ -183,6 +200,8 @@ pub struct Config {
     pub wrap: Wrap,
     pub undo: KeyBind,
     pub redo: KeyBind,
+    /// The letter that opens search in NAV mode.
+    pub search: char,
 }
 
 impl Default for Config {
@@ -200,6 +219,7 @@ impl Default for Config {
             },
             undo: KeyBind::ctrl('z'),
             redo: KeyBind::ctrl('r'),
+            search: 'f',
         }
     }
 }
@@ -247,6 +267,7 @@ struct WrapFile {
 struct Keys {
     undo: Option<String>,
     redo: Option<String>,
+    search: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -299,6 +320,13 @@ impl Config {
         }
         if let Some(key) = file.keys.redo {
             config.redo = KeyBind::parse(&key)?;
+        }
+        if let Some(key) = file.keys.search {
+            let mut letters = key.chars();
+            config.search = match (letters.next(), letters.next()) {
+                (Some(letter), None) => search_key(letter)?,
+                _ => return Err("The search key must be one letter, a to z".into()),
+            };
         }
         if config.undo == config.redo {
             return Err("undo and redo can't be the same key".into());
@@ -453,12 +481,16 @@ mod tests {
             (KeyBind::CMD_UNDO, KeyBind::CMD_REDO)
         );
         assert_eq!(config.redo.to_string(), "cmd-shift-z");
+        assert_eq!(Config::parse("[keys]\nsearch = \"s\"").unwrap().search, 's');
         for bad in [
             "undo = \"ctrl-q\"",
             "undo = \"z\"",
             "undo = \"ctrl-zz\"",
             "undo = \"ctrl-shift-z\"",
             "undo = \"ctrl-r\"",
+            "search = \"g\"",
+            "search = \"ff\"",
+            "search = \"F\"",
         ] {
             assert!(Config::parse(&format!("[keys]\n{bad}")).is_err(), "{bad}");
         }

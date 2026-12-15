@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::backend::{Effect, IMPORTING, Reply};
+use crate::backend::{Effect, IMPORTING, Reply, graph_name};
 use crate::config::Config;
 use crate::editor::{Editor, Memory, Mode};
 use crate::input::LineInput;
@@ -44,15 +44,23 @@ pub struct DbForm {
     pub fields: Vec<(&'static str, LineInput)>,
     pub focus: usize,
     pub error: Option<String>,
+    /// An export file to import on unlocking (`--import`). It goes into the
+    /// graph named in the form's "Graph" field.
+    pub import: Option<String>,
 }
 
 impl DbForm {
     #[must_use]
-    pub fn new(create: bool, path: String) -> Self {
+    pub fn new(create: bool, path: String, import: Option<String>) -> Self {
         let mut fields = vec![("Password", LineInput::masked())];
         if create {
             fields.push(("Confirm", LineInput::masked()));
-            fields.push(("Graph", LineInput::new("")));
+        }
+        // The first graph of a new database, or the graph an import makes.
+        // An import offers the file's name.
+        if create || import.is_some() {
+            let offered = import.as_deref().map(graph_name).unwrap_or_default();
+            fields.push(("Graph", LineInput::new(&offered)));
         }
         Self {
             create,
@@ -60,7 +68,15 @@ impl DbForm {
             fields,
             focus: 0,
             error: None,
+            import,
         }
+    }
+
+    /// The name in the "Graph" field, if the form has one.
+    #[must_use]
+    pub fn graph(&self) -> Option<&str> {
+        let (label, input) = self.fields.last()?;
+        (*label == "Graph").then(|| input.text().trim())
     }
 
     fn text(&self, field: usize) -> &str {
@@ -89,15 +105,22 @@ impl DbForm {
         self.error = None;
         let path = self.path.clone();
         let password = self.fields[0].1.take();
+        let graph = self.graph().unwrap_or_default().to_string();
+        let import = self.import.clone();
         Some(if self.create {
             self.fields[1].1.clear();
             Effect::CreateDb {
                 path,
                 password,
-                graph: self.text(2).trim().to_string(),
+                graph,
+                import,
             }
         } else {
-            Effect::OpenDb { path, password }
+            Effect::OpenDb {
+                path,
+                password,
+                import: import.map(|file| (file, graph)),
+            }
         })
     }
 
@@ -137,8 +160,6 @@ pub struct App {
     pub ticks: usize,
     /// A message to show once at start (e.g. a broken config file).
     pub warning: Option<String>,
-    /// An export file to import once the database is open (`--import`).
-    pub import: Option<String>,
     /// The options screen, when it is open.
     pub options: Option<Options>,
     /// Set when the app should exit.
@@ -151,6 +172,7 @@ pub struct App {
 
 impl App {
     /// `path` is the database file; `exists` picks the Open or Create screen.
+    /// `import` is the export file given with `--import`.
     #[must_use]
     pub fn new(
         config: Config,
@@ -158,8 +180,9 @@ impl App {
         today: String,
         path: String,
         exists: bool,
+        import: Option<String>,
     ) -> Self {
-        let form = DbForm::new(!exists, path);
+        let form = DbForm::new(!exists, path, import);
         Self {
             screen: Screen::Database(form),
             config,
@@ -168,7 +191,6 @@ impl App {
             busy: VecDeque::new(),
             ticks: 0,
             warning,
-            import: None,
             options: None,
             quit: false,
             quitting: false,
@@ -198,12 +220,12 @@ impl App {
                     // The form ignores input while the database is being opened.
                     Screen::Database(form) if self.busy.is_empty() => form.paste(&text),
                     Screen::Database(_) => {}
-                    Screen::Editor(editor) => editor.paste(&text, self.size),
+                    Screen::Editor(editor) => editor.paste(&text, self.size, &mut fx),
                 }
                 // It may have been a password.
                 text.zeroize();
             }
-            Event::Reply(reply) => self.reply(reply, &mut fx),
+            Event::Reply(reply) => self.reply(reply),
             Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => {}
         }
         self.busy.extend(fx.iter().map(Effect::label));
@@ -249,7 +271,9 @@ impl App {
                 }
                 return;
             }
-            let moving = matches!(editor.mode, Mode::Nav(_)) && editor.popup.is_none();
+            let moving = matches!(editor.mode, Mode::Nav(_))
+                && editor.popup.is_none()
+                && editor.search.is_none();
             if moving && !editor.loading && key.code == KeyCode::Char('o') {
                 self.options = Some(Options::default());
                 return;
@@ -283,7 +307,7 @@ impl App {
         }
     }
 
-    fn reply(&mut self, reply: Reply, fx: &mut Vec<Effect>) {
+    fn reply(&mut self, reply: Reply) {
         self.busy.pop_front();
         match (reply, &mut self.screen) {
             // Only quit if nothing went wrong on the way (see the error arm below).
@@ -301,13 +325,6 @@ impl App {
                 let mut editor = Editor::new(*session, self.today.clone(), &self.config, memory);
                 if let Some(message) = self.warning.take().or(notice) {
                     editor.set_alert(message);
-                }
-                // The database is open: now run the import asked for at start.
-                if let Some(path) = self.import.take() {
-                    fx.push(Effect::Import {
-                        path,
-                        leave: editor.page.clone(),
-                    });
                 }
                 self.screen = Screen::Editor(Box::new(editor));
             }

@@ -16,6 +16,8 @@ use crate::config::{Config, KeyBind, Wrap};
 use crate::history::{History, Kind, Place};
 use crate::input::LineInput;
 use crate::outline::{self, Row, line_of, position_at, screen_lines, text_line, width};
+use crate::search::{Action, Search, find_all};
+use crate::suggest::{Form, MAX_NAMES, Suggest, typed_link};
 
 /// Ticks (100 ms each) without typing before an automatic save.
 pub const SAVE_AFTER_TICKS: usize = 8;
@@ -25,10 +27,13 @@ const ALERT_TICKS: usize = 60;
 pub const TEXT_INDENT: u16 = 2;
 /// Columns of the `- ` drawn before a block.
 pub const MARKER: usize = 2;
+/// Columns of the `# ` drawn before a name in the pages list.
+pub const NAME_MARK: usize = 2;
 /// Columns always left for a block's text, however deep it is.
 const MIN_TEXT: usize = 10;
-/// The narrowest a side list gets, when the terminal has room: a date plus its marker.
-const MIN_LIST_WIDTH: u16 = 14;
+/// The width of the journals column, and the narrowest the pages list gets
+/// when the terminal has room: a date, its marker, and the borders.
+const LIST_WIDTH: u16 = 14;
 const WHEEL_LINES: usize = 3;
 const STALE: &str = "Nothing to undo: this page was changed from another page";
 
@@ -47,7 +52,8 @@ pub enum Mode {
     Edit,
     /// Arrow keys move around the screen. One column has the focus.
     Nav(Column),
-    /// The left panel lists graphs. `input` is the "+ New graph" name field.
+    /// The left panel lists graphs. `input` is the name field of the selected
+    /// row: a new name for that graph, or the name of a new graph on "+ New graph".
     Graphs {
         selected: usize,
         input: Option<LineInput>,
@@ -178,6 +184,17 @@ pub struct Editor {
     goal: Option<usize>,
     pub mode: Mode,
     pub popup: Option<Popup>,
+    /// The search screen, when it is open.
+    pub search: Option<Search>,
+    /// Page names offered for the link being typed.
+    pub suggest: Option<Suggest>,
+    /// Counts the questions sent for search and suggestions, to tell their answers apart.
+    asked: u64,
+    /// The block to put the cursor in once its page is open, and the words to
+    /// put it at: a text result of the search.
+    jump: Option<(String, String)>,
+    /// Pages opened before this one, newest first. Offered for a link with no name yet.
+    recent: Vec<String>,
     pub fullscreen: bool,
     /// First visible row of the page document, and columns scrolled sideways.
     pub top: usize,
@@ -198,6 +215,7 @@ pub struct Editor {
     pub wrap: Wrap,
     undo_key: KeyBind,
     redo_key: KeyBind,
+    search_key: char,
     /// Undo steps of the open page.
     history: History,
     /// The open page's undo steps were dropped: it changed while you were away.
@@ -224,6 +242,11 @@ impl Editor {
             goal: None,
             mode: Mode::Edit,
             popup: None,
+            search: None,
+            suggest: None,
+            asked: 0,
+            jump: None,
+            recent: Vec::new(),
             fullscreen: false,
             top: 0,
             hscroll: 0,
@@ -238,6 +261,7 @@ impl Editor {
             wrap: config.wrap,
             undo_key: config.undo,
             redo_key: config.redo,
+            search_key: config.search,
             history: History::default(),
             stale: false,
             clipboard: String::new(),
@@ -253,6 +277,7 @@ impl Editor {
         self.page_percent = config.editor_width_percent;
         self.wrap = config.wrap;
         (self.undo_key, self.redo_key) = (config.undo, config.redo);
+        self.search_key = config.search;
     }
 
     /// What the database should give back for the page as it is now.
@@ -300,7 +325,15 @@ impl Editor {
 
     fn set_page(&mut self, page: PageData) {
         self.remember();
-        self.page = page.name;
+        self.suggest = None;
+        // The page being left is the most recent one; the open page is not offered.
+        let left = std::mem::replace(&mut self.page, page.name);
+        self.recent
+            .retain(|name| *name != left && *name != self.page);
+        if !left.is_empty() && left != self.page {
+            self.recent.insert(0, left);
+            self.recent.truncate(MAX_NAMES);
+        }
         self.sections = vec![Section::new(SectionKind::Own, &page.own)];
         self.sections.extend(page.linked.into_iter().map(|l| {
             Section::new(
@@ -379,11 +412,10 @@ impl Editor {
 
     // ---- Derived views -------------------------------------------------
 
-    /// The newest day of the journals list: today, or a later stored journal.
+    /// The newest day of the journals list: today. Days after it are not
+    /// listed, written or not; they are reached by links and search.
     fn first_day(&self) -> NaiveDate {
-        let latest = self.lists.latest_journal.as_deref();
-        let newest = latest.map_or(self.today.as_str(), |day| day.max(&self.today));
-        newest.parse().unwrap_or_default()
+        self.today.parse().unwrap_or_default()
     }
 
     /// The day on row `index` of the journals list. It has a row for every
@@ -529,7 +561,7 @@ impl Editor {
     /// starts late enough to show the open page whole.
     #[must_use]
     pub fn pages_rows(&self, area: Rect) -> Vec<(usize, Range<usize>)> {
-        let room = usize::from(area.width).saturating_sub(MARKER);
+        let room = usize::from(area.width).saturating_sub(MARKER + NAME_MARK);
         let mut rows: Vec<(usize, Range<usize>)> = Vec::new();
         for (index, name) in self.lists.pages.iter().enumerate() {
             let parts = screen_lines(name, room, self.wrap.pages_list);
@@ -554,18 +586,20 @@ impl Editor {
     #[must_use]
     pub fn regions(&self, (width, height): (u16, u16)) -> Regions {
         let body = height.saturating_sub(1);
-        // What the page area leaves is split between the two lists.
-        let share = u32::from(width) * u32::from(100 - self.page_percent) / 200;
-        let list = u16::try_from(share)
-            .unwrap_or(0)
-            .max(MIN_LIST_WIDTH.min(width / 4));
+        // The journals column is as wide as a date. What it leaves is shared
+        // between the page and the pages list, by the page width setting.
+        let narrow = LIST_WIDTH.min(width / 4);
+        let share = |of: u16| {
+            let share = u32::from(of) * u32::from(100 - self.page_percent) / 100;
+            u16::try_from(share).unwrap_or(0).max(narrow)
+        };
         let (left, right) = match (&self.mode, self.fullscreen) {
             (Mode::Edit | Mode::Nav(Column::Editor), true) => (0, 0),
             (Mode::Nav(Column::Pages), true) => (0, width),
             (_, true) => (width, 0),
-            // The graphs list takes the room of both lists.
-            (Mode::Graphs { .. }, false) => (list * 2, 0),
-            (_, false) => (list, list),
+            // Graph names are not dates: the graphs list takes the room of both lists.
+            (Mode::Graphs { .. }, false) => (share(width), 0),
+            (_, false) => (narrow, share(width - narrow)),
         };
         let journals_frame = Rect::new(0, 0, left, body);
         let pages_frame = Rect::new(width - right, 0, right, body);
@@ -720,6 +754,9 @@ impl Editor {
         }
         if self.popup.is_some() {
             self.popup_key(key, fx);
+        } else if let Some(search) = &mut self.search {
+            let action = search.key(key);
+            self.searched(action, fx);
         } else if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
             self.fullscreen = !self.fullscreen;
         } else {
@@ -733,7 +770,145 @@ impl Editor {
         self.sync_view(size, fx);
     }
 
+    /// A key in EDIT mode. While suggestions are open, the arrows, Enter,
+    /// Tab and Esc are theirs; typing goes on and the list follows.
     fn edit_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
+        if let Some(suggest) = &mut self.suggest {
+            match key.code {
+                KeyCode::Up | KeyCode::Down => suggest.step(key.code == KeyCode::Down),
+                KeyCode::Enter | KeyCode::Tab => self.accept_suggestion(),
+                KeyCode::Esc => self.suggest = None,
+                _ => {}
+            }
+            if matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Tab | KeyCode::Esc
+            ) {
+                return;
+            }
+        }
+        self.text_key(key, size, fx);
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        let typing = match key.code {
+            KeyCode::Char(_) => plain,
+            KeyCode::Backspace | KeyCode::Delete => true,
+            _ => false,
+        };
+        if typing && matches!(self.mode, Mode::Edit) {
+            self.suggest_for_cursor(fx);
+        } else {
+            self.suggest = None;
+        }
+    }
+
+    /// Opens, updates or closes the suggestions for the link at the cursor.
+    fn suggest_for_cursor(&mut self, fx: &mut Vec<Effect>) {
+        let Some(typed) = typed_link(&self.row().text, self.cursor.at) else {
+            self.suggest = None;
+            return;
+        };
+        let query = typed.name.trim().to_string();
+        self.asked += 1;
+        // Nothing typed yet: the pages opened last. Else the old names stay
+        // until the answer comes, so the list doesn't flicker.
+        let names = match self.suggest.take() {
+            _ if query.is_empty() => self.recent.clone(),
+            Some(old) => old.names,
+            None => Vec::new(),
+        };
+        self.suggest = Some(Suggest {
+            typed,
+            names,
+            selected: 0,
+            waiting: self.asked,
+        });
+        if !query.is_empty() {
+            fx.push(Effect::Suggest {
+                id: self.asked,
+                query,
+            });
+        }
+    }
+
+    /// Writes the chosen suggestion over what was typed of the link.
+    fn accept_suggestion(&mut self) {
+        let Some(suggest) = self.suggest.take() else {
+            return;
+        };
+        let Some(link) = suggest.link() else {
+            return;
+        };
+        let (text, at, start) = (&self.row().text, self.cursor.at, suggest.typed.start);
+        if start > at || !text.is_char_boundary(start) {
+            return;
+        }
+        // Inside a link that was already closed: its `]]` is replaced too.
+        let closed = suggest.typed.form != Form::Tag && text[at..].starts_with("]]");
+        let end = if closed { at + 2 } else { at };
+        self.edit(Kind::Structure, |rows, cursor| {
+            rows[cursor.row].text.replace_range(start..end, &link);
+            cursor.at = start + link.len();
+        });
+    }
+
+    // ---- Search --------------------------------------------------------
+
+    /// Does what a key on the search screen asked for.
+    fn searched(&mut self, action: Action, fx: &mut Vec<Effect>) {
+        match action {
+            Action::Nothing => {}
+            Action::Close => self.search = None,
+            Action::Ask => {
+                self.asked += 1;
+                if let Some(search) = &mut self.search {
+                    search.waiting = self.asked;
+                    fx.push(Effect::Search {
+                        id: self.asked,
+                        query: search.query().to_string(),
+                        pages: search.pages,
+                        text: search.text,
+                    });
+                }
+            }
+            Action::Open(name) => {
+                self.search = None;
+                self.go(name, true, fx);
+            }
+            Action::Jump { page, content } => {
+                let query = self.search.take().map(|s| s.query().to_string());
+                self.jump = Some((content, query.unwrap_or_default()));
+                if page == self.page {
+                    self.land();
+                } else {
+                    self.go(page, true, fx);
+                }
+            }
+        }
+    }
+
+    /// Puts the cursor at the search result that was opened, ready to edit.
+    fn land(&mut self) {
+        let Some((content, query)) = self.jump.take() else {
+            return;
+        };
+        self.settle();
+        let Some(row) = self.sections[0].rows.iter().position(|r| r.text == content) else {
+            return;
+        };
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let at = find_all(&content, &words).first().map_or(0, |m| m.start);
+        self.cursor = Place {
+            section: 0,
+            row,
+            at,
+        };
+        (self.anchor, self.goal) = (None, None);
+        self.mode = Mode::Edit;
+    }
+
+    fn text_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -899,8 +1074,14 @@ impl Editor {
 
     /// Text pasted into the terminal: into the name field that is open, or
     /// into the block being edited. Moving around, a paste does nothing.
-    pub fn paste(&mut self, text: &str, size: (u16, u16)) {
+    pub fn paste(&mut self, text: &str, size: (u16, u16), fx: &mut Vec<Effect>) {
         if self.loading {
+            return;
+        }
+        self.suggest = None;
+        if let Some(search) = self.search.as_mut().filter(|_| self.popup.is_none()) {
+            let action = search.paste(text);
+            self.searched(action, fx);
             return;
         }
         let field = match (&mut self.popup, &mut self.mode) {
@@ -1085,6 +1266,9 @@ impl Editor {
                     error: None,
                 });
             }
+            KeyCode::Char(c) if c == self.search_key && key.modifiers.is_empty() => {
+                self.search = Some(Search::default());
+            }
             _ => {}
         }
     }
@@ -1104,10 +1288,15 @@ impl Editor {
                 KeyCode::Esc => (*input, *error) = (None, None),
                 KeyCode::Enter => {
                     let name = field.text().trim().to_string();
+                    let renamed = self.graphs.get(*selected).map(|g| g.id);
+                    let taken = |g: &GraphInfo| g.name == name && Some(g.id) != renamed;
                     if name.is_empty() {
                         *error = Some("Enter a name".into());
-                    } else if self.graphs.iter().any(|g| g.name == name) {
+                    } else if self.graphs.iter().any(taken) {
                         *error = Some("That name is already used".into());
+                    } else if let Some(id) = renamed {
+                        fx.push(Effect::RenameGraph { id, name });
+                        self.loading = true;
                     } else {
                         self.flush(fx);
                         fx.push(Effect::CreateGraph {
@@ -1128,6 +1317,11 @@ impl Editor {
             KeyCode::Down => *selected = (*selected + 1).min(count),
             KeyCode::Esc => self.mode = Mode::Nav(Column::Journals),
             KeyCode::Enter => self.activate_graph(fx),
+            KeyCode::Char('r') => {
+                if let Some(graph) = self.graphs.get(*selected) {
+                    *input = Some(LineInput::new(&graph.name));
+                }
+            }
             _ => {}
         }
     }
@@ -1203,8 +1397,11 @@ impl Editor {
     // ---- Mouse ---------------------------------------------------------
 
     pub fn mouse(&mut self, mouse: MouseEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
-        if self.loading || self.popup.is_some() {
+        if self.loading || self.popup.is_some() || self.search.is_some() {
             return;
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.suggest = None;
         }
         let regions = self.regions(size);
         let at = ratatui::layout::Position::new(mouse.column, mouse.row);
@@ -1346,9 +1543,38 @@ impl Editor {
     pub fn reply(&mut self, reply: Reply, size: (u16, u16)) {
         match reply {
             Reply::Lists(lists) => self.lists = lists,
+            Reply::Graphs(graphs) => {
+                self.loading = false;
+                // The list is A→Z, so the renamed graph may have moved.
+                if let Mode::Graphs {
+                    selected,
+                    input,
+                    error,
+                } = &mut self.mode
+                {
+                    let id = self.graphs.get(*selected).map(|g| g.id);
+                    *selected = graphs.iter().position(|g| Some(g.id) == id).unwrap_or(0);
+                    (*input, *error) = (None, None);
+                }
+                if let Some(current) = graphs.iter().find(|g| g.id == self.graph.id) {
+                    self.graph = current.clone();
+                }
+                self.graphs = graphs;
+            }
+            Reply::Found { id, found } => {
+                if let Some(search) = &mut self.search {
+                    search.receive(id, found);
+                }
+            }
+            Reply::Suggested { id, names } => {
+                if let Some(suggest) = self.suggest.as_mut().filter(|s| s.waiting == id) {
+                    (suggest.names, suggest.selected) = (names, 0);
+                }
+            }
             Reply::Stay => {
                 // Nothing was opened, so there is nothing to go back from.
                 self.back.pop();
+                self.jump = None;
                 self.stayed();
             }
             Reply::Page {
@@ -1359,6 +1585,7 @@ impl Editor {
                 self.lists = lists;
                 self.set_page(page);
                 self.popup = None;
+                self.land();
                 if let Some(page) = removed.filter(|p| !p.is_journal) {
                     self.set_alert(removed_alert(&page.name));
                 }
@@ -1382,6 +1609,7 @@ impl Editor {
                 self.popup = Some(Popup::Merge { old, new });
             }
             Reply::Session(Err(message)) | Reply::Error(message) => {
+                self.jump = None;
                 self.stayed();
                 match (&mut self.popup, &mut self.mode) {
                     (Some(Popup::Rename { error, .. }), _)

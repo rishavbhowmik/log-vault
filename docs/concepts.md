@@ -11,7 +11,8 @@ How log-vault works and why it is built this way. This is the lasting reference;
 | **Page** | A named document made of blocks. Names are case-sensitive: `[[Rust]]` and `[[rust]]` are two pages. |
 | **Journal** | A page whose name is a date, `YYYY-MM-DD`. One per day. Can't be renamed. |
 | **Block** | One entry of a page: a `- ` bullet, its extra lines, and its child blocks. |
-| **Reference** | `[[Page name]]` inside a block. It links that block to the page. |
+| **Reference** | `[[Page name]]` or `#name` inside a block. It links that block to the page. |
+| **Tag** | A reference written as `#name`. Nothing else is different about it. |
 
 ---
 
@@ -162,7 +163,7 @@ Why joining keeps the children: deleting a line of text should never delete a wh
 - **`Ctrl-C`** copies the selection, **`Ctrl-X`** cuts it, **`Ctrl-Y`** pastes. With nothing selected, `Ctrl-C` and `Ctrl-X` do nothing.
 - **Typing, `Backspace` or `Delete`** with a selection removes the selected text first. `Backspace` and `Delete` then stop: they only remove the selection.
 - **This clipboard is the app's own,** kept in memory and gone when you quit. It never goes to the system clipboard, because journal text must not leave the database without you choosing to.
-- **The terminal's paste** (`Cmd+V` on a Mac, right-click in many terminals) also works, in EDIT mode. In a one-line field (password, rename, new graph) the first pasted line goes into the field. In NAV mode a paste does nothing, so pasted letters can't act as keys. The text arrives in one piece, so it is pasted, not typed key by key. Then `- ` lines become blocks and the line breaks stay, which typing it in could not do.
+- **The terminal's paste** (`Cmd+V` on a Mac, right-click in many terminals) also works, in EDIT mode. In a one-line field (password, rename, graph name) the first pasted line goes into the field. In NAV mode a paste does nothing, so pasted letters can't act as keys. The text arrives in one piece, so it is pasted, not typed key by key. Then `- ` lines become blocks and the line breaks stay, which typing it in could not do.
 
 ### Pasting: the rules
 The same for the app's clipboard and the terminal's paste.
@@ -214,6 +215,17 @@ Block after:    - top x
 - `[[ ]]` inside `` `inline code` `` or inside a ```` ``` ```` fenced code block is not a reference. It is just text.
 - `[[2026-12-01]]` references that day's journal, which creates it if needed. A reference can create a journal for a future date too.
 
+### Tags: `#name`
+`#Alice` is the same reference as `[[Alice]]`: it creates the page, is in the reference index, shows under linked references, opens with `Ctrl-]` or a click, and follows a rename. The rules for reading one:
+
+- **It starts** with a `#` at the start of a line or after a space. So `a#b` is plain text, and so is the `#` in `https://x.org/#top`.
+- **It ends** at a space or the end of the line. Punctuation at its end is not part of it: `#tag,` and `#tag.` are the tag *tag* (the characters `, . ; : ! ? ) ] }`).
+- **A name with spaces** is written `#[[Rust book]]`.
+- **Not a tag:** `# Heading` (a space after the `#`), `##`, a `#` inside code, and anything with `[` or `]` in it, such as `#[a link](…)`.
+- A tag is found as soon as it is saved. If you pause while typing `#proj`, the page *proj* may exist for a moment; it goes again, silently, when the tag grows into `#project`.
+
+This rule is our own. Logseq's may differ at the edges (which punctuation ends a tag), so an imported graph can link a few tags differently than Logseq did.
+
 ### The reference index
 Every block's references are also stored in a separate table: one row per (block, page it references). It is updated in the same write as the block itself, only for blocks whose text changed.
 
@@ -233,7 +245,8 @@ The index is a copy of what the text says, so it can drift if there is a bug. De
 ### The journals list (left)
 The list has **one row per day**, newest at the top, going back without end. It is not a list of stored journals: each row is computed from the date (top row minus row number), so building it costs nothing, however far back you scroll.
 
-- The top row is today, or the newest stored journal if one is later than today (e.g. created by `[[2027-01-01]]`).
+- **The top row is today.** Days after today are not listed, written or not. A journal for a later date (e.g. created by `[[2027-01-01]]`) is reached through its reference, and listing it would put a row for every empty day up to it.
+- **The column is as wide as a date** (14 columns with its border) and stays that wide. The *Page width* setting only shares the rest between the page and the pages list.
 - Days with something written are drawn normally; empty days are dim.
 - To know which days in view are written, the app asks the database for the stored journals **between the first and last date on screen** — one small query. Dates in `YYYY-MM-DD` sort the same way as text, so this is a plain range lookup on the page-name index.
 - Writing on a past day: go to it with the arrows, press `Enter`, type. It is stored on the first save.
@@ -243,6 +256,7 @@ The list has **one row per day**, newest at the top, going back without end. It 
 ## Pages and the pages list (right)
 
 - The right list holds every page that is not a journal, A→Z.
+- Each name starts with a drawn `# `, like the `- ` of a block. When a long name wraps, its other rows line up after the `#`, so every name visibly starts at the left.
 - **Only the rows on screen are loaded.** The app asks for "rows *top* to *top + height*" of the A→Z list (`LIMIT`/`OFFSET` on the page-name index), plus the total count. With 10 pages or 50,000, the list holds only what fits on screen.
 - Moving `↑` / `↓` in the list asks the database for the page right before or after the open one. So every page can be reached even though the list never holds them all, and the visible window follows you.
 - The lists are refreshed after every save and page change, with the same window. A page that appears or disappears shows up at once.
@@ -285,6 +299,7 @@ How the app knows which block to write: when the page loads, the database worker
 ## Rename and merge
 
 - Renaming *Alice* to *Alicia* rewrites `[[Alice]]` to `[[Alicia]]` everywhere in the graph. It finds those blocks through the reference index, so only blocks that really mention *Alice* are read and written.
+- **Each reference keeps the form it was written in:** `#Alice` becomes `#Alicia`. If the new name can't be a plain tag (it has a space, or ends in punctuation), the tag becomes `#[[Alicia Smith]]`.
 - Exact, case-sensitive matches only. References inside code are left alone.
 - **If *Alicia* already exists, the pages are merged** after you confirm: *Alice*'s blocks move to the end of *Alicia*, keeping their identity, all references point to *Alicia*, and *Alice* is deleted.
 - All of it is one transaction: you never see half a rename.
@@ -378,7 +393,16 @@ page       id, graph, name, is_journal          name unique per graph
 block      id, page, parent, position, content
 block_ref  block, page                          the reference index
 meta       key, value                           "this is log-vault", schema version, last graph
+block_text the search index over block.content  (FTS5)
 ```
+
+### The search index
+`block_text` is an SQLite FTS5 table over the text of every block. It is what makes text search fast (see *Search*).
+
+- **Inside the encrypted file,** like everything else. It keeps no second copy of the text: it points at the `block` rows.
+- **It can't fall behind.** Triggers on `block` update it inside the same transaction as every insert, edit and delete, so a save, an import or a rename changes text and index together or not at all.
+- **`trigram`:** the index stores every 3 characters in a row. That finds any part of a word (`ffee` finds `coffee`), in any language, whatever the case. The price: a search needs at least 3 characters, and the index is roughly as large as the text.
+- It is created with the database. There is no code that adds it to a database made before it existed: nothing has been released, so such a database is created again.
 
 ### Why blocks are rows, not page text
 Linked references, rename and merge all work on **single blocks**. With rows, each is a small targeted write:
@@ -461,7 +485,11 @@ Month and day names are English only; journals titled in another language import
 Logseq allows a block's text to contain a line starting with `- `. In log-vault's text form that line starts a new block. If the import stored Logseq's blocks as they are, such a block would silently split the first time you edited the page. So each page is turned into text and parsed back before it is stored. What is stored is exactly what the editor would store, and **opening and saving an imported page changes nothing**.
 
 ### Why a new graph, in one transaction
-- Import never writes into an existing graph, so it can't damage anything, and importing twice just gives `name` and `name (2)`. The graph is named after the file.
+- Import never writes into a graph that has pages, so it can't damage anything.
+- **You name the graph.** The unlock form has a *Graph* field, filled in with the file's name as a start.
+  - Into an existing database, the import makes a new graph with that name. A name in use is refused on the form, before anything is written, so importing twice can't happen by accident.
+  - With no database yet, the form is the create form, which already asks for the first graph's name. The import fills that first graph. There is no second, empty graph beside it.
+- With no database yet, the export is read *before* the database is created. A file that can't be imported creates nothing.
 - The whole import is one transaction, like every write. If anything fails, the database is exactly as before.
 - The export file is plaintext on disk before we ever see it. The import reads it and writes nothing else outside the database. Delete the export file afterwards.
 
@@ -469,9 +497,49 @@ DB-graph exports (the newer, database-based Logseq) have another shape and are r
 
 ---
 
+## Search
+
+`f` in NAV mode opens one screen for two searches in the open graph: page names and block text. How to use it: `docs/manual.md`, *Search*.
+
+### What is searched, and how
+- **Page names** are matched without an index: there are far fewer names than blocks. A name matches if it contains every word you typed, anywhere in it and in any order, whatever the case (of English letters): `amazon orders` finds *Orders from amazon*. Order: the name itself, names that start with what you typed, names that hold it as typed, the rest; shorter first.
+- **Journals** have no words in their name, so their date is turned into words when searching: `2026-11-03` also answers to `november`, `nov`, `tuesday`, `3`, `3rd` and `2026-11`. Every word typed must fit one of these (a word fits if the date, month or weekday starts with it, or it is the day's number). Nothing is stored for this. Only journals with text are found.
+- **Block text** goes through the search index. Every word of 3 or more characters is looked up there; shorter words then narrow what was found, by plain comparison. A query with no word that long can't use the index, so it searches page names only.
+- What you type is never read as search syntax: each word is quoted before it reaches the index.
+- **Order of text results:** blocks holding the words as typed, side by side, first; then by the index's own ranking; a tie goes to journals, newest first.
+
+### Results a few at a time
+3 pages and 5 text results are shown. The backend looks up one more than asked for, only to know whether a `↓ more` row is needed. `Enter` on that row asks again for a longer list; the choice moves to the first new result.
+
+### Typing never waits
+Each query goes to the database worker with a number. When an answer comes back with an older number than the newest query, it is dropped. So a slow answer for `cof` can never replace the results for `coffee`.
+
+### How a text result is shown
+The page name on one row (cut with `…`, never wrapped), then up to 3 rows of the block. A longer block is cut so the row with the **first match** is among them, with `…` where text was left out. Line breaks inside the block are shown as spaces.
+
+### The box in the margin
+Every result starts 6 columns in. That margin is empty except beside the chosen result, where a narrow box as tall as the result holds a `▶`. The box is drawn in the margin, not around the text, so nothing moves when the choice moves.
+
+### Opening a text result
+The page opens and the cursor goes to the block with that exact text, at the first match, in EDIT mode. If the block was changed in between and can't be found, the page opens as usual.
+
+## Suggestions while typing a link
+
+After each key that changes text, the editor looks at the line up to the cursor:
+- an open `[[` with no `]` after it is a link being typed (`#[[` is a tag in that form);
+- otherwise a `#` at the start of the line or after a space, with no space after it, is a tag being typed;
+- inside inline code, nothing is.
+
+If there is one, the name so far is sent to the database worker (numbered, like search queries) and up to 6 matching page names come back, pages first, then journals. With no name yet, the list is the pages opened last in this session, which needs no lookup.
+
+- `Enter` or `Tab` replaces what was typed of the link, from its `[[` or `#` to the cursor, with the whole link. This is one undo step.
+- A tag is written `#name` only if that reads back as the same name; otherwise `#[[name]]`.
+- `+ New page` keeps what you typed. A link written this way creates its page on save, as any typed link does.
+- Any key that is not typing or deleting (a cursor move, a click, `Esc`) closes the list.
+
 ## EDIT and NAV
 
 - **EDIT:** typing goes into the block with the cursor.
-- **NAV:** `Esc` from EDIT. The screen is three columns: journals, the page, pages. `←` `→` choose a column, `↑` `↓` move in it: day to day, box to box, page to page. `Enter` or `Esc` goes back to writing. `o` opens the options.
+- **NAV:** `Esc` from EDIT. The screen is three columns: journals, the page, pages. `←` `→` choose a column, `↑` `↓` move in it: day to day, box to box, page to page. `Enter` or `Esc` goes back to writing. `f` opens search, `o` the options.
 
 `Esc` is the only mode key. Key details are in `docs/manual.md`.

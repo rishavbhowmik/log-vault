@@ -4,6 +4,7 @@
 //! reference index (`block_ref`) and page lifetimes correct.
 
 mod integrity;
+mod search;
 mod write;
 
 use std::collections::HashMap;
@@ -11,6 +12,8 @@ use std::path::Path;
 
 use lv_core::Block;
 use rusqlite::{Connection, OptionalExtension, params};
+
+pub use search::{MIN_SEARCH_CHARS, TextHit};
 
 pub type Id = i64;
 
@@ -34,6 +37,8 @@ pub enum Error {
     MergeNeeded(String),
     #[error("That no longer exists")]
     NotFound,
+    #[error("That graph already has pages")]
+    NotEmpty,
     #[error("Database error: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("File error: {0}")]
@@ -143,6 +148,27 @@ CREATE INDEX block_ref_page ON block_ref(page_id);
 INSERT INTO meta VALUES ('app', 'log-vault'), ('schema', '1');
 ";
 
+/// The search index: an FTS5 table over the text of every block, inside
+/// the encrypted file. It holds no text of its own (`content=`), and
+/// triggers keep it in step with `block` in the same transaction as every
+/// write. `trigram` finds any part of a word, in any language, whatever the
+/// case; its price is that it needs 3 characters to search.
+const SEARCH_INDEX: &str = "
+CREATE VIRTUAL TABLE block_text USING fts5(
+    content, content='block', content_rowid='id', tokenize='trigram'
+);
+CREATE TRIGGER block_text_insert AFTER INSERT ON block BEGIN
+    INSERT INTO block_text (rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER block_text_delete AFTER DELETE ON block BEGIN
+    INSERT INTO block_text (block_text, rowid, content) VALUES ('delete', old.id, old.content);
+END;
+CREATE TRIGGER block_text_update AFTER UPDATE OF content ON block BEGIN
+    INSERT INTO block_text (block_text, rowid, content) VALUES ('delete', old.id, old.content);
+    INSERT INTO block_text (rowid, content) VALUES (new.id, new.content);
+END;
+";
+
 impl Db {
     /// Creates a new encrypted database with its first graph.
     ///
@@ -177,6 +203,7 @@ impl Db {
         };
         let tx = db.conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(SEARCH_INDEX)?;
         tx.execute("INSERT INTO graph (name) VALUES (?1)", [first_graph.trim()])?;
         tx.execute(
             "INSERT INTO meta VALUES ('last_graph', ?1)",
@@ -258,6 +285,33 @@ impl Db {
         })
     }
 
+    /// Gives a graph another name. Its pages are not touched.
+    ///
+    /// # Errors
+    /// `InvalidName` if empty, `NameTaken` if another graph has it, `NotFound` if no such graph.
+    pub fn rename_graph(&mut self, id: Id, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidName);
+        }
+        let taken: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM graph WHERE name = ?1 AND id != ?2)",
+            params![name, id],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(Error::NameTaken);
+        }
+        let changed = self.conn.execute(
+            "UPDATE graph SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
     /// The graph to open on start: the last one used.
     ///
     /// # Errors
@@ -312,18 +366,6 @@ impl Db {
         )?;
         let rows = stmt.query_map((graph, from, to), |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// The newest stored journal, if any.
-    ///
-    /// # Errors
-    /// Database errors.
-    pub fn latest_journal(&self, graph: Id) -> Result<Option<String>> {
-        Ok(self.conn.query_row(
-            "SELECT max(name) FROM page WHERE graph_id = ?1 AND is_journal",
-            [graph],
-            |r| r.get(0),
-        )?)
     }
 
     /// `rows` names of non-journal pages, A→Z, starting at position `top`.

@@ -25,19 +25,20 @@ A different file: `log-vault <path>`. Its folder must exist.
 
 ## Import from Logseq
 1. In Logseq: `…` menu → *Export graph* → **EDN**. You get one `.edn` file.
-2. Run `log-vault --import <file.edn>`. The screen shows what will be imported, e.g. `Import  ~/notes.edn → new graph "notes"`.
+2. Run `log-vault --import <file.edn>`. The form has a **Graph** field holding the file's name; change it to name the graph as you like. The line below says what will happen, e.g. `Import  ~/notes.edn → new graph "notes"`.
 3. Type your password, `Enter`. The spinner shows "Importing…", then the new graph opens and the status bar says e.g. `Imported 312 pages, 4,210 blocks into "notes"`.
 
-- The import always goes into a **new graph** named after the file (`notes (2)` if taken). Your other graphs are not touched.
+- **No database yet:** the form is the usual create form (password, confirm, graph). The import becomes the database's first and only graph, under the name in *Graph*.
+- **A database exists:** the form asks for the password and the graph name. The import always goes into a **new graph**; your other graphs are not touched. A name another graph has is refused (`That name is already used`): type another one and the password again.
 - Logseq journals (`Dec 6th, 2026`) become log-vault journals (`2026-12-06`), and references to them follow.
-- If the import fails, nothing is written. The message says why.
+- If the import fails, nothing is written, and the message says why. A new database is not created; an existing one opens as it was.
 - The `.edn` file is not encrypted. Delete it when you are done.
 - A database at another place: `log-vault --import <file.edn> <path>`.
 
 Only exports from Logseq file graphs work for now. What exactly is converted: `docs/concepts.md`, *Import*.
 
 ## Editor
-Left: journals, one row per day, newest first (days with nothing written are dim). Middle: the open page. Right: all other pages, A→Z. Bottom: mode, keys, what is running in the background, and the graph you are in.
+Left: journals, one row per day, from today back (days with nothing written are dim). Middle: the open page. Right: all other pages, A→Z, each name after a `#`. Bottom: mode, keys, what is running in the background, and the graph you are in.
 
 `Esc` switches between writing (EDIT) and moving around (NAV). That is the only mode key. In NAV the arrow keys take you anywhere.
 
@@ -62,7 +63,7 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 | `Ctrl-Q` | save and quit |
 
 - It saves by itself shortly after you stop typing, when you change page, and when you quit.
-- Typing `[[Name]]` creates the page *Name*.
+- Typing `[[Name]]` or `#Name` creates the page *Name* and links the block to it. A name with spaces as a tag: `#[[Rust book]]`.
 - Typing `- ` at the start of a line inside a block makes that line a new block.
 - Pasting from your terminal puts the lines into the block you are in. From the first pasted line that starts with `- `, the rest becomes blocks.
 - Empty blocks at the end of a page are not kept.
@@ -70,6 +71,21 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 - Undo is kept per page until you quit, also when you go to another page and come back. If the page was changed from somewhere else in between, its undo steps are dropped and the status bar says so.
 
 Every rule (what `Tab` does to the blocks below, how joins and pastes work, what one undo step is): `docs/concepts.md`, *The editor, in detail*.
+
+### Suggestions while typing a link
+Type `[[` or `#` and a small list of page names opens under the cursor. It narrows as you type the name.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | choose |
+| `Enter` or `Tab` | write the chosen link: `[[Alice]]`, `#Alice`, or `#[[Alicia Keys]]` for a tag with spaces |
+| `Esc` | close the list; what you typed stays. A second `Esc` leaves EDIT |
+| anything else | keeps typing |
+
+- Up to 6 names: those that start with what you typed first, shorter names first, then journals.
+- **`+ New page`** is always last: it keeps exactly what you typed (and closes `[[name` with `]]`).
+- With no name typed yet, the list shows the pages you opened last.
+- While the list is open, `Enter` chooses. It does not start a new block.
 
 ### Linked references
 A page is a stack of boxes: first the page's own blocks, then one box for every block elsewhere that references it, titled with its source page.
@@ -88,6 +104,7 @@ The screen has three columns: journals, the page, pages. `Esc` starts you in the
 | `↑` / `↓` in the page | the box above / below (own text, then each linked reference) |
 | `PageUp` / `PageDown` | a screenful at a time, in journals and pages |
 | `Enter` or `Esc` | write, in the selected page and box |
+| `f` | search (the key can be changed) |
 | `r` | rename the open page (not journals) |
 | `g` | graphs list |
 | `o` | options |
@@ -97,12 +114,32 @@ The screen has three columns: journals, the page, pages. `Esc` starts you in the
 
 The lists only load the rows you can see, however many journals and pages there are. Every one can still be reached with the arrows.
 
+### Search
+`f` in NAV mode. It searches the graph you are in: page names, and the text of every block. Results update as you type.
+
+| Key | Action |
+|---|---|
+| typing | the query |
+| `↑` / `↓` | choose a result. The box in the left margin marks it |
+| `Enter` on a page | open it |
+| `Enter` on a text result | open its page, in EDIT, with the cursor at the match |
+| `Enter` on `↓ more pages` / `↓ more text` | show 3 more pages / 5 more text results |
+| `Esc` | close |
+
+- **Pages:** names that contain every word you typed, anywhere in the name and in any order: `amazon` and `amazon orders` both find *Orders from amazon*. The name itself comes first, then names that start with what you typed.
+- **Journals** are found by their date, as written or in words: `2026-11-03`, `2026-11`, `nov 3`, `3 nov`, `november`, `tue`. Only journals with text.
+- **Text:** blocks that contain every word you typed, in any order and any case. Parts of words count: `ffee` finds `coffee`. Blocks with the words side by side come first.
+- Text search needs a word of 3 or more letters. With fewer, only page names are searched.
+- Up to 3 rows of each block are shown, around the first match. What matches is highlighted.
+- Typos are not matched: `Alcie` does not find `Alice`.
+
 ### Graphs list
 | Key | Action |
 |---|---|
 | `↑` / `↓` | select |
 | `Enter` | open the graph on today's journal |
 | `Enter` on *+ New graph* | type a name, `Enter` to create it, `Esc` to cancel |
+| `r` | rename the selected graph: change the name, `Enter` to keep it, `Esc` to cancel |
 | `Esc` | back to journals |
 
 ### Rename and merge
@@ -121,7 +158,7 @@ A page with no text of its own and no references left is removed. The status bar
 - The wheel scrolls what is under the pointer.
 
 ### Options
-`o` in NAV mode. `↑` `↓` select a setting, `←` `→` or `Enter` change it, `Esc` closes. For the undo and redo keys: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter. Cmd can have Shift too.
+`o` in NAV mode. `↑` `↓` select a setting, `←` `→` or `Enter` change it, `Esc` closes. For the undo and redo keys: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter. Cmd can have Shift too. For the search key: `Enter`, then one plain letter.
 
 A change works at once and is written to the config file at once. Your comments and layout in that file are kept.
 
@@ -129,7 +166,7 @@ A change works at once and is written to the config file at once. Your comments 
 `~/.config/log-vault/config.toml` (optional). Everything here can also be set on the options screen, except `#rrggbb` colours.
 ```toml
 [layout]
-editor_width_percent = 66     # 20 to 90
+editor_width_percent = 66     # 20 to 90: the page's share of the room beside the journals
 
 [wrap]
 blocks = true                 # long blocks continue on the next row
@@ -140,6 +177,7 @@ pages_list = false            # long names in the pages list
 [keys]
 undo = "ctrl-z"               # "ctrl-<letter>", "alt-<letter>", "cmd-<letter>" or "cmd-shift-<letter>"
 redo = "ctrl-r"
+search = "f"                  # one letter, pressed in NAV mode. Not r, g or o
 
 [theme]
 accent = "cyan"               # color names or "#rrggbb"

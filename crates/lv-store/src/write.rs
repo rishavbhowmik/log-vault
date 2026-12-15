@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lv_core::{Block, extract_refs, is_journal_name, is_valid_name, match_blocks, rewrite_refs};
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{
     Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, load_blocks,
@@ -221,15 +221,15 @@ impl Db {
         Ok(out)
     }
 
-    /// Writes `pages` (name and blocks) into a new graph called `name`, or
-    /// `name (2)`, `name (3)`, … if that is taken. Never touches an existing
-    /// graph. All or nothing: on any error the database is as it was.
+    /// Writes `pages` (name and blocks) into a new graph called `name`. Never
+    /// touches an existing graph. All or nothing: on any error the database
+    /// is as it was.
     ///
     /// Pages without blocks are not stored; references create pages as usual.
     ///
     /// # Errors
-    /// `InvalidName` for an empty graph name, a page name that is not
-    /// allowed, or the same page twice.
+    /// `NameTaken` if a graph has that name. `InvalidName` for an empty graph
+    /// name, a page name that is not allowed, or the same page twice.
     pub fn import_graph(
         &mut self,
         name: &str,
@@ -240,59 +240,53 @@ impl Db {
             return Err(Error::InvalidName);
         }
         let tx = self.conn.transaction()?;
-        let mut free = name.to_string();
-        let mut number = 1;
-        while tx.query_row(
+        if tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM graph WHERE name = ?1)",
-            [&free],
+            [name],
             |r| r.get(0),
         )? {
-            number += 1;
-            free = format!("{name} ({number})");
+            return Err(Error::NameTaken);
         }
-        tx.execute("INSERT INTO graph (name) VALUES (?1)", [&free])?;
-        let graph = tx.last_insert_rowid();
-
-        let mut out = Outcome::default();
-        let mut written = BTreeSet::new();
-        let mut lost = BTreeSet::new();
-        for (page_name, blocks) in pages {
-            if !is_valid_name(page_name) {
-                return Err(Error::InvalidName);
-            }
-            if blocks.is_empty() {
-                continue;
-            }
-            let page = ensure_page(&tx, graph, page_name)?.0;
-            if !written.insert(page) {
-                return Err(Error::InvalidName);
-            }
-            let plan: Vec<Planned> = blocks
-                .iter()
-                .map(|b| (None, b.depth, b.content.as_str()))
-                .collect();
-            write_blocks(&tx, graph, page, &[], &plan, &mut out, &mut lost)?;
-        }
-        // A page of only empty blocks that nothing references doesn't exist.
-        sweep(&tx, &written, None, &mut out)?;
-        let count = |sql: &str| -> Result<usize> {
-            let rows: i64 = tx.query_row(sql, [graph], |r| r.get(0))?;
-            Ok(usize::try_from(rows).unwrap_or(0))
+        tx.execute("INSERT INTO graph (name) VALUES (?1)", [name])?;
+        let graph = GraphInfo {
+            id: tx.last_insert_rowid(),
+            name: name.to_string(),
         };
-        let stored = count("SELECT count(*) FROM page WHERE graph_id = ?1")?;
-        let blocks = count(
-            "SELECT count(*) FROM block b JOIN page p ON p.id = b.page_id WHERE p.graph_id = ?1",
-        )?;
+        let out = fill(&tx, graph, pages)?;
+        tx.commit()?;
+        self.debug_check(out.graph.id, None);
+        Ok(out)
+    }
+
+    /// Like [`Db::import_graph`], but into a graph that exists and has no
+    /// pages yet: the first graph of a database just created.
+    ///
+    /// # Errors
+    /// `NotFound` if there is no such graph, `NotEmpty` if it has pages.
+    /// `InvalidName` for a page name that is not allowed, or the same page twice.
+    pub fn import_into(
+        &mut self,
+        graph: Id,
+        pages: &[(String, Vec<Block>)],
+    ) -> Result<ImportOutcome> {
+        let tx = self.conn.transaction()?;
+        let name: Option<String> = tx
+            .query_row("SELECT name FROM graph WHERE id = ?1", [graph], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let name = name.ok_or(Error::NotFound)?;
+        if tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM page WHERE graph_id = ?1)",
+            [graph],
+            |r| r.get(0),
+        )? {
+            return Err(Error::NotEmpty);
+        }
+        let out = fill(&tx, GraphInfo { id: graph, name }, pages)?;
         tx.commit()?;
         self.debug_check(graph, None);
-        Ok(ImportOutcome {
-            graph: GraphInfo {
-                id: graph,
-                name: free,
-            },
-            pages: stored,
-            blocks,
-        })
+        Ok(out)
     }
 
     /// Debug builds re-verify every data rule after every write.
@@ -461,4 +455,47 @@ fn sweep(
         out.removed.push(PageInfo { name, is_journal });
     }
     Ok(())
+}
+
+/// Writes imported `pages` into the empty graph `graph`.
+fn fill(
+    tx: &Transaction,
+    graph: GraphInfo,
+    pages: &[(String, Vec<Block>)],
+) -> Result<ImportOutcome> {
+    let mut out = Outcome::default();
+    let mut written = BTreeSet::new();
+    let mut lost = BTreeSet::new();
+    for (page_name, blocks) in pages {
+        if !is_valid_name(page_name) {
+            return Err(Error::InvalidName);
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+        let page = ensure_page(tx, graph.id, page_name)?.0;
+        if !written.insert(page) {
+            return Err(Error::InvalidName);
+        }
+        let plan: Vec<Planned> = blocks
+            .iter()
+            .map(|b| (None, b.depth, b.content.as_str()))
+            .collect();
+        write_blocks(tx, graph.id, page, &[], &plan, &mut out, &mut lost)?;
+    }
+    // A page of only empty blocks that nothing references doesn't exist.
+    sweep(tx, &written, None, &mut out)?;
+    let count = |sql: &str| -> Result<usize> {
+        let rows: i64 = tx.query_row(sql, [graph.id], |r| r.get(0))?;
+        Ok(usize::try_from(rows).unwrap_or(0))
+    };
+    let pages = count("SELECT count(*) FROM page WHERE graph_id = ?1")?;
+    let blocks = count(
+        "SELECT count(*) FROM block b JOIN page p ON p.id = b.page_id WHERE p.graph_id = ?1",
+    )?;
+    Ok(ImportOutcome {
+        graph,
+        pages,
+        blocks,
+    })
 }

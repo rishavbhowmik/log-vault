@@ -57,14 +57,14 @@ fn main() -> Result<()> {
     };
     let exists = path.exists();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let mut app = App::new(
+    let app = App::new(
         config,
         warning,
         today.clone(),
         path.to_string_lossy().into_owned(),
         exists,
+        import,
     );
-    app.import = import;
 
     let terminal = ratatui::init();
     let ready = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);

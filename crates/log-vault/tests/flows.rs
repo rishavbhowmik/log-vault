@@ -30,8 +30,13 @@ struct Harness {
 impl Harness {
     /// The app as started with `log-vault <path>`.
     fn start(path: PathBuf) -> Self {
+        Self::importing(path, None)
+    }
+
+    /// The app as started with `log-vault --import <import> <path>`.
+    fn importing(path: PathBuf, import: Option<String>) -> Self {
         let (text, exists) = (path.to_string_lossy().into_owned(), path.exists());
-        let app = App::new(Config::default(), None, TODAY.into(), text, exists);
+        let app = App::new(Config::default(), None, TODAY.into(), text, exists, import);
         let mut backend = Backend::new(TODAY.into());
         backend.config_path = Some(path.with_extension("toml"));
         Self { app, backend, path }
@@ -297,6 +302,7 @@ fn references_create_and_remove_pages() {
     assert_eq!(h.side(), [TODAY, "Alice"]);
 
     // An emptied page is removed when you leave it, not while you are in it.
+    h.key(KeyCode::Esc); // closes the suggestions that `[[Alice` opened
     h.open("Alice");
     h.ctrl('a'); // start of line
     h.ctrl('k'); // delete to end of line: the page is empty again
@@ -304,6 +310,21 @@ fn references_create_and_remove_pages() {
     assert_eq!(h.side(), [TODAY, "Alice"]);
     h.open(TODAY);
     assert_eq!(h.side(), [TODAY]);
+}
+
+#[test]
+fn tags_are_links() {
+    let mut h = Harness::in_editor();
+    h.type_text("lunch with #Alice, then #[[Rust book]]");
+    h.wait_for_save();
+    assert_eq!(h.side(), [TODAY, "Alice", "Rust book"]);
+    // A tag opens like any reference, and the block is linked from its page.
+    h.ctrl(']');
+    assert_eq!(h.editor().page, "Rust book");
+    assert_eq!(
+        h.sections(),
+        ["", "- lunch with #Alice, then #[[Rust book]]"]
+    );
 }
 
 #[test]
@@ -455,6 +476,34 @@ fn graphs_are_switched_from_the_side_panel() {
         (h.editor().graph.name.as_str(), h.sections()[0].as_str()),
         ("Personal", "- personal note")
     );
+
+    // r renames the selected graph. Its pages stay, and the list is A→Z again.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('g'));
+    h.key(KeyCode::Char('r'));
+    h.type_text("\x08\x08\x08\x08\x08\x08\x08\x08Work\n");
+    let Mode::Graphs { error, .. } = &h.editor().mode else {
+        panic!()
+    };
+    assert_eq!(error.as_deref(), Some("That name is already used"));
+    h.type_text("\x08\x08\x08\x08Zoo\n");
+    let names: Vec<&str> = h.editor().graphs.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(
+        (
+            h.editor().graph.name.as_str(),
+            names,
+            h.sections()[0].as_str()
+        ),
+        ("Zoo", vec!["Work", "Zoo"], "- personal note")
+    );
+    assert!(matches!(
+        h.editor().mode,
+        Mode::Graphs {
+            selected: 1,
+            input: None,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -469,7 +518,7 @@ fn layout_mouse_and_spinner() {
         "Journals",
         "▶ 2026-12-06",
         "Pages",
-        "  Alice",
+        "  # Alice",
         "┌ 2026-12-06 ",
         "│ - see [[Alice]]",
         "Linked references",
@@ -491,7 +540,7 @@ fn layout_mouse_and_spinner() {
             regions.pages_frame.width,
         )
     };
-    assert_eq!(width(&h), (14, 52, 14));
+    assert_eq!(width(&h), (14, 44, 22));
     h.ctrl('f');
     assert_eq!(width(&h), (0, 80, 0));
     h.key(KeyCode::Esc);
@@ -510,7 +559,7 @@ fn layout_mouse_and_spinner() {
     // Click a row of a list: that page opens. The first journal is today's.
     h.click(3, 1);
     assert_eq!(h.editor().page, TODAY);
-    h.click(80 - 14 + 3, 1);
+    h.click(80 - 22 + 3, 1);
     assert_eq!(h.editor().page, "Alice");
     h.click(3, 1);
 
@@ -596,7 +645,7 @@ fn arrows_reach_every_day_page_and_box() {
     assert!(matches!(h.editor().mode, Mode::Edit));
     assert_eq!(h.editor().cursor.section, 1);
     let screen = h.screen();
-    for expected in ["┌ A ", "┌ 2026-12-06 ", "▶ A", "  2026-12-05"] {
+    for expected in ["┌ A ", "┌ 2026-12-06 ", "▶ # A", "  2026-12-05"] {
         assert!(
             screen.contains(expected),
             "missing {expected:?} in:\n{screen}"
@@ -619,12 +668,30 @@ fn arrows_reach_every_day_page_and_box() {
 }
 
 #[test]
-fn a_later_journal_tops_the_list() {
+fn the_journals_list_starts_today_at_a_fixed_width() {
     let mut h = Harness::in_editor();
+    // A journal after today is reached by its link, not listed.
     h.type_text("- plan [[2027-01-01]]");
     h.wait_for_save();
-    assert_eq!(h.editor().day_at(0).as_deref(), Some("2027-01-01"));
-    assert_eq!(h.editor().day_at(26).as_deref(), Some(TODAY));
+    assert_eq!(h.editor().day_at(0).as_deref(), Some(TODAY));
+    h.ctrl(']');
+    assert_eq!(h.editor().page, "2027-01-01");
+
+    // The journals column stays as wide as a date, whatever the page width.
+    let widths = |h: &Harness| {
+        let r = h.editor().regions((100, 20));
+        (r.journals_frame.width, r.page.width, r.pages_frame.width)
+    };
+    assert_eq!(widths(&h), (14, 57, 29));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    for _ in 0..4 {
+        h.key(KeyCode::Down);
+    }
+    for _ in 0..10 {
+        h.key(KeyCode::Right);
+    }
+    assert_eq!(widths(&h), (14, 66, 20));
 }
 
 /// Every screen must survive any terminal size, including none at all.
@@ -711,22 +778,32 @@ fn export(name: &str) -> String {
 }
 
 #[test]
-fn import_a_logseq_export_at_start() {
-    let mut h = Harness::start(Harness::new_path());
-    h.app.import = Some(export("sample.edn"));
-    // The screen says what unlocking will do.
-    let screen = h.screen_at(250, 20);
+fn import_into_a_new_database_fills_its_first_graph() {
+    let mut h = Harness::importing(Harness::new_path(), Some(export("sample.edn")));
+    // The file's name is offered as the graph's name. The screen says what will happen.
     assert!(
-        screen.contains("sample.edn → new graph \"sample\""),
-        "{screen}"
+        h.screen_at(250, 20)
+            .contains("sample.edn → new graph \"sample\"")
     );
+    h.type_text(&format!(
+        "{PASSWORD}\t{PASSWORD}\t\x08\x08\x08\x08\x08\x08Notes"
+    ));
+    assert!(
+        h.screen_at(250, 20)
+            .contains("sample.edn → new graph \"Notes\"")
+    );
+    h.type_text("\n");
 
-    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+    // One graph only, under the name typed.
     let editor = h.editor();
-    assert_eq!(editor.graph.name, "sample");
+    let names: Vec<&str> = editor.graphs.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(
+        (editor.graph.name.as_str(), names),
+        ("Notes", vec!["Notes"])
+    );
     assert_eq!(
         editor.alert.as_deref(),
-        Some("Imported 4 pages, 4 blocks into \"sample\"")
+        Some("Imported 4 pages, 4 blocks into \"Notes\"")
     );
     // "Dec 6th, 2026" became today's journal, and its references became pages.
     h.send(Event::Tick);
@@ -737,31 +814,68 @@ fn import_a_logseq_export_at_start() {
     );
     h.open("p1");
     assert_eq!(h.sections(), ["", "- [[p1]] page 1"]);
+}
+
+#[test]
+fn import_into_an_existing_database_asks_for_the_graph_name() {
+    let mut made = Harness::in_editor();
+    made.ctrl('q');
+
+    // A name in use is refused on the form, and nothing is imported.
+    let mut h = Harness::importing(made.path.clone(), Some(export("sample.edn")));
+    h.type_text(&format!("{PASSWORD}\t\x08\x08\x08\x08\x08\x08Personal\n"));
+    let Screen::Database(form) = &h.app.screen else {
+        panic!("the form stays")
+    };
+    assert_eq!(form.error.as_deref(), Some("That name is already used"));
+
+    // Another name: the import becomes a second graph, and it is the open one.
+    h.type_text(&format!(
+        "{PASSWORD}\t\x08\x08\x08\x08\x08\x08\x08\x08Notes\n"
+    ));
+    let editor = h.editor();
+    let names: Vec<&str> = editor.graphs.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(
+        (editor.graph.name.as_str(), names),
+        ("Notes", vec!["Notes", "Personal"])
+    );
 
     // It is the graph that opens next time, and nothing is imported twice.
     let mut h = Harness::start(h.path.clone());
     h.type_text(&format!("{PASSWORD}\n"));
-    assert_eq!(h.editor().graph.name, "sample");
+    assert_eq!(h.editor().graph.name, "Notes");
     assert_eq!(h.editor().graphs.len(), 2);
 }
 
 #[test]
 fn a_file_that_cannot_be_imported_changes_nothing() {
+    // A new database is not created.
+    let mut h = Harness::importing(Harness::new_path(), Some(export("db-human.edn")));
+    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\t\n"));
+    let Screen::Database(form) = &h.app.screen else {
+        panic!("the form stays")
+    };
+    let error = form.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("This is a Logseq DB-graph export"),
+        "{error}"
+    );
+    assert!(!h.path.exists());
+
+    // An existing database opens as it was, and says why.
     for (file, problem) in [
         ("missing.edn", "missing.edn: no such file"),
         ("db-human.edn", "This is a Logseq DB-graph export"),
     ] {
-        let mut h = Harness::start(Harness::new_path());
-        h.app.import = Some(export(file));
-        h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+        let mut made = Harness::in_editor();
+        made.ctrl('q');
+        let mut h = Harness::importing(made.path.clone(), Some(export(file)));
+        h.type_text(&format!("{PASSWORD}\n"));
         let editor = h.editor();
         let alert = editor.alert.clone().unwrap_or_default();
         assert!(alert.contains(problem), "{alert}");
         assert_eq!(editor.graph.name, "Personal");
         assert_eq!(editor.graphs.len(), 1);
-        // Typing works again.
-        h.type_text("- still here");
-        assert_eq!(h.sections(), ["- still here"]);
     }
 }
 
@@ -962,12 +1076,12 @@ fn long_blocks_wrap_or_scroll() {
         let screen = h.screen_at(60, 12);
         let page = screen
             .lines()
-            .map(|line| line.chars().skip(14).take(31).collect::<String>());
+            .map(|line| line.chars().skip(14).take(30).collect::<String>());
         page.filter(|line| line.starts_with("│ "))
             .map(|line| line.trim_end().to_string())
             .collect()
     };
-    // The page area is 32 columns: 26 for a block's text.
+    // The page area is 31 columns: 25 for a block's text.
     assert_eq!(
         rows(&h),
         [
@@ -994,7 +1108,7 @@ fn long_blocks_wrap_or_scroll() {
     h.key(KeyCode::Enter);
     h.key(KeyCode::Down);
     h.key(KeyCode::Down);
-    assert_eq!(rows(&h), ["│ - alpha beta gamma delta ep…", "│ - short"]);
+    assert_eq!(rows(&h), ["│ - alpha beta gamma delta e…", "│ - short"]);
     h.key(KeyCode::Esc);
     h.key(KeyCode::Char('o'));
     h.key(KeyCode::Down);
@@ -1007,7 +1121,7 @@ fn long_blocks_wrap_or_scroll() {
     assert_eq!(
         rows(&h),
         [
-            format!("│ - {}", &long[long.len() - 25..]),
+            format!("│ - {}", &long[long.len() - 24..]),
             "│ - short".into()
         ]
     );
@@ -1018,7 +1132,7 @@ fn long_blocks_wrap_or_scroll() {
     h.ctrl(']');
     assert!(
         h.screen_at(60, 12)
-            .contains("┌ A page with a very long nam… ┐")
+            .contains("┌ A page with a very long na… ┐")
     );
     h.key(KeyCode::Esc);
     h.key(KeyCode::Char('o'));
@@ -1028,12 +1142,12 @@ fn long_blocks_wrap_or_scroll() {
     h.key(KeyCode::Esc);
     assert!(
         h.screen_at(60, 12)
-            .contains("┌ A page with a very long  ────┐")
+            .contains("┌ A page with a very long  ───┐")
     );
     assert_eq!(rows(&h)[0], "│ name that does not fit");
+    assert!(h.screen_at(60, 12).contains("│▶ # A page w…│"));
 
-    // The pages list: a long name is cut, or wraps.
-    assert!(h.screen_at(60, 12).contains("│▶ A page wi…│"));
+    // The pages list: `# ` before each name; a long name is cut, or wraps.
     h.key(KeyCode::Char('o'));
     for _ in 0..3 {
         h.key(KeyCode::Down);
@@ -1041,13 +1155,13 @@ fn long_blocks_wrap_or_scroll() {
     h.key(KeyCode::Right);
     h.key(KeyCode::Esc);
     let screen = h.screen_at(60, 12);
-    assert!(screen.contains("│▶ A page    │") && screen.contains("│  with a    │"));
+    assert!(screen.contains("│▶ # A page   │") && screen.contains("│    with a   │"));
     // A short list still shows the open page, and starts at a whole name.
     h.key(KeyCode::Enter);
     h.type_text("[[Zz]]");
     h.ctrl(']');
     let screen = h.screen_at(60, 5);
-    assert!(screen.contains("│▶ Zz        │"), "{screen}");
+    assert!(screen.contains("│▶ # Zz       │"), "{screen}");
     assert!(!screen.contains("fit"), "{screen}");
 }
 
@@ -1120,4 +1234,91 @@ fn options_change_settings_and_keep_your_file() {
     assert_eq!(file(&h), "[theme\n");
     let alert = h.editor().alert.clone().unwrap_or_default();
     assert!(alert.contains("config.toml has a mistake"), "{alert}");
+}
+
+#[test]
+fn search_finds_pages_and_text() {
+    let mut h = Harness::in_editor();
+    h.type_text("- morning coffee [[Coffee]] [[Coffee beans]] [[Coffee cup]] [[Coffee shop]]");
+    // In EDIT, f is a letter. In NAV it opens search.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('f'));
+    assert!(h.screen().contains("Type to search"), "{}", h.screen());
+    let pages = |h: &Harness| -> Vec<String> {
+        let found = &h.editor().search.as_ref().unwrap().found;
+        found.pages.iter().map(|page| page.name.clone()).collect()
+    };
+
+    // Two letters: page names only, best first, three at a time.
+    h.type_text("CO");
+    assert_eq!(pages(&h), ["Coffee", "Coffee cup", "Coffee shop"]);
+    let screen = h.screen();
+    assert!(screen.contains("↓ more pages"), "{screen}");
+    assert!(
+        screen.contains("Type 3 or more letters to search text"),
+        "{screen}"
+    );
+
+    // More letters: the text too. The chosen result has the box in the gutter.
+    h.type_text("FFEE");
+    for _ in 0..3 {
+        h.key(KeyCode::Down);
+    }
+    h.key(KeyCode::Enter); // on "↓ more pages"
+    assert_eq!(pages(&h).len(), 4);
+    assert_eq!(h.editor().search.as_ref().unwrap().selected, 3);
+    h.key(KeyCode::Down);
+    let screen = h.screen_at(120, 24);
+    assert!(screen.contains("┌ ▶ ┐ 2026-12-06"), "{screen}");
+    assert!(
+        screen.contains("└───┘ morning coffee [[Coffee]]"),
+        "{screen}"
+    );
+
+    // Enter on a text result: its page, in EDIT, with the cursor at the match.
+    h.key(KeyCode::Enter);
+    let editor = h.editor();
+    assert!(editor.search.is_none() && matches!(editor.mode, Mode::Edit));
+    assert_eq!((editor.cursor.row, editor.cursor.at), (0, 8));
+
+    // Nothing found is said. A journal is found by its date in words.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('f'));
+    h.type_text("zzzz");
+    let screen = h.screen();
+    assert!(screen.contains("No pages found") && screen.contains("No text found"));
+    h.type_text("\x08\x08\x08\x08dec 6");
+    assert_eq!(pages(&h), ["2026-12-06"]);
+    assert!(h.screen().contains("2026-12-06  Sunday, Dec 6th"));
+    h.key(KeyCode::Esc);
+    assert!(h.editor().search.is_none());
+}
+
+#[test]
+fn links_are_suggested_while_typing() {
+    let mut h = Harness::in_editor();
+    h.type_text("- [[Alice]] [[Alicia Keys]]");
+    h.wait_for_save();
+    h.type_text("\nsee [[Ali");
+    let names = |h: &Harness| h.editor().suggest.as_ref().map(|s| s.names.clone());
+    assert_eq!(names(&h), Some(vec!["Alice".into(), "Alicia Keys".into()]));
+    assert!(h.screen().contains("+ New page"), "{}", h.screen());
+
+    // Enter writes the chosen name, in the form that was being typed.
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    h.type_text(" #ali\t");
+    // "+ New page" on a tag leaves it as typed, and Enter did not open a block.
+    h.type_text(" #al");
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    // Esc closes the list, not EDIT mode.
+    h.type_text(" [[x");
+    h.key(KeyCode::Esc);
+    assert!(names(&h).is_none() && matches!(h.editor().mode, Mode::Edit));
+    assert_eq!(
+        h.sections()[0],
+        "- [[Alice]] [[Alicia Keys]]\n- see [[Alicia Keys]] #Alice #al [[x"
+    );
 }

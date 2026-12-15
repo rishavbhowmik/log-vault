@@ -1,11 +1,11 @@
 //! The options screen: every setting of `config.toml`, changed in place.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
 
-use crate::config::{COLORS, Change, Config, KeyBind, Setting};
+use crate::config::{COLORS, Change, Config, KeyBind, Setting, search_key};
 
-pub const ROWS: [&str; 10] = [
+pub const ROWS: [&str; 11] = [
     "Wrap blocks",
     "Wrap the focused block",
     "Wrap titles",
@@ -16,8 +16,11 @@ pub const ROWS: [&str; 10] = [
     "Error colour",
     "Undo key",
     "Redo key",
+    "Search key",
 ];
-const UNDO: usize = 8;
+/// The rows from here on are keys: Enter, then the new key.
+pub const UNDO: usize = 8;
+const SEARCH: usize = 10;
 
 #[derive(Default)]
 pub struct Options {
@@ -49,6 +52,7 @@ pub fn shown(config: &Config, row: usize) -> String {
         6 => color_name(config.border),
         7 => color_name(config.error),
         UNDO => config.undo.label(),
+        SEARCH => config.search.to_string(),
         _ => config.redo.label(),
     }
 }
@@ -118,8 +122,30 @@ impl Options {
         }
     }
 
-    /// Gives the pressed key to undo or redo, if it may have it.
+    /// Gives the pressed key to the selected action, if it may have it.
     fn bind(&mut self, key: KeyEvent, config: &mut Config) -> Outcome {
+        if self.selected == SEARCH {
+            let letter = match key.code {
+                KeyCode::Char(c) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                    search_key(c.to_ascii_lowercase())
+                }
+                _ => Err("The search key must be one letter, a to z".into()),
+            };
+            return match letter {
+                Ok(letter) => {
+                    config.search = letter;
+                    Outcome::Changed(Change {
+                        table: "keys",
+                        key: "search",
+                        value: Setting::Text(letter.to_string()),
+                    })
+                }
+                Err(problem) => {
+                    self.error = Some(problem);
+                    Outcome::Nothing
+                }
+            };
+        }
         let undo = self.selected == UNDO;
         let other = if undo { config.redo } else { config.undo };
         match KeyBind::pressed(key) {

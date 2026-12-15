@@ -5,23 +5,32 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use lv_core::{Block, is_journal_name, parse, render};
-use lv_store::{Db, Error, GraphInfo, Id, PageInfo, PageView};
+use lv_store::{Db, Error, GraphInfo, Id, ImportOutcome, PageInfo, PageView};
 use zeroize::Zeroizing;
 
 use crate::config::{Change, Config};
+use crate::search::{Found, journal_matches};
+use crate::suggest::MAX_NAMES;
+
+/// Imported pages: name and blocks.
+type Pages = Vec<(String, Vec<Block>)>;
 
 /// The spinner's words while an import runs.
 pub const IMPORTING: &str = "Importing…";
 
 pub enum Effect {
+    /// `import` is an export file and the name of the new graph it goes into.
     OpenDb {
         path: String,
         password: Zeroizing<String>,
+        import: Option<(String, String)>,
     },
+    /// `import` is an export file to fill the first graph with.
     CreateDb {
         path: String,
         password: Zeroizing<String>,
         graph: String,
+        import: Option<String>,
     },
     /// Save the open page's own blocks.
     SavePage {
@@ -55,15 +64,27 @@ pub enum Effect {
         name: String,
         leave: String,
     },
+    RenameGraph {
+        id: Id,
+        name: String,
+    },
     Rename {
         old: String,
         new: String,
         merge: bool,
     },
-    /// Import an export file into a new graph, and open that graph.
-    Import {
-        path: String,
-        leave: String,
+    /// Search the graph: up to `pages` page names and `text` blocks.
+    /// `id` comes back with the answer, so an old answer can be told apart.
+    Search {
+        id: u64,
+        query: String,
+        pages: usize,
+        text: usize,
+    },
+    /// Page names for a link that is being typed.
+    Suggest {
+        id: u64,
+        query: String,
     },
     /// Write one changed setting into the config file.
     SetConfig(Change),
@@ -77,16 +98,23 @@ impl Effect {
     #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
+            Self::OpenDb {
+                import: Some(_), ..
+            }
+            | Self::CreateDb {
+                import: Some(_), ..
+            } => IMPORTING,
             Self::OpenDb { .. } => "Unlocking database…",
             Self::CreateDb { .. } => "Creating database…",
             Self::SavePage { .. } | Self::SaveLinked { .. } | Self::Quit { .. } => "Saving…",
             Self::OpenPage { .. } | Self::StepPage { .. } => "Opening page…",
             // Too quick and too frequent to announce.
-            Self::View { .. } | Self::SetConfig(_) => "",
+            Self::View { .. } | Self::SetConfig(_) | Self::Search { .. } | Self::Suggest { .. } => {
+                ""
+            }
             Self::OpenGraph { .. } => "Opening graph…",
             Self::CreateGraph { .. } => "Creating graph…",
-            Self::Rename { .. } => "Renaming…",
-            Self::Import { .. } => IMPORTING,
+            Self::Rename { .. } | Self::RenameGraph { .. } => "Renaming…",
         }
     }
 }
@@ -124,8 +152,6 @@ pub struct View {
 pub struct Lists {
     /// The days in view that have a stored journal, newest first.
     pub journals: Vec<String>,
-    /// The newest stored journal of the graph.
-    pub latest_journal: Option<String>,
     /// The page names in view, A→Z. The first is number `pages_top` of `pages_total`.
     pub pages: Vec<String>,
     pub pages_top: usize,
@@ -159,6 +185,18 @@ pub enum Reply {
     },
     /// Answer to [`Effect::View`].
     Lists(Lists),
+    /// Answer to [`Effect::Search`].
+    Found {
+        id: u64,
+        found: Found,
+    },
+    /// Answer to [`Effect::Suggest`].
+    Suggested {
+        id: u64,
+        names: Vec<String>,
+    },
+    /// Answer to [`Effect::RenameGraph`]: all graphs, with the new name.
+    Graphs(Vec<GraphInfo>),
     /// Answer to [`Effect::StepPage`] when there is no page to step to.
     Stay,
     /// Done, with nothing to show.
@@ -216,20 +254,17 @@ impl Backend {
 
     fn run(&mut self, effect: Effect) -> lv_store::Result<Reply> {
         match effect {
-            Effect::OpenDb { path, password } => {
-                self.db = Some(Db::open(&expand(&path), &password)?);
-                self.graph = self.db()?.last_graph()?.id;
-                self.session()
-            }
+            Effect::OpenDb {
+                path,
+                password,
+                import,
+            } => self.open_db(&path, &password, import),
             Effect::CreateDb {
                 path,
                 password,
                 graph,
-            } => {
-                self.db = Some(Db::create(&expand(&path), &password, &graph)?);
-                self.graph = self.db()?.last_graph()?.id;
-                self.session()
-            }
+                import,
+            } => self.create_db(&path, &password, &graph, import.as_deref()),
             Effect::SavePage { page, text } => {
                 let (graph, open) = (self.graph, self.open.clone());
                 let out = self
@@ -280,26 +315,22 @@ impl Backend {
                     leave,
                 })
             }
-            Effect::Rename { old, new, merge } => {
-                let (graph, open) = (self.graph, self.open.clone());
-                match self
-                    .db()?
-                    .rename_page(graph, &old, &new, merge, Some(&open))
-                {
-                    Err(Error::MergeNeeded(_)) => return Ok(Reply::NeedsMerge { old, new }),
-                    result => result?,
-                };
-                if open == old {
-                    self.open = new;
-                }
-                let open = self.open.clone();
-                Ok(Reply::Page {
-                    page: self.page(&open)?,
-                    lists: self.lists(true)?,
-                    removed: None,
-                })
+            Effect::RenameGraph { id, name } => {
+                self.db()?.rename_graph(id, &name)?;
+                Ok(Reply::Graphs(self.db()?.graphs()?))
             }
-            Effect::Import { path, leave } => self.import(&path, &leave),
+            Effect::Rename { old, new, merge } => self.rename_page(old, new, merge),
+            Effect::Search {
+                id,
+                query,
+                pages,
+                text,
+            } => self.search(id, &query, pages, text),
+            Effect::Suggest { id, query } => {
+                let names = self.find_names(&query, MAX_NAMES)?;
+                let names = names.into_iter().map(|page| page.name).collect();
+                Ok(Reply::Suggested { id, names })
+            }
             Effect::SetConfig(change) => {
                 let written = match &self.config_path {
                     Some(path) => Config::write(path, &change),
@@ -314,6 +345,123 @@ impl Backend {
                 Ok(Reply::Bye)
             }
         }
+    }
+
+    fn open_db(
+        &mut self,
+        path: &str,
+        password: &str,
+        import: Option<(String, String)>,
+    ) -> lv_store::Result<Reply> {
+        self.db = Some(Db::open(&expand(path), password)?);
+        self.graph = self.db()?.last_graph()?.id;
+        let Some((file, name)) = import else {
+            return self.session();
+        };
+        // A file that can't be imported: the database still opens, and says why.
+        let (pages, skipped) = match read_pages(&file) {
+            Ok(read) => read,
+            Err(message) => return self.session_saying(message),
+        };
+        match self.db()?.import_graph(&name, &pages) {
+            Ok(out) => self.imported(&out, skipped),
+            // Back to the form, to type another name.
+            Err(error) => {
+                self.db = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn create_db(
+        &mut self,
+        path: &str,
+        password: &str,
+        graph: &str,
+        import: Option<&str>,
+    ) -> lv_store::Result<Reply> {
+        // Read the export first: if it can't be imported, no database is created.
+        let read = match import.map(read_pages).transpose() {
+            Ok(read) => read,
+            Err(message) => return Ok(Reply::Session(Err(message))),
+        };
+        self.db = Some(Db::create(&expand(path), password, graph)?);
+        self.graph = self.db()?.last_graph()?.id;
+        let Some((pages, skipped)) = read else {
+            return self.session();
+        };
+        let graph = self.graph;
+        match self.db()?.import_into(graph, &pages) {
+            Ok(out) => self.imported(&out, skipped),
+            Err(error) => self.session_saying(format!("Import failed: {error}")),
+        }
+    }
+
+    fn search(
+        &mut self,
+        id: u64,
+        query: &str,
+        pages: usize,
+        text: usize,
+    ) -> lv_store::Result<Reply> {
+        // One more than asked for is looked up, to know if there are more.
+        let mut found = Found {
+            pages: self.find_names(query, pages + 1)?,
+            ..Found::default()
+        };
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let graph = self.graph;
+        found.text = self.db()?.search_text(graph, &words, query, text + 1)?;
+        found.more_pages = found.pages.len() > pages;
+        found.more_text = found.text.len() > text;
+        found.pages.truncate(pages);
+        found.text.truncate(text);
+        Ok(Reply::Found { id, found })
+    }
+
+    /// Up to `limit` pages whose name holds `query`, best first, then the
+    /// written journals whose date matches its words, newest first.
+    fn find_names(&mut self, query: &str, limit: usize) -> lv_store::Result<Vec<PageInfo>> {
+        let graph = self.graph;
+        let db = self.db()?;
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let page = |name, is_journal| PageInfo { name, is_journal };
+        let pages = db.find_pages(graph, query, limit)?;
+        let mut found: Vec<PageInfo> = pages.into_iter().map(|name| page(name, false)).collect();
+        if found.len() < limit {
+            let words: Vec<&str> = query.split_whitespace().collect();
+            let journals = db.written_journals(graph)?.into_iter();
+            let room = limit - found.len();
+            found.extend(
+                journals
+                    .filter(|name| journal_matches(name, &words))
+                    .take(room)
+                    .map(|name| page(name, true)),
+            );
+        }
+        Ok(found)
+    }
+
+    fn rename_page(&mut self, old: String, new: String, merge: bool) -> lv_store::Result<Reply> {
+        let (graph, open) = (self.graph, self.open.clone());
+        match self
+            .db()?
+            .rename_page(graph, &old, &new, merge, Some(&open))
+        {
+            Err(Error::MergeNeeded(_)) => return Ok(Reply::NeedsMerge { old, new }),
+            result => result?,
+        };
+        if open == old {
+            self.open = new;
+        }
+        let open = self.open.clone();
+        Ok(Reply::Page {
+            page: self.page(&open)?,
+            lists: self.lists(true)?,
+            removed: None,
+        })
     }
 
     /// Opens the page `by` rows from the open one in the pages list.
@@ -359,37 +507,24 @@ impl Backend {
         }))))
     }
 
-    /// Reads an export file into a new graph and opens it. On any error
-    /// nothing is written and the open graph stays open.
-    fn import(&mut self, path: &str, leave: &str) -> lv_store::Result<Reply> {
-        let imported = match read_export(path)
-            .and_then(|text| lv_import::logseq::read(&text).map_err(|error| error.to_string()))
-        {
-            Ok(imported) => imported,
-            Err(message) => return Ok(Reply::Error(message)),
-        };
-        let pages: Vec<(String, Vec<Block>)> = imported
-            .pages
-            .into_iter()
-            .map(|page| (page.name, page.blocks))
-            .collect();
-        let graph = self.graph;
-        let db = self.db()?;
-        let out = db.import_graph(&graph_name(path), &pages)?;
-        db.leave_page(graph, leave)?;
-        db.set_last_graph(out.graph.id)?;
+    /// Opens the graph an import filled, and says what was imported.
+    fn imported(&mut self, out: &ImportOutcome, skipped: usize) -> lv_store::Result<Reply> {
+        self.db()?.set_last_graph(out.graph.id)?;
         self.graph = out.graph.id;
-
-        let skipped = match imported.skipped {
+        let skipped = match skipped {
             0 => String::new(),
             n => format!(", {} skipped (no name)", counted(n, "page")),
         };
-        let notice = format!(
+        self.session_saying(format!(
             "Imported {}, {} into \"{}\"{skipped}",
             counted(out.pages, "page"),
             counted(out.blocks, "block"),
             out.graph.name
-        );
+        ))
+    }
+
+    /// [`Backend::session`], with a message for the status bar.
+    fn session_saying(&mut self, notice: String) -> lv_store::Result<Reply> {
         let mut reply = self.session()?;
         if let Reply::Session(Ok(session)) = &mut reply {
             session.notice = Some(notice);
@@ -419,7 +554,6 @@ impl Backend {
         top = top.min(total.saturating_sub(1));
         let lists = Lists {
             journals: db.journals_between(graph, &view.from, &view.to)?,
-            latest_journal: db.latest_journal(graph)?,
             pages: db.page_names(graph, top, view.rows)?,
             pages_top: top,
             pages_total: total,
@@ -486,7 +620,18 @@ pub fn read_export(path: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("Can't read {path}: not a text file"))
 }
 
-/// The graph an export file is imported into: the file's name without `.edn`.
+/// The pages of an export file, and how many pages were skipped for having no name.
+fn read_pages(path: &str) -> Result<(Pages, usize), String> {
+    let imported = lv_import::logseq::read(&read_export(path)?).map_err(|e| e.to_string())?;
+    let pages = imported
+        .pages
+        .into_iter()
+        .map(|page| (page.name, page.blocks))
+        .collect();
+    Ok((pages, imported.skipped))
+}
+
+/// The name offered for the graph an export file goes into: the file's name without `.edn`.
 #[must_use]
 pub fn graph_name(path: &str) -> String {
     let stem = Path::new(path)

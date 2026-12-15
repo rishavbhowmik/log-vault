@@ -83,6 +83,11 @@ fn create_open_and_encryption() {
     t.db.set_last_graph(work.id).unwrap();
     assert!(matches!(t.db.create_graph("Work"), Err(Error::NameTaken)));
     assert!(matches!(t.db.create_graph("  "), Err(Error::InvalidName)));
+    assert!(matches!(
+        t.db.rename_graph(work.id, "Personal"),
+        Err(Error::NameTaken)
+    ));
+    t.db.rename_graph(work.id, " Office ").unwrap();
 
     // Only the owner can read the file.
     #[cfg(unix)]
@@ -115,9 +120,10 @@ fn create_open_and_encryption() {
         Err(Error::Unlock)
     ));
 
-    // Reopening finds the data and the last graph used.
+    // Reopening finds the data and the last graph used, under its new name.
     let reopened = Db::open(&t.path, PASSWORD).unwrap();
-    assert_eq!(reopened.last_graph().unwrap(), work);
+    let last = reopened.last_graph().unwrap();
+    assert_eq!((last.id, last.name.as_str()), (work.id, "Office"));
     assert_eq!(
         reopened.load_page(t.graph, "2026-12-06").unwrap().blocks[0].content,
         "met alice at the cafe"
@@ -321,7 +327,10 @@ fn rename_and_merge() {
         "2026-12-01",
         "- [[Alice]] and [[alice]]\n- no reference here",
     );
-    t.save("2026-12-06", "- `[[Alice]]` in code\n- real [[Alice]]");
+    t.save(
+        "2026-12-06",
+        "- `[[Alice]]` in code\n- real [[Alice]] #Alice",
+    );
     t.save("Alice", "- own line");
 
     // Only blocks in the index for Alice are written. Case-sensitive. Code untouched.
@@ -333,7 +342,7 @@ fn rename_and_merge() {
     );
     assert_eq!(
         t.text("2026-12-06"),
-        "- `[[Alice]]` in code\n- real [[Alicia]]"
+        "- `[[Alice]]` in code\n- real [[Alicia]] #Alicia"
     );
     assert_eq!(t.text("Alicia"), "- own line");
     assert_eq!(
@@ -416,11 +425,19 @@ fn import_writes_a_new_graph_or_nothing() {
         assert_eq!(saved.unwrap(), Outcome::default());
     }
 
-    // The same name again is a second graph. Existing graphs are untouched.
-    assert_eq!(
-        t.db.import_graph("logseq", &pages()).unwrap().graph.name,
-        "logseq (2)"
-    );
+    // A name in use is refused. An empty graph can be filled; one with pages can't.
+    assert!(matches!(
+        t.db.import_graph("logseq", &pages()),
+        Err(Error::NameTaken)
+    ));
+    let empty = t.db.create_graph("Empty").unwrap();
+    let filled = t.db.import_into(empty.id, &pages()).unwrap();
+    assert_eq!((filled.graph, filled.pages), (empty, 4));
+    assert!(matches!(
+        t.db.import_into(t.graph, &pages()),
+        Err(Error::NotEmpty)
+    ));
+    // Existing graphs are untouched.
     assert_eq!(t.page_names(), ["Mine"]);
 
     // A failure part-way leaves nothing behind.
@@ -437,7 +454,7 @@ fn import_writes_a_new_graph_or_nothing() {
         Err(Error::InvalidName)
     ));
     let graphs: Vec<String> = t.db.graphs().unwrap().into_iter().map(|g| g.name).collect();
-    assert_eq!(graphs, ["Personal", "logseq", "logseq (2)"]);
+    assert_eq!(graphs, ["Empty", "Personal", "logseq"]);
 }
 
 #[derive(Debug, Clone)]
@@ -461,7 +478,7 @@ enum Op {
 }
 
 const NAMES: [&str; 6] = ["A", "B", "C", "D", "2026-01-01", "2026-01-02"];
-const CONTENT: [&str; 10] = [
+const CONTENT: [&str; 12] = [
     "",
     "x",
     "y\nsecond line",
@@ -472,6 +489,8 @@ const CONTENT: [&str; 10] = [
     "[[A]] twice [[A]]",
     "[[D]]",
     "[[2026-01-02]] [[B]]",
+    "#A, then #[[B]] and #2026-01-01",
+    "#D",
 ];
 
 fn blocks() -> impl Strategy<Value = Vec<Block>> {

@@ -53,9 +53,53 @@ fn scan_line(line: &str, offset: usize, spans: &mut Vec<RefSpan>) {
                     continue;
                 }
             }
+        } else if bytes[i] == b'#' && starts_tag(line, i) {
+            if let Some((len, name)) = tag_name(&line[i + 1..]) {
+                spans.push(RefSpan {
+                    range: offset + i..offset + i + 1 + len,
+                    name,
+                });
+                i += 1 + len;
+                continue;
+            }
         }
         i += 1;
     }
+}
+
+/// A `#` at position `i` starts a tag if it is at the start of the line or
+/// after whitespace. So `a#b` is plain text, and so is `#` inside a URL.
+fn starts_tag(line: &str, i: usize) -> bool {
+    line[..i]
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace)
+}
+
+/// The name of a tag that starts right after a `#`, and how many bytes of
+/// the input it uses. `None` if what follows is not a tag:
+/// - `#name`: ends at whitespace or end of line. Trailing punctuation that
+///   ends a sentence is left outside the tag (so `#tag,` is the tag "tag").
+/// - `#[[Multi word]]`: the `[[ ]]` form, with a space-separated name.
+/// - Nothing (empty or whitespace after the `#`): not a tag.
+fn tag_name(after: &str) -> Option<(usize, String)> {
+    if let Some(rest) = after.strip_prefix("[[") {
+        let close = rest.find("]]")?;
+        let name = rest[..close].trim();
+        if name.is_empty() || name.contains(['[', ']']) {
+            return None;
+        }
+        return Some((2 + close + 2, name.to_string()));
+    }
+    let end = after
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(after.len());
+    let trimmed = after[..end].trim_end_matches(|c: char| ",.;:!?)]}".contains(c));
+    // A page name can't hold brackets, so `#[link](url)` is not a tag.
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.contains(['[', ']']) {
+        return None;
+    }
+    Some((trimmed.len(), trimmed.to_string()))
 }
 
 /// The set of page names `content` references.
@@ -70,25 +114,53 @@ pub fn rewrite_refs(content: &str, old: &str, new: &str) -> Option<String> {
     map_refs(content, |name| (name == old).then(|| new.to_string()))
 }
 
-/// Replaces each reference for which `rename` gives a new name with
-/// `[[that name]]`. `None` if nothing changed.
+/// Replaces each reference for which `rename` gives a new name. The link
+/// is written again in the form it had: `[[new]]` stays `[[ ]]`, `#new`
+/// stays a tag (`#[[Multi word]]` for a name with spaces), and the right
+/// amount of the original text is replaced so spacing around it is kept.
+/// `None` if nothing changed.
 pub fn map_refs(content: &str, mut rename: impl FnMut(&str) -> Option<String>) -> Option<String> {
     let mut out = String::new();
     let mut last = 0;
     for span in ref_spans(content) {
-        if let Some(new) = rename(&span.name) {
-            out.push_str(&content[last..span.range.start]);
-            out.push_str("[[");
-            out.push_str(&new);
-            out.push_str("]]");
-            last = span.range.end;
-        }
+        let Some(new) = rename(&span.name) else {
+            continue;
+        };
+        let original = &content[span.range.clone()];
+        let replacement = write_link(original, &new);
+        out.push_str(&content[last..span.range.start]);
+        out.push_str(&replacement);
+        last = span.range.end;
     }
     if last == 0 {
         return None;
     }
     out.push_str(&content[last..]);
     Some(out)
+}
+
+/// Writes `name` as a link in the same form as `original`: `[[name]]`,
+/// `#[[name]]` or `#name`. A plain tag is kept plain only if `#name` reads
+/// back as the same name; otherwise (spaces, or punctuation at its end) it
+/// becomes `#[[name]]`. A `#[[ ]]` tag stays as it is: text may follow it
+/// directly, which a plain tag would swallow.
+fn write_link(original: &str, name: &str) -> String {
+    let plain =
+        !original.starts_with("#[[") && tag_name(name) == Some((name.len(), name.to_string()));
+    if original.starts_with("[[") {
+        format!("[[{name}]]")
+    } else if plain {
+        format!("#{name}")
+    } else {
+        format!("#[[{name}]]")
+    }
+}
+
+/// `name` written as a tag: `#name`, or `#[[name]]` if a plain tag would not
+/// read back as that name (spaces, or punctuation at its end).
+#[must_use]
+pub fn tag_text(name: &str) -> String {
+    write_link("#", name)
 }
 
 /// A usable page name: non-empty, trimmed, without `[`, `]` or line breaks.
@@ -128,6 +200,54 @@ mod tests {
     }
 
     #[test]
+    fn tags_are_links_too() {
+        // `#name`, `#[[Multi word]]`, trailing punctuation is left alone.
+        assert_eq!(
+            names("saw #Alice and #[[Alicia Smith]], then #rust."),
+            ["Alice", "Alicia Smith", "rust"]
+        );
+        // Needs a boundary before it; empty tag; code; a tag can end a line.
+        assert_eq!(
+            names("not a tag#here, # no, nor ## nor #, done"),
+            [] as [&str; 0]
+        );
+        assert_eq!(names("`#code` and #real"), ["real"]);
+        assert_eq!(
+            names("#[a link](http://x.org) #a[b #[[open"),
+            [] as [&str; 0]
+        );
+        assert_eq!(names("`http://x.org/#top` and a real #tag"), ["tag"]);
+        assert_eq!(names("line1 #a\nline2 #b"), ["a", "b"]);
+    }
+
+    #[test]
+    fn rename_keeps_the_form_of_each_link() {
+        // `[[ ]]` stays `[[ ]]`; `#x` stays `#x`; a multi-word new name takes `#[[ ]]`.
+        assert_eq!(
+            rewrite_refs("hi [[Alice]] and #Alice", "Alice", "Alicia").as_deref(),
+            Some("hi [[Alicia]] and #Alicia")
+        );
+        assert_eq!(
+            rewrite_refs("#Alice", "Alice", "Alicia Smith").as_deref(),
+            Some("#[[Alicia Smith]]")
+        );
+        // A name that `#name` would not read back as itself.
+        assert_eq!(
+            rewrite_refs("#Alice", "Alice", "Alice Jr.").as_deref(),
+            Some("#[[Alice Jr.]]")
+        );
+        assert_eq!(
+            rewrite_refs("#Alice", "Alice", "A.").as_deref(),
+            Some("#[[A.]]")
+        );
+        // Text right after a `#[[ ]]` tag must not become part of the tag.
+        assert_eq!(
+            rewrite_refs("#[[Alice]]s", "Alice", "Bob").as_deref(),
+            Some("#[[Bob]]s")
+        );
+    }
+
+    #[test]
     fn rewrites_only_exact_matches() {
         assert_eq!(
             rewrite_refs("[[Rust]] [[rust]] `[[Rust]]` [[ Rust ]]", "Rust", "Go").as_deref(),
@@ -147,7 +267,7 @@ mod tests {
     proptest! {
         /// Rename must retarget exactly the references to `old`, nothing else.
         #[test]
-        fn rewrite_agrees_with_extract(content in "(\\[\\[[ab ]{0,3}\\]\\]|`|\\[|\\]|x|\n|```){0,12}") {
+        fn rewrite_agrees_with_extract(content in "(\\[\\[[ab ]{0,3}\\]\\]|#a|#|,| |`|\\[|\\]|x|\n|```){0,12}") {
             let before = extract_refs(&content);
             let after = extract_refs(&rewrite_refs(&content, "a", "z").unwrap_or(content.clone()));
             let expected: BTreeSet<String> =

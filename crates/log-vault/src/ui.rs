@@ -8,11 +8,12 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DbForm, FORM_FIRST_ROW, FORM_PATH_ROW, Screen};
-use crate::backend::graph_name;
-use crate::editor::{Column, DocLine, Editor, MARKER, Mode, Popup, TEXT_INDENT};
+use crate::editor::{Column, DocLine, Editor, MARKER, Mode, NAME_MARK, Popup, TEXT_INDENT};
 use crate::input::LineInput;
 use crate::options::{self, Options};
 use crate::outline::{char_width, line_of, screen_lines, width};
+use crate::search::{GUTTER, RowKind, Search};
+use crate::suggest::Suggest;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LABEL_WIDTH: u16 = 10;
@@ -139,14 +140,15 @@ fn database(app: &App, form: &DbForm, frame: &mut Frame) {
         );
     }
 
-    if let Some(file) = &app.import {
-        put(frame, area, FORM_LEFT, below + 2, import_line(app, file));
+    if let Some(file) = &form.import {
+        let line = import_line(app, file, form.graph().unwrap_or_default());
+        put(frame, area, FORM_LEFT, below + 2, line);
     }
 
-    let hints = if form.create {
-        "Enter create · Tab next · ^Q quit"
-    } else {
-        "Enter open · ^Q quit"
+    let hints = match (form.create, form.fields.len()) {
+        (true, _) => "Enter create · Tab next · ^Q quit",
+        (false, 1) => "Enter open · ^Q quit",
+        (false, _) => "Enter open · Tab next · ^Q quit",
     };
     put(
         frame,
@@ -195,16 +197,16 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
             .title(" Pages ")
             .border_style(frame_style(column == Some(Column::Pages)));
         frame.render_widget(block, regions.pages_frame);
-        // A long name wraps onto more rows, or is cut with `…`.
-        let room = usize::from(regions.pages.width).saturating_sub(MARKER);
+        // Each name starts with `# `. A long name wraps onto more rows, lined
+        // up after the `#`, or is cut with `…`.
+        let room = usize::from(regions.pages.width).saturating_sub(MARKER + NAME_MARK);
         let rows = editor.pages_rows(regions.pages).into_iter();
         let lines = rows.map(|(index, part)| {
             let name = &editor.lists.pages[index];
-            let first = part.start == 0;
-            let mark = if first {
-                mark(*name == editor.page)
+            let mark = if part.start == 0 {
+                format!("{}# ", mark(*name == editor.page))
             } else {
-                "  "
+                " ".repeat(MARKER + NAME_MARK)
             };
             format!("{mark}{}", cut(&name[part], room)).into()
         });
@@ -215,8 +217,14 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
         if column.is_none() {
             cursor = at;
         }
+        if let (Some(suggest), Some(at)) = (&editor.suggest, cursor) {
+            suggestions(suggest, frame, regions.page, at, theme.accent, theme.border);
+        }
     }
     status_bar(app, editor, frame, regions.status);
+    if let Some(search) = &editor.search {
+        cursor = Some(search_screen(app, search, frame));
+    }
     if let Some(popup) = &editor.popup {
         cursor = self::popup(popup, frame, theme.accent, theme.error);
     }
@@ -258,22 +266,20 @@ fn graphs_list(
     let mark = |selected: bool| if selected { "▶ " } else { "  " };
     let mut cursor = None;
     let mut lines: Vec<Line> = Vec::new();
-    for (index, graph) in editor.graphs.iter().enumerate() {
-        lines.push(format!("{}{}", mark(index == *selected), graph.name).into());
-    }
-    match input {
-        None => {
-            let new_selected = *selected == editor.graphs.len();
-            lines.push(format!("{}+ New graph", mark(new_selected)).into());
+    let names = editor.graphs.iter().map(|g| g.name.as_str());
+    for (index, name) in names.chain(["+ New graph"]).enumerate() {
+        match input {
+            // The field is drawn over the selected row: an empty line holds its place.
+            Some(_) if index == *selected => lines.push(Line::default()),
+            _ => lines.push(format!("{}{name}", mark(index == *selected)).into()),
         }
-        Some(input) => {
-            let row = lines.len().saturating_sub(editor.journals_top);
-            let y = area.y + u16::try_from(row).unwrap_or(0);
-            lines.push(Line::default()); // the field is drawn over this row
-            if y < area.bottom() {
-                let width = area.width.saturating_sub(6);
-                cursor = Some(field(frame, area, area.x + 2, y, width, input));
-            }
+    }
+    if let Some(input) = input {
+        let row = u16::try_from(selected.saturating_sub(editor.journals_top)).unwrap_or(u16::MAX);
+        let y = area.y.saturating_add(row);
+        if *selected >= editor.journals_top && y < area.bottom() {
+            let width = area.width.saturating_sub(6);
+            cursor = Some(field(frame, area, area.x + 2, y, width, input));
         }
     }
     if let Some(error) = error {
@@ -417,11 +423,11 @@ fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
             "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent · {} undo · ^Q quit",
             app.config.undo.label().replace("Ctrl-", "^")
         ),
-        Mode::Nav(_) => {
-            "NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · r rename · g graphs · o options"
-                .to_string()
-        }
-        Mode::Graphs { .. } => "GRAPHS · ↑↓ select · Enter open · Esc back".to_string(),
+        Mode::Nav(_) => format!(
+            "NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · {} search · r rename · g graphs · o options",
+            app.config.search
+        ),
+        Mode::Graphs { .. } => "GRAPHS · ↑↓ select · Enter open · r rename · Esc back".to_string(),
     };
     // Background work wins over alerts: it is short-lived and must be visible.
     let (right, color) = match (busy(app), &editor.alert) {
@@ -441,6 +447,165 @@ fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
         Span::styled(right, Style::new().fg(color)),
     ]);
     put(frame, area, area.x, area.y, line);
+}
+
+/// Draws the page names offered for the link being typed, in a box under
+/// the cursor (above it when there is no room below).
+fn suggestions(
+    suggest: &Suggest,
+    frame: &mut Frame,
+    page: Rect,
+    cursor: Position,
+    accent: Color,
+    dim: Color,
+) {
+    let longest = suggest.names.iter().map(|name| width(name)).max();
+    let inner = longest.unwrap_or(0).clamp(12, 40);
+    let box_width = u16::try_from(inner + 4).unwrap_or(0).min(page.width);
+    let box_height = u16::try_from(suggest.names.len() + 3).unwrap_or(0);
+    let below = cursor.y + 1;
+    let y = if below + box_height <= page.bottom() {
+        below
+    } else if cursor.y >= page.y + box_height {
+        cursor.y - box_height
+    } else {
+        return;
+    };
+    let x = cursor
+        .x
+        .saturating_sub(2)
+        .min(page.right().saturating_sub(box_width))
+        .max(page.x);
+    let area = Rect::new(x, y, box_width, box_height);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::bordered().border_style(accent), area);
+    let names = suggest.names.iter().map(|name| (cut(name, inner), None));
+    let rows = names.chain([("+ New page".to_string(), Some(dim))]);
+    for (index, (text, color)) in rows.enumerate() {
+        let chosen = index == suggest.selected;
+        let style = match color {
+            _ if chosen => Style::new().fg(accent),
+            Some(color) => Style::new().fg(color),
+            None => Style::new(),
+        };
+        let mark = if chosen { "▶ " } else { "  " };
+        let row = u16::try_from(index + 1).unwrap_or(0);
+        let inside = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+        put(
+            frame,
+            inside,
+            area.x + 1,
+            area.y + row,
+            Span::styled(format!("{mark}{text}"), style),
+        );
+    }
+}
+
+/// The left gutter of one row of a search result `rows` rows tall: a box
+/// around the `▶` when the result is chosen and tall enough for one.
+fn gutter(row: usize, rows: usize) -> &'static str {
+    let middle = (rows - 1) / 2;
+    match (rows, row) {
+        (1, _) => "  ▶  ",
+        (2, 0) => "┌ ▶ ┐",
+        (_, 0) => "┌───┐",
+        (_, row) if row + 1 == rows => "└───┘",
+        (_, row) if row == middle => "│ ▶ │",
+        _ => "│   │",
+    }
+}
+
+/// Draws the search screen over the editor. Returns where the cursor belongs.
+fn search_screen(app: &App, search: &Search, frame: &mut Frame) -> Position {
+    let theme = &app.config;
+    let screen = frame.area();
+    let width = screen
+        .width
+        .saturating_sub(4)
+        .clamp(screen.width.min(30), 90);
+    let height = screen.height.saturating_sub(2).max(screen.height.min(6));
+    let area = Rect::new(
+        (screen.width - width) / 2,
+        (screen.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" Search ")
+        .title_bottom(" ↑↓ choose · Enter open · Esc close ")
+        .border_style(theme.accent);
+    frame.render_widget(block, area);
+    let inside = Rect::new(
+        area.x + 2,
+        area.y + 1,
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(2),
+    );
+
+    // The query, scrolled sideways so the cursor stays in view.
+    let room = usize::from(inside.width.saturating_sub(2));
+    let at = search.input.cursor_column();
+    let skip = (at + 1).saturating_sub(room).min(at);
+    let query = clip(&search.input.display(), skip, room);
+    put(frame, inside, inside.x, inside.y, format!("> {query}"));
+    let cursor = Position::new(
+        inside.x + 2 + u16::try_from(at - skip).unwrap_or(0),
+        inside.y,
+    );
+
+    let results = Rect::new(
+        inside.x,
+        inside.y + 2,
+        inside.width,
+        inside.height.saturating_sub(2),
+    );
+    let rows = search.rows(usize::from(results.width).saturating_sub(GUTTER));
+    let chosen = |row: &crate::search::ScreenRow| row.item == Some(search.selected);
+    let first = rows.iter().position(chosen).unwrap_or(0);
+    let count = rows.iter().filter(|row| chosen(row)).count();
+    // Scrolled just far enough to show the chosen result whole.
+    let shown = usize::from(results.height);
+    let top = (first + count).saturating_sub(shown).min(first);
+    for (index, row) in rows.iter().enumerate().skip(top).take(shown) {
+        let y = results.y + u16::try_from(index - top).unwrap_or(0);
+        if chosen(row) {
+            let mark = gutter(index - first, count);
+            put(
+                frame,
+                results,
+                results.x,
+                y,
+                Span::styled(mark, theme.accent),
+            );
+        }
+        let style = match row.kind {
+            RowKind::Heading => Style::new().add_modifier(Modifier::BOLD),
+            RowKind::Note | RowKind::More => Style::new().fg(theme.border),
+            RowKind::Name => Style::new().fg(theme.accent),
+            RowKind::Text => Style::new(),
+        };
+        // Headings and notes start at the edge; results after the gutter.
+        let x = match row.kind {
+            RowKind::Heading => results.x,
+            _ => results.x + u16::try_from(GUTTER).unwrap_or(0),
+        };
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (at, c) in row.text.char_indices() {
+            let marked = row.marks.iter().any(|mark| mark.contains(&at));
+            let style = if marked {
+                style.add_modifier(Modifier::REVERSED)
+            } else {
+                style
+            };
+            match spans.last_mut() {
+                Some(span) if span.style == style => span.content.to_mut().push(c),
+                _ => spans.push(Span::styled(c.to_string(), style)),
+            }
+        }
+        put(frame, results, x, y, Line::from(spans));
+    }
+    cursor
 }
 
 /// Draws a popup in the middle of the screen. Returns the cursor position if it has a field.
@@ -529,7 +694,7 @@ fn options_screen(app: &App, options: &Options, frame: &mut Frame) {
     let below = area.y + 2 + rows;
     let (text, color) = match &options.error {
         Some(error) => (format!("✗ {error}"), theme.error),
-        None if options.selected >= options::ROWS.len() - 2 => (
+        None if options.selected >= options::UNDO => (
             "↑↓ select · Enter then the new key · Esc close".to_string(),
             theme.border,
         ),
@@ -544,12 +709,8 @@ fn options_screen(app: &App, options: &Options, frame: &mut Frame) {
 }
 
 /// Says what unlocking will do, before it happens.
-fn import_line(app: &App, file: &str) -> Line<'static> {
-    let what = format!(
-        "{} → new graph \"{}\"",
-        home_as_tilde(file),
-        graph_name(file)
-    );
+fn import_line(app: &App, file: &str, graph: &str) -> Line<'static> {
+    let what = format!("{} → new graph \"{graph}\"", home_as_tilde(file));
     Line::from(vec![
         Span::styled("Import    ", Style::new().fg(app.config.border)),
         Span::raw(what),

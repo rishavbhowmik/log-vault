@@ -13,4 +13,6 @@ pub mod history;
 pub mod input;
 pub mod options;
 pub mod outline;
+pub mod search;
+pub mod suggest;
 pub mod ui;

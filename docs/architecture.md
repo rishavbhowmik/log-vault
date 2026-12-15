@@ -2,7 +2,7 @@
 
 ```
 log-vault   the app: screens, keys, editor (ratatui)
-lv-store    the encrypted database (SQLCipher): blocks, reference index, integrity check
+lv-store    the encrypted database (SQLCipher): blocks, reference index, search index, integrity check
 lv-core     pure logic: block text format, [[references]], block diff
 lv-import   pure: turns another app's export (Logseq EDN) into pages and blocks
 lv-edn      pure: reads and prints EDN, the format Logseq exports. No dependencies
@@ -15,6 +15,8 @@ lv-edn      pure: reads and prints EDN, the format Logseq exports. No dependenci
 | `app`, `editor` | All UI state. `update(event)` changes it and returns *effects*. No terminal, no I/O. |
 | `outline` | The editing core: plain functions on a list of block rows (new block, join, indent, paste, word wrap). No state. |
 | `history` | Undo and redo: for each step, the rows it changed, before and after. |
+| `search` | The search screen's state, and how results become rows (which 3 rows of a block, where the matches are). No drawing, no database. |
+| `suggest` | Finds the link being typed at the cursor, and writes the chosen name in that form. |
 | `config`, `options` | Settings, the options screen, and writing one changed value back to `config.toml` (`toml_edit`, so comments stay). |
 | `backend` | Runs effects against the database. One effect in, one reply out. |
 | `ui` | Draws the state. Never changes it. |
