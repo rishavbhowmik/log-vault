@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
-use lv_core::{is_journal_name, is_valid_name, parse, ref_spans, render};
+use lv_core::{is_journal_name, is_valid_name, ref_spans};
 use lv_store::{GraphInfo, Id};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -260,7 +260,16 @@ impl Editor {
         let sections = self.sections.iter().enumerate();
         sections
             .map(|(index, section)| {
-                let stored = render(&parse(&section.content()));
+                // Through saving and loading until it no longer changes: a
+                // line that is only `-` comes back as an empty block.
+                let mut stored = section.content();
+                for _ in 0..8 {
+                    let again = outline::text_from_rows(&outline::rows_from_text(&stored));
+                    if again == stored {
+                        break;
+                    }
+                    stored = again;
+                }
                 (self.section_title(index).to_string(), stored)
             })
             .collect()
@@ -344,6 +353,23 @@ impl Editor {
                 };
             }
         }
+    }
+
+    /// The page was not left after all. Linked references that were emptied
+    /// were already deleted by the save before leaving: their boxes go, so
+    /// nothing can be typed into a block that no longer exists.
+    fn stayed(&mut self) {
+        self.loading = false;
+        let gone = |s: &Section| s.waits() && !s.dirty;
+        if !self.sections.iter().any(gone) {
+            return;
+        }
+        self.settle();
+        self.sections.retain(|s| !gone(s));
+        // The undo steps name boxes by their number, which has changed.
+        self.history = History::default();
+        self.cursor = Place::default();
+        (self.anchor, self.goal) = (None, None);
     }
 
     pub fn set_alert(&mut self, text: String) {
@@ -713,8 +739,14 @@ impl Editor {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let page_width = self.regions(size).page.width;
         let page_rows = usize::from(self.regions(size).page.height.max(1));
-        if self.undo_key.matches(key) || self.redo_key.matches(key) {
-            self.undo(self.redo_key.matches(key));
+        // The keys that were set, then Cmd+Z and Cmd+Shift+Z.
+        let set = [self.undo_key, self.redo_key];
+        let known = [set, [KeyBind::CMD_UNDO, KeyBind::CMD_REDO]];
+        if let Some([_, redo]) = known
+            .iter()
+            .find(|pair| pair.iter().any(|k| k.matches(key)))
+        {
+            self.undo(redo.matches(key));
             return;
         }
         match key.code {
@@ -758,12 +790,19 @@ impl Editor {
                 cursor.row = outline::open_below(rows, cursor.row);
                 cursor.at = 0;
             }),
-            KeyCode::Tab => self.edit(Kind::Structure, |rows, cursor| {
-                outline::indent(rows, cursor.row);
-            }),
-            KeyCode::BackTab => self.edit(Kind::Structure, |rows, cursor| {
-                outline::outdent(rows, cursor.row);
-            }),
+            // Only when the block can move: nothing changed is nothing to save.
+            KeyCode::Tab | KeyCode::BackTab => {
+                let Place { section, row, .. } = self.cursor;
+                let mut rows = self.sections[section].rows.clone();
+                let moved = if key.code == KeyCode::Tab {
+                    outline::indent(&mut rows, row)
+                } else {
+                    outline::outdent(&mut rows, row)
+                };
+                if moved {
+                    self.edit(Kind::Structure, |old, _| *old = rows);
+                }
+            }
             KeyCode::Backspace | KeyCode::Delete => self.delete_key(key.code == KeyCode::Delete),
             KeyCode::Left
             | KeyCode::Right
@@ -858,9 +897,21 @@ impl Editor {
         });
     }
 
-    /// Text pasted into the terminal.
+    /// Text pasted into the terminal: into the name field that is open, or
+    /// into the block being edited. Moving around, a paste does nothing.
     pub fn paste(&mut self, text: &str, size: (u16, u16)) {
-        if matches!(self.mode, Mode::Edit) && self.popup.is_none() && !self.loading {
+        if self.loading {
+            return;
+        }
+        let field = match (&mut self.popup, &mut self.mode) {
+            (Some(Popup::Rename { input, .. }), _) => Some(input),
+            (Some(Popup::Merge { .. }), _) => return,
+            (None, Mode::Graphs { input, .. }) => input.as_mut(),
+            _ => None,
+        };
+        if let Some(field) = field {
+            field.paste(text);
+        } else if matches!(self.mode, Mode::Edit) {
             self.insert(text);
             self.keep_cursor_visible(size);
         }
@@ -902,7 +953,7 @@ impl Editor {
                 section.dirty = true;
                 self.history.step(redo, &mut section.rows)
             }
-            None if std::mem::take(&mut self.stale) && !redo => Err(()),
+            None if !redo && std::mem::take(&mut self.stale) => Err(()),
             None => Ok(None),
         };
         match stepped {
@@ -1295,7 +1346,11 @@ impl Editor {
     pub fn reply(&mut self, reply: Reply, size: (u16, u16)) {
         match reply {
             Reply::Lists(lists) => self.lists = lists,
-            Reply::Stay => self.loading = false,
+            Reply::Stay => {
+                // Nothing was opened, so there is nothing to go back from.
+                self.back.pop();
+                self.stayed();
+            }
             Reply::Page {
                 page,
                 lists,
@@ -1323,11 +1378,11 @@ impl Editor {
                 }
             }
             Reply::NeedsMerge { old, new } => {
-                self.loading = false;
+                self.stayed();
                 self.popup = Some(Popup::Merge { old, new });
             }
             Reply::Session(Err(message)) | Reply::Error(message) => {
-                self.loading = false;
+                self.stayed();
                 match (&mut self.popup, &mut self.mode) {
                     (Some(Popup::Rename { error, .. }), _)
                     | (

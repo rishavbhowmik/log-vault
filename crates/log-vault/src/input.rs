@@ -52,6 +52,14 @@ impl LineInput {
         )
     }
 
+    /// Pasted text: its first line goes in at the cursor, as if typed.
+    pub fn paste(&mut self, text: &str) {
+        let line = text.lines().next().unwrap_or("");
+        for c in line.chars().filter(|c| !c.is_control()) {
+            self.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+
     /// Wipes the text.
     pub fn clear(&mut self) {
         self.value.zeroize();

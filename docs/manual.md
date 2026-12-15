@@ -51,7 +51,7 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 | `Tab` / `Shift+Tab` | the block and its children one level deeper / back |
 | `Backspace` at the start of a block | join it to the block above |
 | `Delete` at the end of a block | join the block below to it |
-| `Ctrl-Z` / `Ctrl-R` | undo / redo, for the whole page |
+| `Ctrl-Z` / `Ctrl-R` | undo / redo, for the whole page. On a Mac also `Cmd+Z` / `Cmd+Shift+Z`, if your terminal sends them (see *Cmd+Z on a Mac*) |
 | `Ctrl-A` / `Ctrl-E` | start / end of the line |
 | `Ctrl-K` | delete to the end of the line |
 | `Shift` + arrows | select, inside one block; `Ctrl-C` copy, `Ctrl-X` cut, `Ctrl-Y` paste |
@@ -121,7 +121,7 @@ A page with no text of its own and no references left is removed. The status bar
 - The wheel scrolls what is under the pointer.
 
 ### Options
-`o` in NAV mode. `↑` `↓` select a setting, `←` `→` or `Enter` change it, `Esc` closes. For the undo and redo keys: `Enter`, then press the new key (Ctrl or Alt with a letter).
+`o` in NAV mode. `↑` `↓` select a setting, `←` `→` or `Enter` change it, `Esc` closes. For the undo and redo keys: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter. Cmd can have Shift too.
 
 A change works at once and is written to the config file at once. Your comments and layout in that file are kept.
 
@@ -138,7 +138,7 @@ titles = false                # long page names in box titles
 pages_list = false            # long names in the pages list
 
 [keys]
-undo = "ctrl-z"               # "ctrl-<letter>" or "alt-<letter>"
+undo = "ctrl-z"               # "ctrl-<letter>", "alt-<letter>", "cmd-<letter>" or "cmd-shift-<letter>"
 redo = "ctrl-r"
 
 [theme]
@@ -151,7 +151,22 @@ error  = "red"
 - A mistake in the file: defaults are used and a one-line warning is shown. The options screen will not write to a file with a mistake in it: fix the file first.
 
 ### Cmd+Z on a Mac
-The Cmd key belongs to the terminal, so tell the terminal to send Ctrl-Z for it.
+`Cmd+Z` undoes and `Cmd+Shift+Z` redoes, on top of the keys set in `[keys]`. Nothing to set up in log-vault.
+
+It only works when your terminal passes Cmd keys on to the app, and many don't:
+
+| Terminal | `Cmd+Z` reaches log-vault |
+|---|---|
+| Alacritty | No (tried) |
+| macOS Terminal | No (tried) |
+| iTerm2 | Not tried. It uses `Cmd+Z` for its own menu, so probably not |
+| kitty, Ghostty, WezTerm | Not tried. They have the newer key reports that can carry Cmd |
+
+- **In a terminal that does send Cmd keys,** nothing needs setting up. You can also make a Cmd key the set key: on the options screen (`Enter` on *Undo key*, then press it), or `undo = "cmd-z"` in the file.
+- **In one that doesn't,** use `Ctrl-Z` / `Ctrl-R`, or tell the terminal to send Ctrl-Z for `Cmd+Z` (below). On the options screen, pressing a Cmd key does nothing there: the key never arrives.
+- **To see what your terminal sends:** run `log-vault --keys` and press the key. It prints every key that arrives and opens no database. If nothing is printed for `Cmd+Z`, the terminal keeps that key for itself.
+
+Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, not tried):
 - **iTerm2:** Settings → Keys → Key Bindings → `+`. Shortcut `⌘Z`, action *Send Hex Code*, value `0x1a`. For redo: `⇧⌘Z`, value `0x12`.
 - **Alacritty** (`alacritty.toml`):
   ```toml

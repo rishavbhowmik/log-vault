@@ -596,6 +596,10 @@ fn text_line(
     let mut x = 0;
     for (index, c) in text.char_indices() {
         let w = char_width(c);
+        if x < skip && x + w > skip {
+            // A wide character cut in half by the left edge: keep its room.
+            spans.push(Span::raw(" ".repeat(x + w - skip)));
+        }
         if x >= skip {
             if x + w > skip + width {
                 break;

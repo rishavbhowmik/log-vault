@@ -46,34 +46,85 @@ pub struct Wrap {
     pub pages_list: bool,
 }
 
-/// A key for an action: Ctrl or Alt plus a letter.
+/// The key held down with the letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modifier {
+    Ctrl,
+    Alt,
+    /// The Cmd key of a Mac (Super or Win elsewhere). It only reaches the
+    /// app in terminals that report it.
+    Cmd,
+}
+
+/// A key for an action: Ctrl, Alt or Cmd plus a letter. Cmd may have Shift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBind {
-    pub alt: bool,
+    pub modifier: Modifier,
+    pub shift: bool,
     pub letter: char,
 }
 
 impl KeyBind {
-    const fn ctrl(letter: char) -> Self {
-        Self { alt: false, letter }
+    /// Always undo and redo as well, where the terminal sends them.
+    pub const CMD_UNDO: Self = Self::new(Modifier::Cmd, false, 'z');
+    pub const CMD_REDO: Self = Self::new(Modifier::Cmd, true, 'z');
+
+    const fn new(modifier: Modifier, shift: bool, letter: char) -> Self {
+        Self {
+            modifier,
+            shift,
+            letter,
+        }
     }
 
-    /// Reads `ctrl-z` or `alt-z`.
+    const fn ctrl(letter: char) -> Self {
+        Self::new(Modifier::Ctrl, false, letter)
+    }
+
+    /// Reads `ctrl-z`, `alt-z`, `cmd-z` or `cmd-shift-z`.
     ///
     /// # Errors
     /// Says what is wrong with it.
     pub fn parse(text: &str) -> Result<Self, String> {
         let lower = text.trim().to_lowercase();
-        let (alt, letter) = match lower.split_once('-') {
-            Some(("ctrl", letter)) => (false, letter),
-            Some(("alt", letter)) => (true, letter),
-            _ => return Err(format!("\"{text}\" is not a key like ctrl-z or alt-z")),
+        let mut parts: Vec<&str> = lower.split('-').collect();
+        let letter = parts.pop().unwrap_or("");
+        let (modifier, shift) = match parts[..] {
+            ["ctrl"] => (Modifier::Ctrl, false),
+            ["alt"] => (Modifier::Alt, false),
+            ["cmd"] => (Modifier::Cmd, false),
+            ["cmd", "shift"] => (Modifier::Cmd, true),
+            _ => {
+                return Err(format!(
+                    "\"{text}\" is not a key like ctrl-z, alt-z, cmd-z or cmd-shift-z"
+                ));
+            }
         };
         let mut letters = letter.chars();
         match (letters.next(), letters.next()) {
-            (Some(letter), None) if letter.is_ascii_lowercase() => Self { alt, letter }.allowed(),
+            (Some(letter), None) if letter.is_ascii_lowercase() => {
+                Self::new(modifier, shift, letter).allowed()
+            }
             _ => Err(format!("\"{text}\" must end in one letter")),
         }
+    }
+
+    /// The modifier, Shift and letter of a key press, if it is a letter
+    /// with exactly one of Ctrl, Alt and Cmd.
+    fn read(key: KeyEvent) -> Option<Self> {
+        let KeyCode::Char(c) = key.code else {
+            return None;
+        };
+        let modifier = match key.modifiers.difference(KeyModifiers::SHIFT) {
+            KeyModifiers::CONTROL => Modifier::Ctrl,
+            KeyModifiers::ALT => Modifier::Alt,
+            KeyModifiers::SUPER => Modifier::Cmd,
+            _ => return None,
+        };
+        // Shift comes as a modifier or as a capital letter, by terminal.
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT) || c.is_ascii_uppercase();
+        c.is_ascii_alphabetic()
+            .then(|| Self::new(modifier, shift, c.to_ascii_lowercase()))
     }
 
     /// The key that was pressed, if it can be used for an action.
@@ -81,23 +132,18 @@ impl KeyBind {
     /// # Errors
     /// Says why it can't.
     pub fn pressed(key: KeyEvent) -> Result<Self, String> {
-        let alt = key.modifiers == KeyModifiers::ALT;
-        match key.code {
-            KeyCode::Char(c)
-                if c.is_ascii_alphabetic() && (alt || key.modifiers == KeyModifiers::CONTROL) =>
-            {
-                Self {
-                    alt,
-                    letter: c.to_ascii_lowercase(),
-                }
-                .allowed()
+        match Self::read(key) {
+            // Many terminals send the same for Ctrl-Z and Ctrl-Shift-Z.
+            Some(bind) if bind.shift && bind.modifier != Modifier::Cmd => {
+                Err("Shift only works together with Cmd".into())
             }
-            _ => Err("Use Ctrl or Alt with a letter".into()),
+            Some(bind) => bind.allowed(),
+            None => Err("Use Ctrl, Alt or Cmd with a letter".into()),
         }
     }
 
     fn allowed(self) -> Result<Self, String> {
-        if !self.alt && TAKEN.contains(self.letter) {
+        if self.modifier == Modifier::Ctrl && TAKEN.contains(self.letter) {
             return Err(format!("{} is already used", self.label()));
         }
         Ok(self)
@@ -105,20 +151,19 @@ impl KeyBind {
 
     #[must_use]
     pub fn matches(self, key: KeyEvent) -> bool {
-        let modifier = if self.alt {
-            KeyModifiers::ALT
-        } else {
-            KeyModifiers::CONTROL
-        };
-        key.modifiers == modifier
-            && matches!(key.code, KeyCode::Char(c) if c.to_ascii_lowercase() == self.letter)
+        Self::read(key) == Some(self)
     }
 
-    /// As shown on screen: `Ctrl-Z`.
+    /// As shown on screen: `Ctrl-Z`, `Cmd-Shift-Z`.
     #[must_use]
     pub fn label(self) -> String {
-        let modifier = if self.alt { "Alt" } else { "Ctrl" };
-        format!("{modifier}-{}", self.letter.to_ascii_uppercase())
+        let modifier = match self.modifier {
+            Modifier::Ctrl => "Ctrl",
+            Modifier::Alt => "Alt",
+            Modifier::Cmd => "Cmd",
+        };
+        let shift = if self.shift { "Shift-" } else { "" };
+        format!("{modifier}-{shift}{}", self.letter.to_ascii_uppercase())
     }
 }
 
@@ -265,7 +310,7 @@ impl Config {
     /// (comments, spacing, order, other settings) stays byte for byte.
     ///
     /// # Errors
-    /// The text is not valid TOML, or `[table]` is something else than a table.
+    /// The text is not valid TOML, or not a config the app accepts.
     pub fn edit(text: &str, change: &Change) -> Result<String, String> {
         let broken = || "config.toml has a mistake. Fix it there first".to_string();
         let mut file: toml_edit::DocumentMut = text.parse().map_err(|_| broken())?;
@@ -300,7 +345,11 @@ impl Config {
                 table.insert(change.key, toml_edit::value(new));
             }
         }
-        Ok(file.to_string())
+        // A file the app would refuse at the next start is left alone too:
+        // the change would be lost there without a word.
+        let text = file.to_string();
+        Self::parse(&text).map_err(|problem| format!("config.toml has a mistake: {problem}"))?;
+        Ok(text)
     }
 
     /// Changes one setting in the config file, creating the file if needed.
@@ -398,10 +447,17 @@ mod tests {
             (config.undo.label(), config.redo.label()),
             ("Alt-U".into(), "Ctrl-R".into())
         );
+        let config = Config::parse("[keys]\nundo = \"cmd-z\"\nredo = \"Cmd-Shift-Z\"").unwrap();
+        assert_eq!(
+            (config.undo, config.redo),
+            (KeyBind::CMD_UNDO, KeyBind::CMD_REDO)
+        );
+        assert_eq!(config.redo.to_string(), "cmd-shift-z");
         for bad in [
             "undo = \"ctrl-q\"",
             "undo = \"z\"",
             "undo = \"ctrl-zz\"",
+            "undo = \"ctrl-shift-z\"",
             "undo = \"ctrl-r\"",
         ] {
             assert!(Config::parse(&format!("[keys]\n{bad}")).is_err(), "{bad}");
@@ -460,6 +516,7 @@ mod tests {
         // A file with a mistake is never written over.
         assert!(Config::edit("[wrap\nblocks = true", &wrap).is_err());
         assert!(Config::edit("wrap = 3", &wrap).is_err());
+        assert!(Config::edit("[theme]\nunknown = 1", &wrap).is_err());
     }
 
     #[cfg(unix)]

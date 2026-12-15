@@ -34,6 +34,7 @@ A page is a tree of blocks, one database row each. Each block is a row on screen
 ### `- ` still means "a block"
 A line starting with `- ` can't exist inside a block. That one rule covers typing, pasting and importing:
 
+- **A line that is only `-`** counts as an empty block too. If you leave a lone `-` on a line of a block, it is saved as an empty block below, and the `-` is gone when the page is opened again.
 - **Typing `- ` at the start of a line** (after `Shift+Enter`) turns that line, and the lines after it, into a new block below. On a block's first line the `- ` simply disappears: it is already a block. The space is what counts: `-eggs` is plain text.
 - **Pasting:** the pasted lines go into the block you are in, as lines. From the first pasted line that starts with `- `, the rest is read as blocks (rules below) and placed after the block and its children.
 - **Importing** reads text the same way.
@@ -161,7 +162,7 @@ Why joining keeps the children: deleting a line of text should never delete a wh
 - **`Ctrl-C`** copies the selection, **`Ctrl-X`** cuts it, **`Ctrl-Y`** pastes. With nothing selected, `Ctrl-C` and `Ctrl-X` do nothing.
 - **Typing, `Backspace` or `Delete`** with a selection removes the selected text first. `Backspace` and `Delete` then stop: they only remove the selection.
 - **This clipboard is the app's own,** kept in memory and gone when you quit. It never goes to the system clipboard, because journal text must not leave the database without you choosing to.
-- **The terminal's paste** (`Cmd+V` on a Mac, right-click in many terminals) also works, in EDIT mode. The text arrives in one piece, so it is pasted, not typed key by key. Then `- ` lines become blocks and the line breaks stay, which typing it in could not do.
+- **The terminal's paste** (`Cmd+V` on a Mac, right-click in many terminals) also works, in EDIT mode. In a one-line field (password, rename, new graph) the first pasted line goes into the field. In NAV mode a paste does nothing, so pasted letters can't act as keys. The text arrives in one piece, so it is pasted, not typed key by key. Then `- ` lines become blocks and the line breaks stay, which typing it in could not do.
 
 ### Pasting: the rules
 The same for the app's clipboard and the terminal's paste.
@@ -277,6 +278,7 @@ How the app knows which block to write: when the page loads, the database worker
 
 - A linked reference stays on screen while you are on the page, even if you edit the `[[reference]]` out of it.
 - Emptying a linked reference deletes the block from its source page, but only when you leave the page. Until then the empty box stays, so you can retype it or undo.
+- The delete happens in the save just before leaving. If the leaving then doesn't happen (there was no page to go to, a rename was refused, the quit save failed), the block is already deleted, so its empty box is taken off the page. The page's undo steps are dropped with it.
 
 ---
 
@@ -318,7 +320,7 @@ No text is ever lost by this; at worst a block gets a new id. Linked references 
 
 ## Undo and redo
 
-`Ctrl-Z` undoes, `Ctrl-R` redoes. Both keys can be changed.
+`Ctrl-Z` undoes, `Ctrl-R` redoes. Both keys can be changed. `Cmd+Z` and `Cmd+Shift+Z` always work as well, where the terminal sends them.
 
 - **Undo covers the whole page**, not one block: typing, new blocks, joins, indents, pastes, and edits made in linked-reference boxes.
 - **One step is one run of typing.** A pause, moving the cursor, switching between typing and deleting, or any change to the blocks themselves (Enter, Tab, join, paste) starts a new step.
@@ -331,8 +333,13 @@ No text is ever lost by this; at worst a block gets a new id. Linked references 
 ### Why this lives in memory, not in the database
 Undo steps, cursor positions and scroll positions are forgotten when you quit. They would be reset at the next start anyway, so a table would add a database write for every keystroke and cursor move and gain nothing. And undo steps hold text you deleted: in memory it is gone when the app closes, in a table it would stay in the file.
 
-### Why Ctrl-Z and not Cmd+Z
-A terminal app only gets a Cmd key if the terminal passes it on. iTerm2 keeps Cmd+Z for itself, macOS Terminal passes no Cmd keys at all, and Windows has no Cmd key. Ctrl keys reach the app everywhere. `Ctrl-Shift-Z` is not used for redo because most terminals send the same thing for it as for `Ctrl-Z`. If you want Cmd+Z, tell your terminal to send Ctrl-Z for it (see the manual).
+### Ctrl-Z and Cmd+Z
+A terminal app only gets a Cmd key if the terminal passes it on. So there are two sets of keys:
+
+- **`Ctrl-Z` / `Ctrl-R`: the keys that are set.** Ctrl keys reach the app in every terminal. They can be changed, in `[keys]` or on the options screen, to Ctrl, Alt or Cmd with a letter. `Ctrl-Shift-Z` is not offered for redo, because most terminals send the same thing for it as for `Ctrl-Z`. Shift is allowed with Cmd only: a terminal that sends Cmd keys also says whether Shift was down.
+- **`Cmd+Z` / `Cmd+Shift+Z`: always on.** They are checked after the keys that are set, so they never get in the way, and on a Mac they are what your hands expect.
+
+**When Cmd reaches the app.** At start the app asks the terminal for the newer key reports (the same ones that tell `Shift+Enter` from `Enter`). A terminal that has them can report Cmd like any other modifier, but many keep Cmd keys for themselves: tried on a Mac, neither Alacritty nor macOS Terminal passed `Cmd+Z` on. There, use the Ctrl keys, or tell the terminal to send Ctrl-Z for `Cmd+Z` (see the manual). Cmd keys stay available, as built-in keys and as keys you can set, for terminals that do send them. That is also why the set keys stay Ctrl by default: with Cmd as the default, undo would not work at all in those terminals.
 
 ### Where the cursor starts
 - A page you have visited since starting the app: where you left it.
@@ -345,7 +352,7 @@ A terminal app only gets a Cmd key if the terminal passes it on. iTerm2 keeps Cm
 
 Settings are in `config.toml` (see the manual), and every one can be changed on the options screen (`o` in NAV mode). A change applies at once and is written to the file at once.
 
-**Your file stays yours.** Only the value that changed is touched. Comments, blank lines, order and spacing stay byte for byte, whichever way the setting was written (`[wrap]` + `blocks = true`, `wrap.blocks = true`, or `wrap = { blocks = true }`). This is why the `toml_edit` crate is used for writing: it reads the file in a form that remembers all of that. A file that can't be read as TOML is never written over; the change then applies until you quit, and the status bar says `config.toml has a mistake. Fix it there first`. The same happens, with the reason, if the file can't be written.
+**Your file stays yours.** Only the value that changed is touched. Comments, blank lines, order and spacing stay byte for byte, whichever way the setting was written (`[wrap]` + `blocks = true`, `wrap.blocks = true`, or `wrap = { blocks = true }`). This is why the `toml_edit` crate is used for writing: it reads the file in a form that remembers all of that. A file with a mistake in it is never written over, whether it can't be read as TOML or holds a setting the app doesn't accept. The change then applies until you quit, and the status bar says the file has a mistake. The same happens, with the reason, if the file can't be written.
 
 The config file holds settings only, never journal text, so it is a plain file outside the database.
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{Result, eyre};
 use log_vault::app::{App, Event};
 use log_vault::backend::{Backend, Effect, read_export};
-use log_vault::config::Config;
+use log_vault::config::{Config, KeyBind};
 use log_vault::ui;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -28,9 +28,15 @@ const TICK: Duration = Duration::from_millis(100);
 
 fn main() -> Result<()> {
     color_eyre::install()?;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--keys")
+    {
+        return show_keys();
+    }
     let (config, warning) = Config::load();
     let Some((import, database)) = arguments(std::env::args_os().skip(1)) else {
-        eprintln!("Usage: log-vault [--import <file.edn>] [<database>]");
+        eprintln!("Usage: log-vault [--import <file.edn>] [<database>]\n       log-vault --keys");
         std::process::exit(2);
     };
     // Don't ask for the password if the file can't be read anyway.
@@ -61,12 +67,12 @@ fn main() -> Result<()> {
     app.import = import;
 
     let terminal = ratatui::init();
-    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    let ready = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // Ask the terminal to tell Shift+Enter from Enter, where it can.
     let enhanced = supports_keyboard_enhancement().unwrap_or(false);
     if enhanced {
         let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
-        execute!(stdout(), PushKeyboardEnhancementFlags(flags))?;
+        let _ = execute!(stdout(), PushKeyboardEnhancementFlags(flags));
     }
     let give_back = move || {
         if enhanced {
@@ -81,7 +87,10 @@ fn main() -> Result<()> {
         hook(info);
     }));
 
-    let result = run(terminal, app, today);
+    // Whatever fails, the terminal is given back below.
+    let result = ready
+        .map_err(Into::into)
+        .and_then(|()| run(terminal, app, today));
 
     give_back();
     ratatui::restore();
@@ -90,6 +99,43 @@ fn main() -> Result<()> {
 
 /// The export file to import and the database file, as given on the command
 /// line. `None` if the arguments make no sense.
+/// `--keys`: shows what the terminal sends for each key, to find out
+/// whether a key (Cmd+Z, Shift+Enter) can reach the app at all. Opens no
+/// database.
+fn show_keys() -> Result<()> {
+    use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    enable_raw_mode()?;
+    let enhanced = supports_keyboard_enhancement().unwrap_or(false);
+    if enhanced {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        let _ = execute!(stdout(), PushKeyboardEnhancementFlags(flags));
+    }
+    let answer = if enhanced { "yes" } else { "no" };
+    print!("Extended key reports: {answer}\r\n");
+    print!("Press keys to see what arrives. q quits.\r\n\r\n");
+    let shown = loop {
+        match event::read() {
+            Ok(event::Event::Key(key)) => {
+                let bind = KeyBind::pressed(key).map(KeyBind::label);
+                print!(
+                    "{:?} + {:?}   as a key to set: {bind:?}\r\n",
+                    key.modifiers, key.code
+                );
+                if key.code == event::KeyCode::Char('q') && key.modifiers.is_empty() {
+                    break Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
+    };
+    if enhanced {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
+    disable_raw_mode()?;
+    Ok(shown?)
+}
+
 fn arguments(
     mut args: impl Iterator<Item = OsString>,
 ) -> Option<(Option<String>, Option<PathBuf>)> {

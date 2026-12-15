@@ -249,7 +249,9 @@ fn create_then_open_a_database() {
         panic!()
     };
     assert_eq!((form.fields[0].1.text(), form.focus), ("", 0));
-    h.type_text(&format!("{PASSWORD}\n"));
+    // A pasted password (from a password manager) goes into the field.
+    h.send(Event::Paste(format!("{PASSWORD}\n")));
+    h.type_text("\n");
     assert_eq!(h.editor().page, TODAY);
 
     let mut h = Harness::start(h.path.clone());
@@ -334,6 +336,16 @@ fn editing_a_linked_reference_edits_the_journal() {
     h.wait_for_save();
     h.key(KeyCode::Up);
     assert_eq!(h.sections(), ["", ""], "still there while on the page");
+    // Leaving that doesn't happen (no page below Alice) still deleted it:
+    // its box goes, so nothing is typed into a block that no longer exists.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    assert_eq!(
+        (h.editor().page.as_str(), h.sections()),
+        ("Alice", vec![String::new()])
+    );
+    assert_eq!(h.editor().alert, None);
     h.open(TODAY);
     assert_eq!(h.sections()[0], "- Morning\n- call mom");
     assert_eq!(h.side(), [TODAY], "Alice had nothing left");
@@ -363,7 +375,9 @@ fn rename_and_merge_from_nav_mode() {
     h.key(KeyCode::Char('r'));
     assert!(matches!(h.editor().popup, Some(Popup::Rename { .. })));
     assert!(h.screen().contains("Rename page"));
-    h.type_text("\x08ia\n"); // Alice -> Alicia
+    h.type_text("\x08"); // Alice -> Alicia, the end of it pasted
+    h.send(Event::Paste("ia\nonly the first line".into()));
+    h.type_text("\n");
     assert!(h.editor().popup.is_none());
     assert_eq!(
         (h.editor().page.as_str(), h.side()),
@@ -636,6 +650,9 @@ fn tiny_terminals_do_not_crash() {
     h.type_text("\n[[Alice]] [[Bob]]");
     h.open("Alice");
     check(&mut h); // a page with linked references
+    h.send(Event::Resize(30, 3));
+    h.open("Bob"); // no rows at all for the lists
+    h.open("Alice");
     h.type_text(&"long ".repeat(40));
     check(&mut h); // a block that wraps over many rows
     h.key(KeyCode::Esc);
@@ -892,6 +909,22 @@ fn undo_and_redo_cover_the_page_and_outlive_leaving_it() {
     assert_eq!(h.sections(), ["", "- one two [[Bob]]"]);
     h.open(TODAY);
     assert_eq!(own(&h), "- one two [[Bob]]");
+
+    // A line that is only `-` is stored as an empty block. That is not
+    // "changed from another page": undo still works after coming back.
+    h.with(KeyModifiers::SHIFT, KeyCode::Enter);
+    h.type_text("-");
+    h.open("Bob");
+    h.open(TODAY);
+    // Cmd+Z and Cmd+Shift+Z always work too, where the terminal sends them.
+    let last = |h: &Harness| h.editor().sections[0].rows.last().unwrap().text.clone();
+    h.with(KeyModifiers::SUPER, KeyCode::Char('z'));
+    assert_eq!(last(&h), "\n");
+    h.with(
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+        KeyCode::Char('z'),
+    );
+    assert_eq!(last(&h), "\n-");
 }
 
 #[test]
@@ -1057,6 +1090,14 @@ fn options_change_settings_and_keep_your_file() {
     h.key(KeyCode::Enter);
     h.ctrl('r');
     assert!(h.screen().contains("Ctrl-R is already used"));
+    // Cmd keys can be set too, with Shift if wanted.
+    h.key(KeyCode::Enter);
+    h.with(
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+        KeyCode::Char('y'),
+    );
+    assert!(file(&h).ends_with("undo = \"cmd-shift-y\"\n"));
+    assert!(h.screen().contains("Cmd-Shift-Y"));
     h.key(KeyCode::Enter);
     h.with(KeyModifiers::ALT, KeyCode::Char('u'));
     assert!(file(&h).ends_with("\n[keys]\nundo = \"alt-u\"\n"));

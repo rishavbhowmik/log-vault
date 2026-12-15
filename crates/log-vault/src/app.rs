@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::editor::{Editor, Memory, Mode};
 use crate::input::LineInput;
 use crate::options::{Options, Outcome};
+use zeroize::Zeroize;
 
 pub const MIN_PASSWORD_CHARS: usize = 8;
 /// Screen row of the database file line, and of the first form field.
@@ -108,6 +109,10 @@ impl DbForm {
         self.focus = 0;
     }
 
+    fn paste(&mut self, text: &str) {
+        self.fields[self.focus].1.paste(text);
+    }
+
     fn key(&mut self, key: KeyEvent) -> Option<Effect> {
         let count = self.fields.len();
         match key.code {
@@ -186,10 +191,17 @@ impl App {
                 self.key(key, &mut fx);
             }
             Event::Mouse(mouse) if !self.quitting => self.mouse(mouse, &mut fx),
-            Event::Paste(text) if !self.quitting && !self.importing() && self.options.is_none() => {
-                if let Screen::Editor(editor) = &mut self.screen {
-                    editor.paste(&text, self.size);
+            Event::Paste(mut text)
+                if !self.quitting && !self.importing() && self.options.is_none() =>
+            {
+                match &mut self.screen {
+                    // The form ignores input while the database is being opened.
+                    Screen::Database(form) if self.busy.is_empty() => form.paste(&text),
+                    Screen::Database(_) => {}
+                    Screen::Editor(editor) => editor.paste(&text, self.size),
                 }
+                // It may have been a password.
+                text.zeroize();
             }
             Event::Reply(reply) => self.reply(reply, &mut fx),
             Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => {}

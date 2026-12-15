@@ -414,7 +414,7 @@ impl Backend {
         let total = db.pages_before(graph, None)?;
         if follow && !is_journal_name(&open) {
             let at = db.pages_before(graph, Some(&open))?;
-            top = top.clamp((at + 1).saturating_sub(view.rows), at);
+            top = top.clamp((at + 1).saturating_sub(view.rows.max(1)), at);
         }
         top = top.min(total.saturating_sub(1));
         let lists = Lists {
