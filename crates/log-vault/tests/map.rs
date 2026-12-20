@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// How many entries "Also written in" may hold, over all rows. Each entry is
 /// a rule written a second time. This number should only go down: merge the
 /// copy into its owner, then lower it.
-const MAX_COPIES: usize = 55;
+const MAX_COPIES: usize = 49;
 
 const SECTION: &str = "## Where rules live";
 /// The words that say what kind of copy an "Also written in" entry is.

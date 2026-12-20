@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
-use lv_core::{is_journal_name, is_valid_name, ref_spans};
-use lv_store::{GraphInfo, Id};
+use lv_core::{LinkForm, is_journal_name, is_valid_name, journal_date, ref_spans, typed_link};
+use lv_store::{Error, GraphInfo, Id};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -17,7 +17,7 @@ use crate::history::{History, Kind, Place};
 use crate::input::LineInput;
 use crate::outline::{self, Row, line_of, position_at, screen_lines, text_line, width};
 use crate::search::{Action, Search, find_all};
-use crate::suggest::{Form, MAX_NAMES, Suggest, typed_link};
+use crate::suggest::{MAX_NAMES, Suggest};
 
 /// Ticks (100 ms each) without typing before an automatic save.
 pub const SAVE_AFTER_TICKS: usize = 8;
@@ -429,7 +429,7 @@ impl Editor {
 
     /// The row of the journals list a day is on.
     fn day_index(&self, name: &str) -> Option<usize> {
-        let day = name.parse::<NaiveDate>().ok()?;
+        let day = journal_date(name)?;
         usize::try_from((self.first_day() - day).num_days()).ok()
     }
 
@@ -846,7 +846,7 @@ impl Editor {
             return;
         }
         // Inside a link that was already closed: its `]]` is replaced too.
-        let closed = suggest.typed.form != Form::Tag && text[at..].starts_with("]]");
+        let closed = suggest.typed.form != LinkForm::Tag && text[at..].starts_with("]]");
         let end = if closed { at + 2 } else { at };
         self.edit(Kind::Structure, |rows, cursor| {
             rows[cursor.row].text.replace_range(start..end, &link);
@@ -1292,9 +1292,9 @@ impl Editor {
                     let renamed = self.graphs.get(*selected).map(|g| g.id);
                     let taken = |g: &GraphInfo| g.name == name && Some(g.id) != renamed;
                     if name.is_empty() {
-                        *error = Some("Enter a name".into());
+                        *error = Some(Error::EmptyName.to_string());
                     } else if self.graphs.iter().any(taken) {
-                        *error = Some("That name is already used".into());
+                        *error = Some(Error::NameTaken.to_string());
                     } else if let Some(id) = renamed {
                         fx.push(Effect::RenameGraph { id, name });
                         self.loading = true;
@@ -1357,17 +1357,19 @@ impl Editor {
             }
             (Some(Popup::Rename { input, error }), KeyCode::Enter) => {
                 let new = input.text().trim().to_string();
-                let problem = if !is_valid_name(&new) {
-                    Some("Names can't be empty or contain [ or ]")
+                let problem = if new.is_empty() {
+                    Some(Error::EmptyName.to_string())
+                } else if !is_valid_name(&new) {
+                    Some(Error::InvalidName.to_string())
                 } else if is_journal_name(&new) {
-                    Some("A page can't be renamed to a date")
+                    Some(Error::DateName.to_string())
                 } else if new == self.page {
-                    Some("That is the current name")
+                    Some("That is the current name".to_string())
                 } else {
                     None
                 };
                 if let Some(problem) = problem {
-                    *error = Some(problem.into());
+                    *error = Some(problem);
                 } else {
                     self.flush(fx);
                     fx.push(Effect::Rename {

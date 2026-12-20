@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc c34a6c42b1ba688d28cc43723a0c5c2816f03ce417abcb523747a6ce774f9289 # shrinks to content = "#[[a]][[]]"
+cc d13f693c2ffeb83897fb771326c026f5554591388572c895bfad326a65744366 # shrinks to text = "[[`[[`"

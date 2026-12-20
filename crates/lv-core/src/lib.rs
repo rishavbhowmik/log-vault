@@ -7,6 +7,6 @@ mod refs;
 pub use block::{Block, parse, render};
 pub use diff::match_blocks;
 pub use refs::{
-    RefSpan, extract_refs, is_journal_name, is_valid_name, map_refs, ref_spans, rewrite_refs,
-    tag_text,
+    LinkForm, RefSpan, TypedLink, extract_refs, is_journal_name, is_valid_name, journal_date,
+    map_refs, ref_spans, rewrite_refs, tag_text, typed_link,
 };

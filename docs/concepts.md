@@ -211,17 +211,22 @@ Block after:    - top x
 ## References: how pages come to exist
 
 - Writing `[[Alice]]` in a block and saving creates the page *Alice* if it doesn't exist. Nothing else is needed.
-- The name inside `[[ ]]` is trimmed. It can't contain `[`, `]` or a line break.
-- That is the whole rule for a page name, wherever it comes from: not empty, no white space at its ends, no `[`, `]` or line break. Length is not limited.
-- `[[ ]]` inside `` `inline code` `` or inside a ```` ``` ```` fenced code block is not a reference. It is just text.
+- **A link opens at `[[` and closes at the first `]]`.** The name is what is between them, without the white space at its ends: `[[ abc]]` links to *abc*. The text itself is left as you typed it; nothing removes that space.
+- **A page name,** wherever it comes from: not empty, no white space at its ends, no line break, no `[[` or `]]`, not starting with `[` and not ending with `]`. Length is not limited.
+  - A single `[` or `]` inside is fine: `[[a]b]]`, `[[todo [x] list]]`. So is a dot at the end: `[[v1.]]`.
+  - Why not at the ends: `[see [[Rust]]]` must link to *Rust*, not to *Rust]*. With this rule every allowed name reads back as itself from `[[name]]`.
+  - `[[[Go]]` links to *Go*: of a run of `[`, the last two open the link.
+- **What is not a link is plain text** and stays where it is: `[[]]`, `[[ ]]`, `[[x` with no `]]` after it, `[[ [abc]]`.
+- `[[ ]]` inside `` `inline code` `` or inside a ```` ``` ```` fenced code block is not a reference. It is just text. A single `` ` `` with no second one on the line is not code.
 - `[[2026-12-01]]` references that day's journal, which creates it if needed. A reference can create a journal for a future date too.
 
 ### Tags: `#name`
 `#Alice` is the same reference as `[[Alice]]`: it creates the page, is in the reference index, shows under linked references, opens with `Ctrl-]` or a click, and follows a rename. The rules for reading one:
 
 - **It starts** with a `#` at the start of a line or after white space (a space, a tab). So `a#b` is plain text, and so is the `#` in `https://x.org/#top`.
-- **It ends** at white space or the end of the line. Punctuation at its end is not part of it: `#tag,` and `#tag.` are the tag *tag* (the characters `, . ; : ! ? ) ] }`).
-- **A name with spaces** is written `#[[Rust book]]`.
+- **It ends** at white space, at the next `#`, or at the end of the line. Punctuation at its end is not part of it: `#tag,` and `#tag.` are the tag *tag* (the characters `, . ; : ! ? ) ] }`). A dot inside stays: `#v1.2`.
+- **A `#` right where a tag stopped starts the next tag:** `#a#b` is the two tags *a* and *b*. The text stays `#a#b`.
+- **A name with spaces, or with a dot at its end,** is written `#[[Rust book]]`, `#[[v1.]]`.
 - **Not a tag:** `# Heading` (white space after the `#`), `##`, a `#` inside code, and anything with `[` or `]` in it, such as `#[a link](…)`.
 - A tag is found as soon as it is saved. If you pause while typing `#proj`, the page *proj* may exist for a moment; it goes again, silently, when the tag grows into `#project`.
 
@@ -489,7 +494,7 @@ file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name +
 | `#tag`, `#[[multi word]]` | The same text, and a link | Tags are links here too, so they follow the renames above: `#RUST` becomes `#rust` when `rust` was written first, and `#[[Dec 4th, 2026]]` becomes `#[[2026-12-04]]`. Each keeps its form. |
 | `TODO`, `SCHEDULED:`, `((block ref))` | The same text | log-vault doesn't understand these yet. Kept as text, nothing is lost. |
 | Empty blocks without children | Dropped | Logseq leaves many behind. |
-| Page name with `[` `]` | `(` `)` | Names can't contain brackets here. |
+| Page name that is not allowed here (`[[`, `]]`, `[` first, `]` last), also inside a property value | Its `[` `]` become `(` `)`; a line break becomes a space | A name that is allowed, such as `a]b`, is kept as written. |
 | A page referenced but never written | Exists while something references it | The normal page rule. |
 
 `[[…]]` inside code is never touched, as everywhere else.
@@ -545,10 +550,10 @@ The page opens and the cursor goes to the block with that exact text, at the fir
 
 ## Suggestions while typing a link
 
-After each key that changes text, the editor looks at the line up to the cursor:
-- an open `[[` with no `]` after it is a link being typed (`#[[` is a tag in that form);
-- otherwise a `#` at the start of the line or after white space, with no white space after it, is a tag being typed;
-- inside inline code, nothing is.
+After each key that changes text, the editor asks for the link being typed at the cursor. The answer comes from the same code that finds links (`typed_link` beside `ref_spans` in `lv-core`), so suggestions open exactly where a link can be:
+- a `[[` with no `]]` between it and the cursor is a link being typed (`#[[` is a tag in that form); of two, the inner one;
+- otherwise a `#` that starts a tag, with the cursor right at the end of its name, is a tag being typed. After `#tag.` or `#tag ` the tag has ended and nothing is suggested. After `#a#` the second tag is;
+- inside a fenced code block or closed inline code, nothing is. After a single `` ` `` links work, so suggestions do too.
 
 If there is one, the name so far is sent to the database worker (numbered, like search queries) and up to 6 matching page names come back, pages first, then journals. With no name yet, the list is the pages opened last in this session, which needs no lookup.
 

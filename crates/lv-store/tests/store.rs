@@ -83,7 +83,7 @@ fn create_open_and_encryption() {
     let work = t.db.create_graph("Work").unwrap();
     t.db.set_last_graph(work.id).unwrap();
     assert!(matches!(t.db.create_graph("Work"), Err(Error::NameTaken)));
-    assert!(matches!(t.db.create_graph("  "), Err(Error::InvalidName)));
+    assert!(matches!(t.db.create_graph("  "), Err(Error::EmptyName)));
     assert!(matches!(
         t.db.rename_graph(work.id, "Personal"),
         Err(Error::NameTaken)
@@ -361,7 +361,7 @@ fn rename_and_merge() {
         Err(Error::DateName)
     ));
     assert!(matches!(
-        t.db.rename_page(g, "Alicia", "a]b", false, None),
+        t.db.rename_page(g, "Alicia", "a]]b", false, None),
         Err(Error::InvalidName)
     ));
     assert!(matches!(
@@ -443,7 +443,7 @@ fn import_writes_a_new_graph_or_nothing() {
 
     // A failure part-way leaves nothing behind.
     let mut bad = pages();
-    bad.push(("a]b".to_string(), parse("- x")));
+    bad.push(("a]]b".to_string(), parse("- x")));
     assert!(matches!(
         t.db.import_graph("bad", &bad),
         Err(Error::InvalidName)
@@ -579,7 +579,7 @@ proptest! {
                     Op::Rename { from, to } => {
                         match t.db.rename_page(g, NAMES[from], NAMES[to], true, Some(&open)) {
                             Ok(_) => if open == NAMES[from] { open = NAMES[to].to_string(); },
-                            Err(Error::NotFound | Error::InvalidName) => {}
+                            Err(Error::NotFound | Error::InvalidName | Error::EmptyName) => {}
                             Err(other) => prop_assert!(false, "rename failed: {other}"),
                         }
                     }

@@ -148,7 +148,7 @@ impl Db {
     /// which case `old`'s blocks move to the end of `new` and `old` is removed.
     ///
     /// # Errors
-    /// `InvalidName`, `DateName`, `JournalRename`, `NotFound`, `MergeNeeded`.
+    /// `EmptyName`, `InvalidName`, `DateName`, `JournalRename`, `NotFound`, `MergeNeeded`.
     pub fn rename_page(
         &mut self,
         graph: Id,
@@ -157,6 +157,9 @@ impl Db {
         merge: bool,
         open: Option<&str>,
     ) -> Result<Outcome> {
+        if new.is_empty() {
+            return Err(Error::EmptyName);
+        }
         if !is_valid_name(new) || new == old {
             return Err(Error::InvalidName);
         }
@@ -228,8 +231,8 @@ impl Db {
     /// Pages without blocks are not stored; references create pages as usual.
     ///
     /// # Errors
-    /// `NameTaken` if a graph has that name. `InvalidName` for an empty graph
-    /// name, a page name that is not allowed, or the same page twice.
+    /// `NameTaken` if a graph has that name. `EmptyName` for an empty graph name.
+    /// `InvalidName` for a page name that is not allowed, or the same page twice.
     pub fn import_graph(
         &mut self,
         name: &str,

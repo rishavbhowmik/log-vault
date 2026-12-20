@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use chrono::{Datelike, NaiveDate};
+use lv_core::journal_date;
 use lv_store::{MIN_SEARCH_CHARS, PageInfo, TextHit};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
@@ -385,7 +386,7 @@ fn names(date: NaiveDate) -> (&'static str, &'static str) {
 /// A journal's date in words: `Tuesday, Nov 3rd`.
 #[must_use]
 pub fn date_in_words(name: &str) -> Option<String> {
-    let date: NaiveDate = name.parse().ok()?;
+    let date = journal_date(name)?;
     let (month, weekday) = names(date);
     Some(format!(
         "{weekday}, {} {}",
@@ -398,7 +399,7 @@ pub fn date_in_words(name: &str) -> Option<String> {
 /// (`2026-11-03`, `2026-11`) or in words (`nov`, `november`, `tuesday`, `3`, `3rd`).
 #[must_use]
 pub fn journal_matches(name: &str, words: &[&str]) -> bool {
-    let Ok(date) = name.parse::<NaiveDate>() else {
+    let Some(date) = journal_date(name) else {
         return false;
     };
     let (month, weekday) = names(date);

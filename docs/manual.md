@@ -149,7 +149,7 @@ The lists only load the rows you can see, however many journals and pages there 
 2. Type the new name, `Enter`. Every link to the page in the graph changes too, and each keeps its form: `[[old name]]` stays a `[[ ]]` link, `#old` stays a tag.
 3. If the name already exists, you are asked to merge: `y` moves this page's blocks to the end of that page; `n` cancels.
 
-Not allowed: renaming a journal, renaming to a date, names that are empty or contain `[` or `]`, and the name the page already has (`That is the current name`). Spaces at the ends of the name are dropped.
+Not allowed: renaming a journal, renaming to a date, an empty name, a name that holds `[[` or `]]` or starts with `[` or ends with `]`, and the name the page already has (`That is the current name`). A single `[` or `]` inside a name is fine. Spaces at the ends of the name are dropped.
 
 ### When pages disappear
 A page with no text of its own and no references left is removed. The status bar says so: `Removed page "Alice": no content, no references`. The page you are on is only checked when you leave it.
@@ -226,6 +226,8 @@ Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, n
 | You see | Meaning |
 |---|---|
 | `Wrong password, or not a log-vault database` | The file can't be decrypted with that password. |
+| `Enter a name` | A page or graph name was left empty. |
+| `Names can't hold [[ or ]], or start with [ or end with ]` | A page name that could not be written as a link. `a]b` is fine; `a]` is not. |
 | `That folder doesn't exist` | Only with `log-vault <path>`: create the folder first. |
 | `Couldn't save: … Ctrl-Q again quits without saving` | Saving failed while quitting. Press `Ctrl-Q` again to leave anyway (the unsaved text is lost), or any other key to stay. |
 | `Import failed: …` | The import file was read, but its pages could not be stored. None of them are kept. |

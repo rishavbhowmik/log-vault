@@ -1,6 +1,7 @@
 //! References (links) inside block content: `[[page]]`, `#tag` and
 //! `#[[Multi word]]`. Also the page-name and journal-name rules.
 
+use chrono::NaiveDate;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -13,94 +14,178 @@ pub struct RefSpan {
     pub name: String,
 }
 
+/// How a link is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkForm {
+    /// `[[name]]`
+    Brackets,
+    /// `#[[name]]`
+    TagBrackets,
+    /// `#name`
+    Tag,
+}
+
+/// A link that is being typed, up to the cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedLink {
+    /// Where the link starts in the text: its `[[` or `#`.
+    pub start: usize,
+    pub form: LinkForm,
+    /// The name so far.
+    pub name: String,
+}
+
 /// Finds every reference in `content`, skipping inline code and fenced code.
 #[must_use]
 pub fn ref_spans(content: &str) -> Vec<RefSpan> {
     let mut spans = Vec::new();
-    let mut in_fence = false;
-    let mut offset = 0;
-    for line in content.split('\n') {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-        } else if !in_fence {
-            scan_line(line, offset, &mut spans);
-        }
-        offset += line.len() + 1;
+    for (start, line) in text_lines(content) {
+        scan_line(line, line.len(), start, &mut spans);
     }
     spans
 }
 
-fn scan_line(line: &str, offset: usize, spans: &mut Vec<RefSpan>) {
-    let bytes = line.as_bytes();
+/// The link the cursor is in the middle of typing, if any. `at` is the
+/// cursor's position in `text`. Read by the same rules as `ref_spans`:
+/// nothing is being typed inside code, or after a tag has ended.
+#[must_use]
+pub fn typed_link(text: &str, at: usize) -> Option<TypedLink> {
+    let (start, line) =
+        text_lines(text).find(|(start, line)| (*start..=start + line.len()).contains(&at))?;
+    scan_line(line, at - start, start, &mut Vec::new())
+}
+
+/// Each line that is not fenced code, with where it starts in `content`.
+fn text_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut in_fence = false;
+    let mut offset = 0;
+    content.split('\n').filter_map(move |line| {
+        let start = offset;
+        offset += line.len() + 1;
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            return None;
+        }
+        (!in_fence).then_some((start, line))
+    })
+}
+
+/// Reads `line` up to `end`: adds the links it finds to `spans`, and gives
+/// the link still being typed at `end`, if any. `offset` is where the line
+/// starts in the whole text.
+fn scan_line(line: &str, end: usize, offset: usize, spans: &mut Vec<RefSpan>) -> Option<TypedLink> {
+    let head = &line[..end];
+    let bytes = head.as_bytes();
+    // An unclosed `[[`: where it is, and whether a `#` makes it a tag.
+    let mut open: Option<(usize, bool)> = None;
+    // A `#name` that runs up to `end`.
+    let mut typed_tag: Option<(usize, String)> = None;
+    // Where the last tag stopped. A `#` right there starts the next tag.
+    let mut tag_end = None;
     let mut i = 0;
     while i < bytes.len() {
+        let starts_tag = |at: usize| tag_end == Some(at) || after_space(head, at);
         if bytes[i] == b'`' {
             // Skip a closed inline code span. A lone backtick is plain text.
             if let Some(close) = line[i + 1..].find('`') {
+                if i + 1 + close >= end {
+                    return None;
+                }
                 i += close + 2;
                 continue;
             }
-        } else if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b'[') {
-            if let Some(len) = line[i + 2..].find("]]") {
-                let inner = &line[i + 2..i + 2 + len];
-                let name = inner.trim();
-                if !name.is_empty() && !inner.contains(['[', ']']) {
-                    let end = i + len + 4;
-                    spans.push(RefSpan {
-                        range: offset + i..offset + end,
-                        name: name.to_string(),
-                    });
-                    i = end;
-                    continue;
-                }
-            }
-        } else if bytes[i] == b'#' && starts_tag(line, i) {
-            if let Some((len, name)) = tag_name(&line[i + 1..]) {
+        } else if bytes[i..].starts_with(b"[[") {
+            if let Some((len, name)) = bracket_name(&head[i..]) {
                 spans.push(RefSpan {
-                    range: offset + i..offset + i + 1 + len,
+                    range: offset + i..offset + i + len,
                     name,
                 });
-                i += 1 + len;
+                i += len;
                 continue;
+            }
+            // Not closed before `end`: it is being typed. A later one wins,
+            // so the innermost `[[` is the link.
+            if !head[i + 2..].contains("]]") {
+                let tag = i > 0 && bytes[i - 1] == b'#' && starts_tag(i - 1);
+                open = Some((i, tag));
+            }
+        } else if bytes[i] == b'#' && starts_tag(i) {
+            if let Some((len, name)) = tag_name(&head[i + 1..]) {
+                let stop = i + 1 + len;
+                if stop == end && !bytes[i + 1..].starts_with(b"[[") {
+                    typed_tag = Some((i, name.clone()));
+                }
+                spans.push(RefSpan {
+                    range: offset + i..offset + stop,
+                    name,
+                });
+                let after = &head[stop..];
+                tag_end = Some(end - after.trim_start_matches(TAG_TAIL).len());
+                i = stop;
+                continue;
+            }
+            if i + 1 == end {
+                typed_tag = Some((i, String::new()));
             }
         }
         i += 1;
     }
+    if let Some((at, tag)) = open {
+        return Some(TypedLink {
+            start: offset + at - usize::from(tag),
+            form: if tag {
+                LinkForm::TagBrackets
+            } else {
+                LinkForm::Brackets
+            },
+            name: head[at + 2..].to_string(),
+        });
+    }
+    typed_tag.map(|(at, name)| TypedLink {
+        start: offset + at,
+        form: LinkForm::Tag,
+        name,
+    })
 }
 
-/// A `#` at position `i` starts a tag if it is at the start of the line or
-/// after whitespace. So `a#b` is plain text, and so is `#` inside a URL.
-fn starts_tag(line: &str, i: usize) -> bool {
+/// Whether position `i` is at the start of the line or after whitespace.
+/// A `#` there starts a tag. So `a#b` is plain text, and so is `#` inside a URL.
+fn after_space(line: &str, i: usize) -> bool {
     line[..i]
         .chars()
         .next_back()
         .is_none_or(char::is_whitespace)
 }
 
+/// Punctuation that ends a sentence. At the end of a `#name` tag it is not
+/// part of the name.
+const TAG_TAIL: [char; 9] = [',', '.', ';', ':', '!', '?', ')', ']', '}'];
+
+/// The link at the start of `text`, which starts with `[[`: how many bytes
+/// it uses, and its name. The link ends at the first `]]`. Spaces around the
+/// name are dropped. `None` if that is not a valid page name.
+fn bracket_name(text: &str) -> Option<(usize, String)> {
+    let close = text[2..].find("]]")?;
+    let name = text[2..2 + close].trim();
+    is_valid_name(name).then(|| (close + 4, name.to_string()))
+}
+
 /// The name of a tag that starts right after a `#`, and how many bytes of
 /// the input it uses. `None` if what follows is not a tag:
-/// - `#name`: ends at whitespace or end of line. Trailing punctuation that
-///   ends a sentence is left outside the tag (so `#tag,` is the tag "tag").
-/// - `#[[Multi word]]`: the `[[ ]]` form, with a space-separated name.
-/// - Nothing (empty or whitespace after the `#`): not a tag.
+/// - `#name`: ends at whitespace, at the next `#`, or at the end of the line.
+///   Punctuation that ends a sentence is left outside (`#tag,` is "tag").
+/// - `#[[Multi word]]`: the `[[ ]]` form.
+/// - Nothing after the `#`: not a tag.
 fn tag_name(after: &str) -> Option<(usize, String)> {
-    if let Some(rest) = after.strip_prefix("[[") {
-        let close = rest.find("]]")?;
-        let name = rest[..close].trim();
-        if name.is_empty() || name.contains(['[', ']']) {
-            return None;
-        }
-        return Some((2 + close + 2, name.to_string()));
+    if after.starts_with("[[") {
+        return bracket_name(after);
     }
     let end = after
-        .find(|c: char| c.is_whitespace())
+        .find(|c: char| c.is_whitespace() || c == '#')
         .unwrap_or(after.len());
-    let trimmed = after[..end].trim_end_matches(|c: char| ",.;:!?)]}".contains(c));
-    // A page name can't hold brackets, so `#[link](url)` is not a tag.
-    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.contains(['[', ']']) {
-        return None;
-    }
-    Some((trimmed.len(), trimmed.to_string()))
+    let name = after[..end].trim_end_matches(TAG_TAIL);
+    // `#[link](url)` is not a tag, so a plain tag holds no brackets.
+    (!name.is_empty() && !name.contains(['[', ']'])).then(|| (name.len(), name.to_string()))
 }
 
 /// The set of page names `content` references.
@@ -165,16 +250,32 @@ pub fn tag_text(name: &str) -> String {
     write_link("#", name)
 }
 
-/// A usable page name: non-empty, trimmed, without `[`, `]` or line breaks.
+/// A usable page name: not empty, no spaces at its ends, no line break, no
+/// `[[` or `]]`, not starting with `[`, not ending with `]`. Every such name
+/// reads back as itself from `[[name]]`.
 #[must_use]
 pub fn is_valid_name(name: &str) -> bool {
-    !name.is_empty() && name == name.trim() && !name.contains(['[', ']', '\n', '\r'])
+    !name.is_empty()
+        && name == name.trim()
+        && !name.contains(['\n', '\r'])
+        && !name.contains("[[")
+        && !name.contains("]]")
+        && !name.starts_with('[')
+        && !name.ends_with(']')
 }
 
-/// Journal pages are named by a real date, `YYYY-MM-DD`.
+/// The day a journal page is for. Journal pages are named by a real date,
+/// written `YYYY-MM-DD` and no other way.
+#[must_use]
+pub fn journal_date(name: &str) -> Option<NaiveDate> {
+    let date = NaiveDate::parse_from_str(name, "%Y-%m-%d").ok()?;
+    (date.format("%Y-%m-%d").to_string() == name).then_some(date)
+}
+
+/// Whether `name` is a journal page's name.
 #[must_use]
 pub fn is_journal_name(name: &str) -> bool {
-    name.len() == 10 && chrono::NaiveDate::parse_from_str(name, "%Y-%m-%d").is_ok()
+    journal_date(name).is_some()
 }
 
 #[cfg(test)]
@@ -190,8 +291,21 @@ mod tests {
     fn finds_references() {
         assert_eq!(names("met [[Alice]] and [[ Bob ]]"), ["Alice", "Bob"]);
         assert_eq!(names("[[a [[b]] c"), ["b"]);
-        assert_eq!(names("[[]] [[ ]] [[a]b]] [[x"), [] as [&str; 0]);
+        assert_eq!(names("[[]] [[ ]] [[x"), [] as [&str; 0]);
         assert_eq!(names("día [[Señor Ñ]]"), ["Señor Ñ"]);
+        // Spaces at the ends are not part of the name. A dot is.
+        assert_eq!(names("[[ abc]] [[a.]]"), ["abc", "a."]);
+    }
+
+    #[test]
+    fn a_name_may_hold_single_brackets() {
+        assert_eq!(
+            names("[[a]b]] [[todo [x] list]] [[C [beta]]"),
+            ["a]b", "todo [x] list", "C [beta"]
+        );
+        // Brackets around a link are not part of its name.
+        assert_eq!(names("[see [[Rust]]] and [[[Go]]"), ["Rust", "Go"]);
+        assert_eq!(names("[[ [abc]] [[abc] ]]"), [] as [&str; 0]);
     }
 
     #[test]
@@ -220,6 +334,49 @@ mod tests {
         );
         assert_eq!(names("`http://x.org/#top` and a real #tag"), ["tag"]);
         assert_eq!(names("line1 #a\nline2 #b"), ["a", "b"]);
+        // A tag ends at the next `#`, which starts another tag.
+        assert_eq!(
+            names("#a#b #c.#d #[[e f]]#g #v1.2"),
+            ["a", "b", "c", "d", "e f", "g", "v1.2"]
+        );
+    }
+
+    #[test]
+    fn the_link_being_typed_is_found() {
+        let typed = |text: &str| typed_link(text, text.len()).map(|t| (t.start, t.form, t.name));
+        assert_eq!(
+            typed("call [[Ali"),
+            Some((5, LinkForm::Brackets, "Ali".into()))
+        );
+        assert_eq!(typed("[["), Some((0, LinkForm::Brackets, String::new())));
+        assert_eq!(typed("[[a]b"), Some((0, LinkForm::Brackets, "a]b".into())));
+        assert_eq!(
+            typed("a #[[Big ca"),
+            Some((2, LinkForm::TagBrackets, "Big ca".into()))
+        );
+        assert_eq!(
+            typed("line\nsee #to"),
+            Some((9, LinkForm::Tag, "to".into()))
+        );
+        assert_eq!(typed("#"), Some((0, LinkForm::Tag, String::new())));
+        assert_eq!(typed("#a#b"), Some((2, LinkForm::Tag, "b".into())));
+        // A lone backtick is not code, so links are typed after it as usual.
+        assert_eq!(typed("5` [[co"), Some((3, LinkForm::Brackets, "co".into())));
+        // Closed links, headings, `a#b`, a tag that has ended, and code.
+        for text in [
+            "[[Alice]]",
+            "[[Alice]] and",
+            "# Heading",
+            "a#b",
+            "#tag done",
+            "#tag.",
+            "```\n[[co",
+            "```\n#co",
+        ] {
+            assert_eq!(typed(text), None, "{text}");
+        }
+        // Inside inline code that is closed after the cursor.
+        assert_eq!(typed_link("`[[co`", 5), None);
     }
 
     #[test]
@@ -261,20 +418,55 @@ mod tests {
     #[test]
     fn names_and_journals() {
         assert!(is_valid_name("Rust book"));
-        assert!(!is_valid_name(" padded") && !is_valid_name("") && !is_valid_name("a]b"));
+        assert!(is_valid_name("a]b") && is_valid_name("todo [x] list"));
+        for bad in ["", " padded", "a[[b", "a]]b", "[a", "a]", "two\nlines"] {
+            assert!(!is_valid_name(bad), "{bad}");
+        }
         assert!(is_journal_name("2026-12-06"));
-        assert!(!is_journal_name("2026-13-06") && !is_journal_name("2026-1-6"));
+        for loose in ["2026-13-06", "2026-1-6", "2026- 1-06", "+2026-1-06"] {
+            assert_eq!(journal_date(loose), None, "{loose}");
+        }
     }
 
     proptest! {
         /// Rename must retarget exactly the references to `old`, nothing else.
         #[test]
-        fn rewrite_agrees_with_extract(content in "(\\[\\[[ab ]{0,3}\\]\\]|#a|#|,| |`|\\[|\\]|x|\n|```){0,12}") {
+        fn rewrite_agrees_with_extract(content in "(\\[\\[[ab\\] ]{0,3}\\]\\]|#a|#|,|\\.| |`|\\[|\\]|x|\n|```){0,12}") {
             let before = extract_refs(&content);
             let after = extract_refs(&rewrite_refs(&content, "a", "z").unwrap_or(content.clone()));
             let expected: BTreeSet<String> =
                 before.iter().map(|n| if n == "a" { "z".to_string() } else { n.clone() }).collect();
             prop_assert_eq!(after, expected);
+        }
+
+        /// Every name found is a valid page name, and every valid page name
+        /// reads back as itself, as a link and as a tag.
+        #[test]
+        fn names_read_back(text in "[ab\\[\\] #.`\n]{0,10}") {
+            for span in ref_spans(&text) {
+                prop_assert!(is_valid_name(&span.name), "{:?}", span.name);
+            }
+            if is_valid_name(&text) {
+                prop_assert_eq!(names(&format!("[[{text}]]")), [text.clone()]);
+                prop_assert_eq!(names(&tag_text(&text)), [text.clone()]);
+            }
+        }
+
+        /// Suggestions and links follow one rule: closing the link being
+        /// typed gives a link at the same place, with the same name.
+        #[test]
+        fn the_typed_link_is_the_link_once_closed(text in "[ab\\[\\] #.`\n]{0,10}") {
+            let Some(typed) = typed_link(&text, text.len()) else { return Ok(()); };
+            let name = typed.name.trim();
+            if !is_valid_name(name) {
+                return Ok(());
+            }
+            let closed = match typed.form {
+                LinkForm::Tag => text.clone(),
+                LinkForm::Brackets | LinkForm::TagBrackets => format!("{text}]]"),
+            };
+            let found = ref_spans(&closed).into_iter().find(|s| s.range.start == typed.start);
+            prop_assert_eq!(found.map(|s| s.name), Some(name.to_string()));
         }
     }
 }

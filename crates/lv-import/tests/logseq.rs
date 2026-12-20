@@ -89,12 +89,14 @@ fn loose_shapes_are_read() {
                                 :block/children [{:block/content "two\r\nlines"}]}
                                {:block/children ({:block/content "under nothing"})}
                                {:block/content "three"
-                                :block/properties {:id "x" :collapsed true :n 3 :who ["B" :k] "s" "t"}})}
+                                :block/properties {:id "x" :collapsed true :n 3 :who ["B" "c]d" "x\ny]" :k] "s" "t"}})}
              {:block/page-name "Empty"}
              {:block/children [{:block/content "nameless"}]}]}"#,
     )
     .unwrap();
-    let text = "- one\n  - two\n    lines\n- \n  - under nothing\n- three\n  n:: 3\n  who:: [[B]], :k\n  s:: t";
+    // A property's page names are repaired like page names: `c]d` is
+    // allowed and stays; `x⏎y]` is not, and becomes `x y)`.
+    let text = "- one\n  - two\n    lines\n- \n  - under nothing\n- three\n  n:: 3\n  who:: [[B]], [[c]d]], [[x y)]], :k\n  s:: t";
     assert_eq!(
         pages(&imported),
         [("A", text.to_string()), ("Empty", String::new())]
@@ -153,9 +155,16 @@ fn journals_become_dates() {
 #[test]
 fn names_are_made_storable() {
     assert_eq!(
-        import(&[("a[b]", &["x"]), ("", &["y [[Untitled]]"]), (" ", &["z"])]),
+        import(&[
+            ("a[b]", &["x"]),
+            ("c]d", &["w"]),
+            ("", &["y [[Untitled]]"]),
+            (" ", &["z"])
+        ]),
         [
             page("a(b)", "- x"),
+            // A name that is allowed stays as written.
+            page("c]d", "- w"),
             page("Untitled (2)", "- y [[Untitled]]"),
             page("Untitled (3)", "- z"),
         ]

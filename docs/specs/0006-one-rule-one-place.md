@@ -69,10 +69,10 @@ Said plainly, so nobody trusts it for more than it does:
 | # | Rule | Today | Status |
 |---|---|---|---|
 | 1 | Graph name: trimmed, not empty, not taken | written 4 times in `lv-store` | **built**: one `graph_name` function |
-| 2 | The link being typed | `suggest.rs` reads link text its own way and differs from `lv-core` in 4 cases | open (a) |
-| 3 | Writing a link | written by hand in `suggest.rs`, `editor.rs`, and the importer's property lines | open (b) |
-| 4 | Rename refusals | checked in the store and again in the editor, with other words | open (c) |
-| 5 | Journal name and date | `is_journal_name` is strict; the editor and search parse dates loosely | open (d) |
+| 2 | The link being typed | `suggest.rs` reads link text its own way and differs from `lv-core` in 4 cases | **built**: `typed_link` moved into `lv-core`, on the same scan as `ref_spans` |
+| 3 | Writing a link | written by hand in `suggest.rs`, `editor.rs`, and the importer's property lines | **built** for the importer (it repairs the name with `storable`); the other two still write `[[name]]` by hand |
+| 4 | Rename refusals | checked in the store and again in the editor, with other words | **built**: the editor shows the store's error texts; its check stays as an early check |
+| 5 | Journal name and date | `is_journal_name` is strict; the editor and search parse dates loosely | **built**: one `journal_date` in `lv-core`, used by all |
 | 6 | Month names, weekday names, `3rd` | two identical tables: importer and search | not built (goes with 5) |
 | 7 | Config limits and messages | `20..=90` and three messages repeated in `config.rs` and `options.rs` | not built |
 | 8 | Numbers inside messages | "8 characters", "3 or more letters" typed beside their constants | not built |
@@ -80,26 +80,23 @@ Said plainly, so nobody trusts it for more than it does:
 
 Copies that stay, each listed in its row: the app's early "name already used" check; the depth clamp in the store and the outline; the importer's name repair; search highlighting; orders written in SQL.
 
-## Still open
-These are behaviour choices where two places disagree today. Each needs a yes or no before its merge.
+## Decided
+These were open: two places disagreed. Each is now decided and built.
 
-(a) **Suggestions against the link rule.** Which is right?
-   - A lone `` ` `` earlier in the line: links still work there, but no suggestions open.
-   - Inside a fenced code block: nothing is a link, but suggestions open.
-   - `#a.`: the tag is *a*, but suggestions look up `a.`.
-   - `#a#b`: the tag is *a#b*, but no suggestions open.
-   Proposed: suggestions follow the link rule in all four.
+(a) **Suggestions follow the link rule.** They are found by the same code that finds links.
+   - Inside a fenced code block nothing is a link, and no suggestions open.
+   - A single `` ` `` is not code: links work after it, and suggestions open.
+   - A `#` tag has no spaces and drops a dot at its end: `#a.` is the tag *a*. After the dot the tag has ended, so nothing is suggested. A name that ends in a dot is written `[[a.]]`.
+   - `#a#b` is two tags, *a* and *b*. The text stays as typed; no space is added. (Logseq rewrites text while you type, and that breaks its undo.)
 
-(b) **Imported property values** such as `owner:: [[Rishav]]`: a value holding `[`, `]` or a line break is written as a link that does not read back. Proposed: repair the value like a page name.
+(b) **Brackets in names.** `[[` opens a link and the first `]]` closes it. A single `[` or `]` inside the name is allowed: `[[a]b]]` is the page *a]b*.
+   - A name can't hold `[[` or `]]`, start with `[`, or end with `]`. Otherwise `[see [[Rust]]]` would link to *Rust]*. With this, every allowed name reads back as itself; a property test checks it.
+   - Spaces just inside the brackets are not part of the name: `[[ abc]]` links to *abc*. The text keeps its space.
+   - The importer keeps an allowed name as written. Only a name that is not allowed has its brackets made round. Page names inside property values are repaired the same way.
+   - This overrides spec 0001, *References*, where it says a name can't contain `[` or `]`.
 
-(c) **One message per refusal.** The editor says "Enter a name" and "Names can't be empty or contain [ or ]"; the store says "That name is not allowed". Proposed: keep the editor's clearer words, as the one text, owned by the store's error.
+(c) **One message per refusal.** The words are written once, on the store's error: `Enter a name`, `That name is already used`, `Names can't hold [[ or ]], or start with [ or end with ]`, `A page can't be renamed to a date`. The editor shows those. In text, `[[]]` is not an error: it is plain text and stays.
 
-(d) **A page named like a loose date** (`2026-1-6`) is not a journal, but the journals list treats it as a day. Proposed: only a real journal name counts.
+(d) **Only `YYYY-MM-DD` is a journal,** everywhere. A page named `2026-1-6` is an ordinary page, also in the journals list and in search.
 
-(e) **A failed import into a new database** can leave the new database with an empty first graph, if storing fails after the file was read. Proposed: leave it, since the manual now says so; removing a just-created file is a delete.
-
-## Not in this spec
-A key table shared by handlers, hints and the manual. A `GraphName` or `PageName` type. A CI job or commit hook that runs the tests.
-
-## Docs to update when built
-Done with this change: `docs/architecture.md` (the map), `docs/concepts.md` (Graphs; integrity list; wording fixes), `docs/manual.md` (keys and import wording).
+(e) **A failed import into a new database** is left as it is: the new database stays, with its empty first graph.

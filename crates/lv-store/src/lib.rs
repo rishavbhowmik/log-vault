@@ -27,7 +27,9 @@ pub enum Error {
     NoFolder,
     #[error("That name is already used")]
     NameTaken,
-    #[error("That name is not allowed")]
+    #[error("Enter a name")]
+    EmptyName,
+    #[error("Names can't hold [[ or ]], or start with [ or end with ]")]
     InvalidName,
     #[error("Journals can't be renamed")]
     JournalRename,
@@ -173,7 +175,7 @@ impl Db {
     /// Creates a new encrypted database with its first graph.
     ///
     /// # Errors
-    /// `Exists` (never overwrites), `NoFolder`, `InvalidName`, or a database error.
+    /// `Exists` (never overwrites), `NoFolder`, `EmptyName`, or a database error.
     pub fn create(path: &Path, password: &str, first_graph: &str) -> Result<Self> {
         let first_graph = trimmed_graph_name(first_graph)?;
         if path.exists() {
@@ -261,7 +263,7 @@ impl Db {
     }
 
     /// # Errors
-    /// `InvalidName` if empty, `NameTaken` if used.
+    /// `EmptyName` if empty, `NameTaken` if used.
     pub fn create_graph(&mut self, name: &str) -> Result<GraphInfo> {
         let name = graph_name(&self.conn, name, None)?;
         self.conn
@@ -275,7 +277,7 @@ impl Db {
     /// Gives a graph another name. Its pages are not touched.
     ///
     /// # Errors
-    /// `InvalidName` if empty, `NameTaken` if another graph has it, `NotFound` if no such graph.
+    /// `EmptyName` if empty, `NameTaken` if another graph has it, `NotFound` if no such graph.
     pub fn rename_graph(&mut self, id: Id, name: &str) -> Result<()> {
         let name = graph_name(&self.conn, name, Some(id))?;
         let changed = self.conn.execute(
@@ -470,11 +472,11 @@ impl Db {
 /// A graph's name as it is stored: without the spaces around it.
 ///
 /// # Errors
-/// `InvalidName` if nothing is left.
+/// `EmptyName` if nothing is left.
 fn trimmed_graph_name(name: &str) -> Result<&str> {
     let name = name.trim();
     if name.is_empty() {
-        return Err(Error::InvalidName);
+        return Err(Error::EmptyName);
     }
     Ok(name)
 }
@@ -484,7 +486,7 @@ fn trimmed_graph_name(name: &str) -> Result<&str> {
 /// is being renamed, which may keep its own name.
 ///
 /// # Errors
-/// `InvalidName` or `NameTaken`.
+/// `EmptyName` or `NameTaken`.
 fn graph_name<'a>(conn: &Connection, name: &'a str, except: Option<Id>) -> Result<&'a str> {
     let name = trimmed_graph_name(name)?;
     let taken: bool = conn.query_row(

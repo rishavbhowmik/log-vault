@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lv_core::{Block, is_journal_name, map_refs, parse, ref_spans, render};
+use lv_core::{Block, is_journal_name, is_valid_name, map_refs, parse, ref_spans, render};
 use lv_edn::Value;
 
 use crate::dates::journal_format;
@@ -125,13 +125,16 @@ impl Names {
     }
 }
 
-/// A page name log-vault can hold. May be empty.
+/// A page name log-vault can hold. May be empty. Line breaks become
+/// spaces. A name that is then allowed is kept as written; only one that
+/// is not has its `[` and `]` made round.
 fn storable(name: &str) -> String {
-    name.replace('[', "(")
-        .replace(']', ")")
-        .replace(['\n', '\r'], " ")
-        .trim()
-        .to_string()
+    let name = name.replace(['\n', '\r'], " ");
+    let name = name.trim();
+    if name.is_empty() || is_valid_name(name) {
+        return name.to_string();
+    }
+    name.replace('[', "(").replace(']', ")")
 }
 
 /// Names pages with an empty name `Untitled`, `Untitled (2)`, …, skipping
@@ -227,7 +230,7 @@ fn property_lines(of: &Value) -> Vec<String> {
             Value::Set(items) | Value::List(items) | Value::Vector(items) => items
                 .iter()
                 .map(|item| match item {
-                    Value::Str(name) => format!("[[{name}]]"),
+                    Value::Str(name) => format!("[[{}]]", storable(name)),
                     other => other.to_string(),
                 })
                 .collect::<Vec<_>>()
