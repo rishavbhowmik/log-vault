@@ -229,8 +229,17 @@ fn create_then_open_a_database() {
     assert!(!h.path.exists());
     assert!(h.screen().contains("✗ Passwords don't match"));
 
+    // Enter goes to the first field that is still empty, with no error.
+    // Only Enter in an empty field says what is missing.
     let mut h = Harness::start(h.path.clone());
-    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+    h.type_text("\n");
+    assert_eq!(h.form_error(), Some("Fill in every field"));
+    h.type_text(&format!("{PASSWORD}\n"));
+    assert_eq!(h.form_error(), None);
+    h.type_text(&format!("{PASSWORD}\n"));
+    assert_eq!(h.form_error(), None);
+    assert!(!h.path.exists());
+    h.type_text("Personal\n");
     assert_eq!(
         (h.editor().graph.name.as_str(), h.editor().page.as_str()),
         ("Personal", TODAY)
@@ -432,6 +441,125 @@ fn rename_and_merge_from_nav_mode() {
         h.editor().alert.as_deref(),
         Some("Journals can't be renamed")
     );
+}
+
+#[test]
+fn names_ignore_case_and_slashes_make_a_hierarchy() {
+    let mut h = Harness::in_editor();
+    h.type_text("- [[Rust]] [[rust/Book]] [[RUST/book/ch1]] [[rUST]]");
+    // A link in another case opens the page under its own name.
+    h.ctrl(']');
+    assert_eq!(h.editor().page, "Rust");
+    assert_eq!(
+        h.side(),
+        [TODAY, "Rust", "rust/Book", "RUST/book/ch1"],
+        "one page for Rust, in A to Z order whatever the case"
+    );
+
+    // The pages under it are listed as a tree, between its text and the
+    // linked references.
+    let screen = h.screen();
+    let at = |text: &str| {
+        screen
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}\n{screen}"))
+    };
+    assert!(at("Hierarchy") < at("   Book") && at("   Book") < at("     ch1"));
+    assert!(at("     ch1") < at("Linked references"));
+    assert_eq!(
+        h.editor().children,
+        [
+            (0, "rust/Book".to_string()),
+            (1, "RUST/book/ch1".to_string())
+        ]
+    );
+
+    // In NAV, down walks from the page's box through the list; Enter opens a row.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().child, Some(1));
+    assert!(h.screen().contains("▶   ch1"));
+    h.key(KeyCode::Down);
+    assert_eq!((h.editor().child, h.editor().cursor.section), (None, 1));
+    h.key(KeyCode::Up);
+    assert_eq!((h.editor().child, h.editor().cursor.section), (Some(1), 0));
+    // A click in the text leaves the hierarchy list: the row is no longer
+    // selected, and the view follows the cursor.
+    let screen = h.screen();
+    let row = screen
+        .lines()
+        .position(|l| l.contains("Hierarchy"))
+        .unwrap()
+        - 2;
+    h.click(20, u16::try_from(row).unwrap());
+    assert_eq!(h.editor().child, None);
+    assert!(matches!(h.editor().mode, Mode::Edit));
+    assert!(!h.screen().contains("▶   ch1"));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Up);
+    h.key(KeyCode::Up);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().child, Some(1));
+
+    h.key(KeyCode::Enter);
+    assert_eq!(h.editor().page, "RUST/book/ch1");
+    assert!(h.screen().contains("RUST / book / ch1"));
+
+    // `u` goes up.
+    h.key(KeyCode::Char('u'));
+    assert_eq!(h.editor().page, "rust/Book");
+    // A click on a part of the title opens that parent.
+    let screen = h.screen();
+    let (row, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("rust / Book"))
+        .unwrap();
+    let column = line[..line.find("rust / Book").unwrap()].chars().count();
+    h.click(u16::try_from(column).unwrap(), u16::try_from(row).unwrap());
+    assert_eq!(h.editor().page, "Rust");
+    h.key(KeyCode::Char('u'));
+    assert_eq!(
+        h.editor().alert.as_deref(),
+        Some("This page is not under another")
+    );
+
+    // A rename takes the pages under it along, and every link to them.
+    h.key(KeyCode::Char('r'));
+    h.type_text("\x08\x08\x08\x08Go\n");
+    assert_eq!(h.editor().page, "Go");
+    assert_eq!(h.editor().alert.as_deref(), Some("Renamed 3 pages"));
+    assert_eq!(h.side(), [TODAY, "Go", "Go/Book", "Go/book/ch1"]);
+    assert_eq!(
+        h.sections()[1],
+        "- [[Go]] [[Go/Book]] [[Go/book/ch1]] [[Go]]"
+    );
+
+    // When only a page under it is taken, the question says so: nothing is
+    // merged into a page but the one with its new name.
+    h.open(TODAY);
+    h.type_text("\n[[Q/Book]]");
+    h.open("Go");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('r'));
+    h.type_text("\x08\x08Q\n");
+    assert!(matches!(
+        h.editor().popup,
+        Some(Popup::Merge { alone: false, .. })
+    ));
+    let screen = h.screen();
+    assert!(screen.contains("\"Q/Book\" already exists."), "{screen}");
+    assert!(screen.contains("Merge each into the page with its name?"));
+    h.key(KeyCode::Char('n'));
+    assert_eq!(h.editor().page, "Go");
+
+    // A rename that only changes the case is a rename, not a merge.
+    h.key(KeyCode::Char('r'));
+    h.type_text("\x08\x08go\n");
+    assert!(h.editor().popup.is_none());
+    assert_eq!(h.side(), [TODAY, "go", "go/Book", "go/book/ch1", "Q/Book"]);
 }
 
 #[test]

@@ -395,26 +395,33 @@ fn page_area(
                 let edge = box_edge('└', '┘', "", usize::from(area.width));
                 put(frame, area, area.x, y, Span::styled(edge, border(section)));
             }
-            DocLine::Title => {
+            // The lines between the boxes.
+            DocLine::Hierarchy | DocLine::Child(_) | DocLine::Title | DocLine::Empty => {
+                let room = usize::from(area.width.saturating_sub(2));
                 let bold = Style::new().add_modifier(Modifier::BOLD);
-                put(
-                    frame,
-                    area,
-                    area.x + 1,
-                    y,
-                    Span::styled("Linked references", bold),
-                );
+                let shown = match line {
+                    DocLine::Hierarchy => Span::styled("Hierarchy", bold),
+                    DocLine::Child(row) => child_row(editor, row, room, accent, dim),
+                    DocLine::Title => Span::styled("Linked references", bold),
+                    _ => Span::styled("(none)", Style::new().fg(dim)),
+                };
+                put(frame, area, area.x + 1, y, shown);
             }
-            DocLine::Empty => put(
-                frame,
-                area,
-                area.x + 1,
-                y,
-                Span::styled("(none)", Style::new().fg(dim)),
-            ),
         }
     }
     cursor.filter(|at| at.x < area.right().saturating_sub(1))
+}
+
+/// A row of the hierarchy list: only the last part of the name, indented
+/// by its depth. The rows above say what it is under.
+fn child_row(editor: &Editor, row: usize, room: usize, accent: Color, dim: Color) -> Span<'static> {
+    let (depth, name) = &editor.children[row];
+    let selected = editor.child == Some(row);
+    let part = name.rsplit('/').next().unwrap_or(name);
+    let mark = if selected { "▶ " } else { "  " };
+    let text = format!("{mark}{}{part}", "  ".repeat(*depth));
+    let style = Style::new().fg(if selected { accent } else { dim });
+    Span::styled(cut(&text, room), style)
 }
 
 fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
@@ -424,7 +431,7 @@ fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
             app.config.undo.label().replace("Ctrl-", "^")
         ),
         Mode::Nav(_) => format!(
-            "NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · {} search · r rename · g graphs · o options",
+            "NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · {} search · r rename · u parent · g graphs · o options",
             app.config.search
         ),
         Mode::Graphs { .. } => "GRAPHS · ↑↓ select · Enter open · r rename · Esc back".to_string(),
@@ -640,9 +647,19 @@ fn popup(popup: &Popup, frame: &mut Frame, accent: Color, error_color: Color) ->
             }
             Some(cursor)
         }
-        Popup::Merge { old, new } => {
-            put(frame, area, x, y, format!("\"{new}\" already exists."));
-            put(frame, area, x, y + 1, format!("Merge \"{old}\" into it?"));
+        Popup::Merge {
+            old,
+            question,
+            alone,
+            ..
+        } => {
+            put(frame, area, x, y, format!("{question}."));
+            let ask = if *alone {
+                format!("Merge \"{old}\" into it?")
+            } else {
+                "Merge each into the page with its name?".to_string()
+            };
+            put(frame, area, x, y + 1, ask);
             put(frame, area, x, y + 2, "y merge · n cancel");
             None
         }

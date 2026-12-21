@@ -8,7 +8,7 @@ How log-vault works and why it is built this way. This is the lasting reference.
 |---|---|
 | **Database** | One encrypted file, one password. Holds every graph. |
 | **Graph** | A named collection of pages, like a Logseq graph. Graphs never share pages or references. See *Graphs*. |
-| **Page** | A named document made of blocks. Names are case-sensitive: `[[Rust]]` and `[[rust]]` are two pages. |
+| **Page** | A named document made of blocks. Names ignore case: `[[Rust]]` and `[[rust]]` are one page. A `/` in a name puts the page under another. See *Names ignore case* and *Hierarchy*. |
 | **Journal** | A page whose name is a date, `YYYY-MM-DD`. One per day. Can't be renamed. |
 | **Block** | One entry of a page: a `- ` bullet, its extra lines, and its child blocks. |
 | **Reference** | `[[Page name]]` or `#name` inside a block. It links that block to the page. |
@@ -220,6 +220,17 @@ Block after:    - top x
 - `[[ ]]` inside `` `inline code` `` or inside a ```` ``` ```` fenced code block is not a reference. It is just text. A single `` ` `` with no second one on the line is not code.
 - `[[2026-12-01]]` references that day's journal, which creates it if needed. A reference can create a journal for a future date too.
 
+### Names ignore case
+`[[Rust]]`, `[[rust]]` and `#RUST` are one page, as in Logseq.
+
+- **The first spelling written is the page's name.** If `[[Rust]]` creates the page, it is *Rust*, and a later `[[rust]]` links to *Rust*.
+- **Your text keeps the case you typed.** `[[rust]]` is never changed into `[[Rust]]` while you write or save. Only a rename rewrites links (see *Rename and merge*).
+- **Opening a link shows the page's own name.** Following `[[rust]]` opens *Rust*; the title, the pages list and the way back all say *Rust*.
+- **How two names are compared:** by their *key*, the name in lower case. One function, `name_key` in `lv-core`, makes it, and nothing else lowercases a page name. Each character is folded by itself, so the key of `a/b` is the key of `a`, a `/`, and the key of `b`.
+- **Every script that has case is folded** (Latin, Greek, Cyrillic, …). Scripts without case, such as Devanagari or Bengali, have nothing to fold.
+- **Edges that stay two pages:** *Straße* and *STRASSE*; Turkish `I` and `ı`; a Greek word ending in `ς` and the same word in capitals; and a letter written two ways in Unicode (`é` as one character, or as `e` and an accent).
+- Graph names are not page names: *work* and *Work* are two graphs.
+
 ### Tags: `#name`
 `#Alice` is the same reference as `[[Alice]]`: it creates the page, is in the reference index, shows under linked references, opens with `Ctrl-]` or a click, and follows a rename. The rules for reading one:
 
@@ -318,12 +329,31 @@ How the app knows which block to write: when the page loads, the database worker
 
 ---
 
+## Hierarchy
+
+A `/` in a page name puts the page under another, as Logseq's namespaces do: *Projects/log-vault* is under *Projects*.
+
+- **A hierarchy name** has a `/`, and every part between the `/`s is not empty and has no white space at its ends: `a/b/c`. In any other name (`a / b`, `a//b`, `/a`, `a/`) the `/` is a plain character and the page is under nothing. `parent` in `lv-core` owns this rule.
+- **The parent** of `a/b/c` is `a/b`, whose parent is `a`. Case is ignored, as for every name: *Projects/X* is under *projects*.
+- **Parents are not stored for being parents.** A link to `a/b/c` creates the page `a/b/c` only. `a` and `a/b` are pages only if they have text or a link, like every page. The hierarchy needs no stored parents: it is read from the names.
+- **A page with pages under it shows a *Hierarchy* list,** after its own blocks and before the linked references: every page under it, as a tree, A→Z whatever the case. A part on the way that has no page of its own (`b`, when only `a/b/c` is stored) is a row too, and opens like any page: empty, with its own list.
+- **The list is read-only.** In NAV, `↑`/`↓` walk through it between the page's box and the linked references, and `Enter` opens the selected row. A click opens a row.
+- **A page under another shows the way up in its title:** `a / b / c`. A click on `a` or `b` opens that parent. In NAV, `u` opens the parent.
+- **The pages list stays flat.** It is sorted by key, so a parent's pages come soon after it.
+
+How the pages under one are found, with no table of their own: every key that starts with the parent's key and a `/` lies in one range of the name index, from `key/` up to (not including) `key0`, since `0` is the character right after `/`. One range read finds them, however many pages the graph has. `is_under` in `lv-core` then drops names that are in the range but not in the hierarchy (`a/ b`), so the rule stays in one place.
+
+---
+
 ## Rename and merge
 
 - Renaming *Alice* to *Alicia* rewrites every link to *Alice* (`[[Alice]]` to `[[Alicia]]`) everywhere in the graph. It finds those blocks through the reference index, so only blocks that really mention *Alice* are read and written.
 - **Each reference keeps the form it was written in:** `#Alice` becomes `#Alicia`. If the new name can't be a plain tag (it has a space, or ends in punctuation), the tag becomes `#[[Alicia Smith]]`.
-- Exact, case-sensitive matches only. References inside code are left alone.
-- **If *Alicia* already exists, the pages are merged** after you confirm: *Alice*'s blocks move to the end of *Alicia*, keeping their identity, all references point to *Alicia*, and *Alice* is deleted.
+- **Every link to the page is rewritten, whatever its case:** `[[alice]]` and `#ALICE` become the new name too. References inside code are left alone.
+- **A rename may change only the case** (*Rust* to *rust*). That is a rename, never a merge, and it rewrites the links like any other.
+- **The pages under it are renamed with it:** *a* to *z* also makes *a/b* into *z/b* and *a/b/c* into *z/b/c*, and rewrites every link to them. Only the start of each name changes; the rest stays as written. A parent with no page of its own can be renamed too: its pages move.
+- **Refused: a name its pages could not sit under.** Renaming *a* to `x/` would make *a/b* into `x//b`, which is under nothing (`Pages under it can't keep that name`). A page with nothing under it can take such a name.
+- **If *Alicia* already exists, the pages are merged** after you confirm: *Alice*'s blocks move to the end of *Alicia*, keeping their identity, all references point to *Alicia*, and *Alice* is deleted. *Alicia* keeps its spelling. When pages under it land on existing pages too, you are asked once for all of them (`"z/b" and 2 more already exist`), and each pair is merged.
 - All of it is one transaction: you never see half a rename.
 
 ---
@@ -411,12 +441,16 @@ log-vault keeps **everything in one SQLCipher file**. SQLCipher encrypts the who
 ### The tables
 ```
 graph      id, name (unique)
-page       id, graph, name, is_journal          name unique per graph
+page       id, graph, name, name_key, is_journal  name_key unique per graph
 block      id, page, parent, position, content
 block_ref  block, page                          the reference index
 meta       key, value                           "this is log-vault", schema version, last graph
 block_text the search index over block.content  (FTS5)
 ```
+
+`name` is the page's name as shown. `name_key` is the same name in lower case (see *Names ignore case*); it is what makes two spellings one page, and what the lists are sorted by. It is made in Rust, not in SQL: SQLite's own `lower()` and `NOCASE` know only English letters.
+
+The schema version is 2. There is no upgrade from another version: such a database is refused when it opens (`This database was made by an older log-vault…`) and is not changed.
 
 ### The search index
 `block_text` is an SQLite FTS5 table over the text of every block. It is what makes text search fast (see *Search*).
@@ -447,7 +481,7 @@ Ids count up and are never handed out again. A stale reference to a deleted bloc
 Without it, every linked-reference view, rename and page clean-up would re-read every block of the graph. With it, each is a lookup. The cost is keeping it exact, which the integrity check guards.
 
 ### What makes the lists fast
-`page` has a unique index on (graph, name). It serves every list query: the journal date range, the A→Z window of pages, and "how many pages come before this one". The app never loads all pages at once.
+`page` has a unique index on (graph, name_key). It serves every lookup of a page by name and every list query: the journal date range, the A→Z window of pages, "how many pages come before this one", and the pages under a page (see *Hierarchy*). The app never loads all pages at once.
 
 Current limit: a page's linked references are all loaded when the page opens. A page referenced from thousands of blocks loads them all.
 
@@ -460,8 +494,8 @@ Current limit: a page's linked references are all loaded when the page opens. A 
 3. No orphans: every block is in an existing page, its parent is in the same page, every reference points at an existing block and page, and nothing crosses graphs.
 4. Trees are sound: no cycles, and sibling positions are unique.
 5. Every write is one transaction. A crash leaves the old state or the new state, never half.
-6. Every stored page name is valid (see *References: how pages come to exist*), and the journal flag follows the name: set for a date name, and only for one.
-7. Every name a block references has a page.
+6. Every stored page name is valid (see *References: how pages come to exist*), its key is the key of that name, and the journal flag follows the name: set for a date name, and only for one.
+7. Every name a block references has a page, found by key.
 
 How this is checked:
 - An integrity check re-reads the whole graph from scratch and verifies rules 1–4, 6 and 7.
@@ -487,7 +521,7 @@ file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name +
 |---|---|---|
 | Journal `Dec 6th, 2026` (or any Logseq date format) | Journal `2026-12-06` | Journals here are always named by the date. |
 | `[[Dec 5th, 2026]]` | `[[2026-12-05]]` | References follow the page. |
-| Pages `Rust` and `rust`, `[[RUST]]` | One page, named as first written in the file; every reference rewritten to it | Logseq ignores case in names; log-vault doesn't. |
+| Pages `Rust` and `rust`, `[[RUST]]` | One page, named as first written in the file; every reference rewritten to it | Names ignore case in both. The rewrite makes the spelling the same everywhere. |
 | Pages `Notes` and `notes` | One page: the first one's blocks, then the second's | Same reason. |
 | A block's properties, exported as `{:owner #{"Rishav"} :year "2026"}` | Lines `owner:: [[Rishav]]` and `year:: 2026` at the end of the block | Logseq exports properties apart from the text. They are written back as text so nothing is lost. Values exported as a set were page references in Logseq, so they are here too. Logseq's own `id` and `collapsed` are left out. |
 | Page properties | A first block holding those lines | |
@@ -527,7 +561,7 @@ DB-graph exports (the newer, database-based Logseq) have another shape and are r
 `f` in NAV mode opens one screen for two searches in the open graph: page names and block text. How to use it: `docs/manual.md`, *Search*.
 
 ### What is searched, and how
-- **Page names** are matched without an index: there are far fewer names than blocks. A name matches if it contains every word you typed, anywhere in it and in any order, whatever the case (of English letters): `amazon orders` finds *Orders from amazon*. Order: the name itself, names that start with what you typed, names that hold it as typed, the rest; shorter first.
+- **Page names** are matched without an index: there are far fewer names than blocks. A name matches if it contains every word you typed, anywhere in it and in any order, whatever the case: `amazon orders` finds *Orders from amazon*. Order: the name itself, names that start with what you typed, names that hold it as typed, the rest; shorter first.
 - **Journals** have no words in their name, so their date is turned into words when searching: `2026-11-03` also answers to `november`, `nov`, `tuesday`, `3`, `3rd` and `2026-11`. Every word typed must fit one of these (a word fits if the date, month or weekday starts with it, or it is the day's number). Nothing is stored for this. Only journals with text are found.
 - **Block text** goes through the search index. Every word of 3 or more characters is looked up there; shorter words then narrow what was found, by plain comparison. A query with no word that long can't use the index, so it searches page names only.
 - What you type is never read as search syntax: each word is quoted before it reaches the index.
@@ -559,7 +593,7 @@ If there is one, the name so far is sent to the database worker (numbered, like 
 
 - `Enter` or `Tab` replaces what was typed of the link, from its `[[` or `#` to the cursor, with the whole link. This is one undo step.
 - A tag is written `#name` only if that reads back as the same name; otherwise `#[[name]]`.
-- `+ New page` keeps what you typed. A link written this way creates its page on save, as any typed link does.
+- `+ New page` keeps what you typed. A link written this way creates its page on save, as any typed link does, unless a page with that name in another case exists; then it links to that page.
 - Any key that is not typing or deleting (a cursor move, a click, `Esc`) closes the list.
 
 ## EDIT and NAV

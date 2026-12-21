@@ -2,7 +2,7 @@
 //! `#[[Multi word]]`. Also the page-name and journal-name rules.
 
 use chrono::NaiveDate;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// One link: `[[name]]`, `#name` or `#[[name]]`.
@@ -194,11 +194,13 @@ pub fn extract_refs(content: &str) -> BTreeSet<String> {
     ref_spans(content).into_iter().map(|s| s.name).collect()
 }
 
-/// Replaces every reference to `old` with one to `new`, in the form it was
-/// written in (see `map_refs`). `None` if nothing changed.
+/// Rewrites the references in `content` for a rename of the page `old` to
+/// `new`: every reference to the page, whatever its case, and to the pages
+/// under it (see `moved`). Each keeps the form it was written in (see
+/// `map_refs`). `None` if nothing changed.
 #[must_use]
 pub fn rewrite_refs(content: &str, old: &str, new: &str) -> Option<String> {
-    map_refs(content, |name| (name == old).then(|| new.to_string()))
+    map_refs(content, |name| moved(name, old, new))
 }
 
 /// Replaces each reference for which `rename` gives a new name. The link
@@ -262,6 +264,78 @@ pub fn is_valid_name(name: &str) -> bool {
         && !name.contains("]]")
         && !name.starts_with('[')
         && !name.ends_with(']')
+}
+
+/// The key of a page name. Two names with the same key are the same page.
+/// It is the name in lower case, in every script that has case. Each
+/// character is folded by itself, so the key of `a/b` is the key of `a`,
+/// a `/`, and the key of `b`.
+#[must_use]
+pub fn name_key(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// The parent of a hierarchy name: `a/b` for `a/b/c`. A hierarchy name has
+/// a `/` in it, and every part between the `/`s is not empty and has no
+/// white space at its ends. `None` for any other name: there `/` is a plain
+/// character.
+#[must_use]
+pub fn parent(name: &str) -> Option<&str> {
+    let (parent, _) = name.rsplit_once('/')?;
+    name.split('/')
+        .all(|part| !part.is_empty() && part == part.trim())
+        .then_some(parent)
+}
+
+/// Whether the page `name` is under the page `ancestor` in the hierarchy,
+/// at any depth. Case is ignored, as for every page name.
+#[must_use]
+pub fn is_under(name: &str, ancestor: &str) -> bool {
+    let key = name_key(ancestor);
+    std::iter::successors(parent(name), |name| parent(name)).any(|name| name_key(name) == key)
+}
+
+/// The name that `name` gets when the page `old` is renamed to `new`: `new`
+/// for the page itself, and for a page under it `new` followed by the rest
+/// of its own name, as written. `None` if `name` is neither.
+#[must_use]
+pub fn moved(name: &str, old: &str, new: &str) -> Option<String> {
+    if name_key(name) == name_key(old) {
+        return Some(new.to_string());
+    }
+    if !is_under(name, old) {
+        return None;
+    }
+    // The rest starts at the `/` after as many parts as `old` has.
+    let (rest, _) = name.match_indices('/').nth(old.matches('/').count())?;
+    Some(format!("{new}{}", &name[rest..]))
+}
+
+/// The rows of a hierarchy list: every page of `children` that is under
+/// `under`, and every part on the way to one that has no page of its own.
+/// Parents come before their children, and siblings are A→Z whatever the
+/// case. Each row is how deep it is (0 right under `under`) and its full name.
+#[must_use]
+pub fn tree(under: &str, children: &[String]) -> Vec<(usize, String)> {
+    let base = under.matches('/').count() + 1;
+    // By the parts of the key, so a page sorts right before the pages under it.
+    let mut rows: BTreeMap<Vec<String>, String> = BTreeMap::new();
+    for child in children.iter().filter(|child| is_under(child, under)) {
+        let ends = child.match_indices('/').map(|(at, _)| at);
+        for end in ends.chain([child.len()]).skip(base) {
+            let name = &child[..end];
+            let parts = name_key(name).split('/').map(str::to_string).collect();
+            if end == child.len() {
+                // A page's own spelling wins over one met on the way to another.
+                rows.insert(parts, name.to_string());
+            } else {
+                rows.entry(parts).or_insert_with(|| name.to_string());
+            }
+        }
+    }
+    rows.into_iter()
+        .map(|(parts, name)| (parts.len() - base - 1, name))
+        .collect()
 }
 
 /// The day a journal page is for. Journal pages are named by a real date,
@@ -407,10 +481,15 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_only_exact_matches() {
+    fn rewrites_only_links_to_that_page() {
         assert_eq!(
-            rewrite_refs("[[Rust]] [[rust]] `[[Rust]]` [[ Rust ]]", "Rust", "Go").as_deref(),
-            Some("[[Go]] [[rust]] `[[Rust]]` [[Go]]")
+            rewrite_refs("[[Rust]] [[rusty]] `[[Rust]]` [[ Rust ]]", "Rust", "Go").as_deref(),
+            Some("[[Go]] [[rusty]] `[[Rust]]` [[Go]]")
+        );
+        // Whatever the case of the link, also for a rename that only changes case.
+        assert_eq!(
+            rewrite_refs("[[rust]] #RUST [[Rust]]", "Rust", "rust").as_deref(),
+            Some("[[rust]] #rust [[rust]]")
         );
         assert_eq!(rewrite_refs("no refs", "Rust", "Go"), None);
     }
@@ -428,15 +507,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn names_ignore_case() {
+        assert_eq!(name_key("Rust"), name_key("rUST"));
+        assert_eq!(name_key("ΑΘΗΝΑ"), name_key("αθηνα"));
+        assert_eq!(name_key("МОСКВА"), name_key("москва"));
+        // No case to fold.
+        assert_eq!(name_key("हिन्दी"), "हिन्दी");
+        assert_ne!(name_key("Rust"), name_key("Rusty"));
+    }
+
+    #[test]
+    fn hierarchy_is_read_from_the_name() {
+        assert_eq!(parent("a/b/c"), Some("a/b"));
+        assert_eq!(parent("a/b"), Some("a"));
+        for plain in ["a", "a / b", "a//b", "/a", "a/", "a/ b/c", ""] {
+            assert_eq!(parent(plain), None, "{plain}");
+        }
+        assert!(is_under("Projects/X/y", "projects") && is_under("a/b/c", "A/B"));
+        assert!(!is_under("ab", "a") && !is_under("a", "a") && !is_under("a b/c", "a"));
+        assert!(!is_under("a/ b", "a"));
+    }
+
+    #[test]
+    fn a_rename_takes_the_pages_under_it_along() {
+        assert_eq!(moved("A", "a", "z").as_deref(), Some("z"));
+        assert_eq!(moved("a/B/c", "A", "z").as_deref(), Some("z/B/c"));
+        assert_eq!(moved("a/b/c", "a/b", "x").as_deref(), Some("x/c"));
+        assert_eq!(moved("a/b", "a", "a/b").as_deref(), Some("a/b/b"));
+        assert_eq!(moved("ab", "a", "z"), None);
+        assert_eq!(moved("a", "a/b", "z"), None);
+        assert_eq!(
+            rewrite_refs("[[a]] [[A/b]] #a/c [[ab]]", "a", "x y").as_deref(),
+            Some("[[x y]] [[x y/b]] #[[x y/c]] [[ab]]")
+        );
+    }
+
+    #[test]
+    fn a_hierarchy_list_is_a_tree() {
+        let children = ["a/b c", "A/b/c", "a/b", "a/d/e/f", "ab", "x/y"].map(String::from);
+        let rows = tree("a", &children);
+        let rows: Vec<(usize, &str)> = rows
+            .iter()
+            .map(|(depth, name)| (*depth, name.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (0, "a/b"),
+                (1, "A/b/c"),
+                (0, "a/b c"),
+                // No page of its own, and neither has `a/d/e`.
+                (0, "a/d"),
+                (1, "a/d/e"),
+                (2, "a/d/e/f"),
+            ]
+        );
+        assert_eq!(
+            tree("a/d", &children),
+            [(0, "a/d/e".to_string()), (1, "a/d/e/f".to_string())]
+        );
+    }
+
     proptest! {
-        /// Rename must retarget exactly the references to `old`, nothing else.
+        /// Rename must retarget exactly the references to `old` and to the
+        /// pages under it, nothing else.
         #[test]
-        fn rewrite_agrees_with_extract(content in "(\\[\\[[ab\\] ]{0,3}\\]\\]|#a|#|,|\\.| |`|\\[|\\]|x|\n|```){0,12}") {
+        fn rewrite_agrees_with_extract(content in "(\\[\\[[abA/\\] ]{0,4}\\]\\]|#a|#A/b|#|,|\\.| |`|\\[|\\]|x|\n|```){0,12}") {
             let before = extract_refs(&content);
             let after = extract_refs(&rewrite_refs(&content, "a", "z").unwrap_or(content.clone()));
             let expected: BTreeSet<String> =
-                before.iter().map(|n| if n == "a" { "z".to_string() } else { n.clone() }).collect();
+                before.iter().map(|n| moved(n, "a", "z").unwrap_or(n.clone())).collect();
             prop_assert_eq!(after, expected);
+        }
+
+        /// A page under `old` is under `new` after the rename, with the same
+        /// number of parts below it. Its key starts with the key of `new`.
+        #[test]
+        fn moved_pages_stay_under(name in "[abA/ ]{0,8}", old in "[abA/]{1,4}") {
+            let Some(to) = moved(&name, &old, "New") else { return Ok(()); };
+            if name_key(&name) == name_key(&old) {
+                prop_assert_eq!(to, "New");
+            } else {
+                prop_assert!(is_under(&to, "New"), "{}", to);
+                let prefix = format!("{}/", name_key(&old));
+                prop_assert!(name_key(&name).starts_with(&prefix));
+                prop_assert_eq!(
+                    name.matches('/').count() - old.matches('/').count(),
+                    to.matches('/').count()
+                );
+            }
         }
 
         /// Every name found is a valid page name, and every valid page name

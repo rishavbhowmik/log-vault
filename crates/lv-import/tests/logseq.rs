@@ -240,7 +240,7 @@ proptest! {
         let mut names = std::collections::HashSet::new();
         for page in &imported.pages {
             prop_assert!(is_valid_name(&page.name), "{:?}", page.name);
-            prop_assert!(names.insert(page.name.to_lowercase()), "{:?} twice", page.name);
+            prop_assert!(names.insert(lv_core::name_key(&page.name)), "{:?} twice", page.name);
             prop_assert_eq!(&parse(&render(&page.blocks)), &page.blocks);
         }
     }

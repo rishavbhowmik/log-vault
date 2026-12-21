@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
-use lv_core::{LinkForm, is_journal_name, is_valid_name, journal_date, ref_spans, typed_link};
+use lv_core::{
+    LinkForm, is_journal_name, is_valid_name, journal_date, name_key, parent, ref_spans, tree,
+    typed_link,
+};
 use lv_store::{Error, GraphInfo, Id};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -69,6 +72,10 @@ pub enum Popup {
     Merge {
         old: String,
         new: String,
+        /// Which pages already exist, in the store's words.
+        question: String,
+        /// The only page that exists is the one the rename lands on.
+        alone: bool,
     },
 }
 
@@ -129,6 +136,10 @@ pub enum DocLine {
     /// More of a long title, when titles wrap.
     TitleRest(usize, Range<usize>),
     Bottom(usize),
+    /// The "Hierarchy" title.
+    Hierarchy,
+    /// Row number this of the hierarchy list: a page under the open one.
+    Child(usize),
     /// The "Linked references" title.
     Title,
     /// "(none)".
@@ -174,6 +185,13 @@ pub struct Editor {
     pub today: String,
     /// Name of the open page.
     pub page: String,
+    /// The open page's name as its box shows it: `a / b / c` in a hierarchy.
+    title: String,
+    /// The hierarchy list: the pages under the open one, each with how deep
+    /// it is and its full name. Read-only.
+    pub children: Vec<(usize, String)>,
+    /// The row of the hierarchy list that is selected, when moving around.
+    pub child: Option<usize>,
     /// `sections[0]` is the page's own blocks; the rest are linked references.
     pub sections: Vec<Section>,
     /// The block being edited and the position in its text.
@@ -237,6 +255,9 @@ impl Editor {
             lists: session.lists,
             today,
             page: String::new(),
+            title: String::new(),
+            children: Vec::new(),
+            child: None,
             sections: Vec::new(),
             cursor: Place::default(),
             anchor: None,
@@ -335,6 +356,13 @@ impl Editor {
             self.recent.insert(0, left);
             self.recent.truncate(MAX_NAMES);
         }
+        self.title = if parent(&self.page).is_some() {
+            crumbs(&self.page)
+        } else {
+            self.page.clone()
+        };
+        self.children = tree(&self.page, &page.children);
+        self.child = None;
         self.sections = vec![Section::new(SectionKind::Own, &page.own)];
         self.sections.extend(page.linked.into_iter().map(|l| {
             Section::new(
@@ -470,7 +498,7 @@ impl Editor {
     #[must_use]
     pub fn section_title(&self, section: usize) -> &str {
         match &self.sections[section].kind {
-            SectionKind::Own => &self.page,
+            SectionKind::Own => &self.title,
             SectionKind::Linked { source, .. } => source,
         }
     }
@@ -549,6 +577,10 @@ impl Editor {
                 }));
             }
             doc.push(DocLine::Bottom(section));
+            if section == 0 && !self.children.is_empty() {
+                doc.push(DocLine::Hierarchy);
+                doc.extend((0..self.children.len()).map(DocLine::Child));
+            }
         }
         if self.sections.len() == 1 {
             doc.extend([DocLine::Title, DocLine::Empty]);
@@ -686,7 +718,7 @@ impl Editor {
 
     /// Opens another page: saves, then asks the backend. Input waits for the reply.
     fn go(&mut self, name: String, remember: bool, fx: &mut Vec<Effect>) {
-        if name == self.page {
+        if name_key(&name) == name_key(&self.page) {
             return;
         }
         self.flush(fx);
@@ -710,15 +742,25 @@ impl Editor {
     /// Moves `steps` rows up or down in the column that has the focus.
     fn step(&mut self, column: Column, down: bool, steps: usize, fx: &mut Vec<Effect>) {
         match column {
-            // From box to box.
+            // From box to box. The hierarchy list is between the page's own
+            // box and the linked references, and is walked row by row.
             Column::Editor => {
-                let to = if down {
-                    self.cursor.section + 1
-                } else {
-                    self.cursor.section.wrapping_sub(1)
-                };
-                if to < self.sections.len() {
-                    self.focus_section(to, fx);
+                let last = self.children.len().checked_sub(1);
+                match (self.child, self.cursor.section, down) {
+                    (Some(row), _, true) if Some(row) < last => self.child = Some(row + 1),
+                    (Some(row), _, false) if row > 0 => self.child = Some(row - 1),
+                    (Some(_), _, false) => self.child = None,
+                    (None, 0, true) if last.is_some() => self.child = Some(0),
+                    (None, 1, false) if last.is_some() => {
+                        self.focus_section(0, fx);
+                        self.child = last;
+                    }
+                    (_, section, true) if section + 1 < self.sections.len() => {
+                        self.child = None;
+                        self.focus_section(section + 1, fx);
+                    }
+                    (None, section, false) if section > 0 => self.focus_section(section - 1, fx),
+                    _ => {}
                 }
             }
             // From day to day, written or not: this is also how a journal is
@@ -766,6 +808,10 @@ impl Editor {
                 Mode::Nav(column) => self.nav_key(column, key, size, fx),
                 Mode::Graphs { .. } => self.graphs_key(key, fx),
             }
+        }
+        // The hierarchy list has a selected row only while moving around in the page.
+        if !matches!(self.mode, Mode::Nav(Column::Editor)) {
+            self.child = None;
         }
         self.keep_cursor_visible(size);
         self.sync_view(size, fx);
@@ -880,7 +926,7 @@ impl Editor {
             Action::Jump { page, content } => {
                 let query = self.search.take().map(|s| s.query().to_string());
                 self.jump = Some((content, query.unwrap_or_default()));
-                if page == self.page {
+                if name_key(&page) == name_key(&self.page) {
                     self.land();
                 } else {
                     self.go(page, true, fx);
@@ -1244,7 +1290,17 @@ impl Editor {
                 let rows = self.list_rows(size).max(1);
                 self.step(column, down, rows, fx);
             }
+            KeyCode::Enter if self.child.is_some() => {
+                let row = self.child.and_then(|row| self.children.get(row));
+                if let Some((_, name)) = row.cloned() {
+                    self.go(name, true, fx);
+                }
+            }
             KeyCode::Esc | KeyCode::Enter => self.mode = Mode::Edit,
+            KeyCode::Char('u') => match parent(&self.page) {
+                Some(up) => self.go(up.to_string(), true, fx),
+                None => self.set_alert("This page is not under another".into()),
+            },
             KeyCode::Char('g') => {
                 let selected = self
                     .graphs
@@ -1259,7 +1315,7 @@ impl Editor {
                 self.journals_top = 0;
             }
             KeyCode::Char('r') if is_journal_name(&self.page) => {
-                self.set_alert("Journals can't be renamed".into());
+                self.set_alert(Error::JournalRename.to_string());
             }
             KeyCode::Char('r') => {
                 self.popup = Some(Popup::Rename {
@@ -1384,7 +1440,7 @@ impl Editor {
                 *error = None;
                 input.key(key);
             }
-            (Some(Popup::Merge { old, new }), KeyCode::Char('y')) => {
+            (Some(Popup::Merge { old, new, .. }), KeyCode::Char('y')) => {
                 fx.push(Effect::Rename {
                     old: old.clone(),
                     new: new.clone(),
@@ -1405,6 +1461,8 @@ impl Editor {
         }
         if matches!(mouse.kind, MouseEventKind::Down(_)) {
             self.suggest = None;
+            // A click leaves the hierarchy list, wherever it lands.
+            self.child = None;
         }
         let regions = self.regions(size);
         let at = ratatui::layout::Position::new(mouse.column, mouse.row);
@@ -1467,36 +1525,62 @@ impl Editor {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if in_page => {
-                let width = regions.page.width;
-                let clicked = self.top + usize::from(mouse.row - regions.page.y);
-                let Some(DocLine::Text {
-                    section, row, line, ..
-                }) = self.doc(width).into_iter().nth(clicked)
-                else {
-                    return;
-                };
-                let focused = (section, row) == (self.cursor.section, self.cursor.row);
-                let lines = self.lines(section, row, focused, width);
-                let block = &self.sections[section].rows[row];
-                let (indent, _) = Self::text_room(width, block.depth);
-                let scrolled = if focused { self.hscroll } else { 0 };
-                let x = usize::from(mouse.column - regions.page.x)
-                    .saturating_sub(usize::from(TEXT_INDENT) + indent + MARKER)
-                    + scrolled;
-                let at = position_at(&block.text, &lines, line, x);
-                if let Some(name) = reference_at(&block.text, at) {
-                    self.go(name, true, fx);
-                    return;
-                }
-                self.settle();
-                self.focus_section(section, fx);
-                self.cursor = Place { section, row, at };
-                (self.anchor, self.goal) = (None, None);
-                self.mode = Mode::Edit;
-                self.keep_cursor_visible(size);
+                self.click_page(mouse, regions.page, size, fx);
             }
             _ => {}
         }
+    }
+
+    /// A click in the page area: on a link, a row of the hierarchy list or a
+    /// part of the title it opens that page; elsewhere in the text it puts
+    /// the cursor there.
+    fn click_page(
+        &mut self,
+        mouse: MouseEvent,
+        page: Rect,
+        size: (u16, u16),
+        fx: &mut Vec<Effect>,
+    ) {
+        let width = page.width;
+        let clicked = self.top + usize::from(mouse.row - page.y);
+        let column = usize::from(mouse.column - page.x);
+        let (section, row, line) = match self.doc(width).into_iter().nth(clicked) {
+            Some(DocLine::Text {
+                section, row, line, ..
+            }) => (section, row, line),
+            Some(DocLine::Child(row)) => {
+                if let Some((_, name)) = self.children.get(row).cloned() {
+                    self.go(name, true, fx);
+                }
+                return;
+            }
+            // The open page's title: a part of it opens that parent.
+            Some(DocLine::Top(0, part) | DocLine::TitleRest(0, part)) => {
+                let at = part.start + byte_at(&self.title[part], column.saturating_sub(2));
+                if let Some(name) = crumb_at(&self.page, at) {
+                    self.go(name, true, fx);
+                }
+                return;
+            }
+            _ => return,
+        };
+        let focused = (section, row) == (self.cursor.section, self.cursor.row);
+        let lines = self.lines(section, row, focused, width);
+        let block = &self.sections[section].rows[row];
+        let (indent, _) = Self::text_room(width, block.depth);
+        let scrolled = if focused { self.hscroll } else { 0 };
+        let x = column.saturating_sub(usize::from(TEXT_INDENT) + indent + MARKER) + scrolled;
+        let at = position_at(&block.text, &lines, line, x);
+        if let Some(name) = reference_at(&block.text, at) {
+            self.go(name, true, fx);
+            return;
+        }
+        self.settle();
+        self.focus_section(section, fx);
+        self.cursor = Place { section, row, at };
+        (self.anchor, self.goal) = (None, None);
+        self.mode = Mode::Edit;
+        self.keep_cursor_visible(size);
     }
 
     // ---- Scrolling -----------------------------------------------------
@@ -1510,9 +1594,18 @@ impl Editor {
         // A hidden page area (full screen on a list) keeps its scroll position.
         if regions.page.width > 0 {
             let doc = self.doc(regions.page.width);
-            let shown = doc.iter().position(|l| {
-                matches!(l, DocLine::Text { section: s, row: r, line: n, .. }
-                    if (*s, *r, *n) == (section, row, line))
+            let shown = doc.iter().position(|l| match (l, self.child) {
+                (DocLine::Child(row), Some(child)) => *row == child,
+                (
+                    DocLine::Text {
+                        section: s,
+                        row: r,
+                        line: n,
+                        ..
+                    },
+                    None,
+                ) => (*s, *r, *n) == (section, row, line),
+                _ => false,
             });
             let rows = usize::from(regions.page.height);
             // No empty rows below the page while part of it is scrolled away.
@@ -1584,6 +1677,7 @@ impl Editor {
                 page,
                 lists,
                 removed,
+                notice,
             } => {
                 self.lists = lists;
                 self.set_page(page);
@@ -1591,6 +1685,9 @@ impl Editor {
                 self.land();
                 if let Some(page) = removed.filter(|p| !p.is_journal) {
                     self.set_alert(removed_alert(&page.name));
+                }
+                if let Some(notice) = notice {
+                    self.set_alert(notice);
                 }
             }
             Reply::Saved {
@@ -1607,9 +1704,19 @@ impl Editor {
                     }
                 }
             }
-            Reply::NeedsMerge { old, new } => {
+            Reply::NeedsMerge {
+                old,
+                new,
+                question,
+                alone,
+            } => {
                 self.stayed();
-                self.popup = Some(Popup::Merge { old, new });
+                self.popup = Some(Popup::Merge {
+                    old,
+                    new,
+                    question,
+                    alone,
+                });
             }
             Reply::Session(Err(message)) | Reply::Error(message) => {
                 self.jump = None;
@@ -1637,6 +1744,39 @@ impl Editor {
 
 fn removed_alert(name: &str) -> String {
     format!("Removed page \"{name}\": no content, no references")
+}
+
+/// Between the parts of a hierarchy name in a page's title.
+const CRUMB: &str = " / ";
+
+/// A hierarchy name as a title shows it: `a / b / c`.
+fn crumbs(name: &str) -> String {
+    name.replace('/', CRUMB)
+}
+
+/// The parent that the part at byte `at` of a title names: `a/b` for a
+/// click on `b` in `a / b / c`. `None` on the last part (the page itself),
+/// between parts, and for a page that is not in a hierarchy.
+fn crumb_at(page: &str, at: usize) -> Option<String> {
+    // Each parent is the start of the name. Its own part begins after its parent.
+    std::iter::successors(parent(page), |name| parent(name))
+        .find(|name| {
+            let part = parent(name).map_or(0, |above| above.len() + 1);
+            (crumbs(&name[..part]).len()..crumbs(name).len()).contains(&at)
+        })
+        .map(str::to_string)
+}
+
+/// The byte of `text` that is at screen column `column`.
+fn byte_at(text: &str, column: usize) -> usize {
+    let mut seen = 0;
+    for (at, c) in text.char_indices() {
+        seen += width(c.encode_utf8(&mut [0; 4]));
+        if seen > column {
+            return at;
+        }
+    }
+    text.len()
 }
 
 /// Adjusts `start` so that `target` is inside a window of `len`.

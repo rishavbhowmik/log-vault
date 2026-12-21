@@ -83,13 +83,16 @@ impl DbForm {
         self.fields[field].1.text()
     }
 
-    /// Checks the form. On success returns the effect to run.
+    /// Enter: goes to the first field that is still empty, or checks the
+    /// form when there is none. On success returns the effect to run.
     fn submit(&mut self) -> Option<Effect> {
-        let problem = if self
-            .fields
-            .iter()
-            .any(|(_, input)| input.text().trim().is_empty())
-        {
+        let empty = |(_, input): &(&str, LineInput)| input.text().trim().is_empty();
+        let problem = if let Some(next) = self.fields.iter().position(empty) {
+            // Enter in an empty field has nowhere better to go: say why.
+            if next != self.focus {
+                (self.focus, self.error) = (next, None);
+                return None;
+            }
             Some("Fill in every field")
         } else if self.create && self.text(0).chars().count() < MIN_PASSWORD_CHARS {
             Some("Password must be at least 8 characters")

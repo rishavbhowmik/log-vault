@@ -326,20 +326,21 @@ fn rename_and_merge() {
     let g = t.graph;
     t.save(
         "2026-12-01",
-        "- [[Alice]] and [[alice]]\n- no reference here",
+        "- [[Alice]] and [[alice]] and [[Bob]]\n- no reference here",
     );
     t.save(
         "2026-12-06",
-        "- `[[Alice]]` in code\n- real [[Alice]] #Alice",
+        "- `[[Alice]]` in code\n- real [[ALICE]] #Alice",
     );
     t.save("Alice", "- own line");
 
-    // Only blocks in the index for Alice are written. Case-sensitive. Code untouched.
+    // Only blocks in the index for Alice are written. Every link to the
+    // page is rewritten, whatever its case. Code untouched.
     let out = t.db.rename_page(g, "Alice", "Alicia", false, None).unwrap();
-    assert_eq!(out.updated, 2);
+    assert_eq!((out.updated, out.renamed), (2, 1));
     assert_eq!(
         t.text("2026-12-01"),
-        "- [[Alicia]] and [[alice]]\n- no reference here"
+        "- [[Alicia]] and [[Alicia]] and [[Bob]]\n- no reference here"
     );
     assert_eq!(
         t.text("2026-12-06"),
@@ -348,7 +349,7 @@ fn rename_and_merge() {
     assert_eq!(t.text("Alicia"), "- own line");
     assert_eq!(
         t.page_names(),
-        ["2026-12-01", "2026-12-06", "Alicia", "alice"]
+        ["2026-12-01", "2026-12-06", "Alicia", "Bob"]
     );
 
     // Refused: journals, date names, bad names, missing pages, existing names without merge.
@@ -368,22 +369,143 @@ fn rename_and_merge() {
         t.db.rename_page(g, "Ghost", "X", false, None),
         Err(Error::NotFound)
     ));
-    assert!(matches!(
-        t.db.rename_page(g, "Alicia", "alice", false, None),
-        Err(Error::MergeNeeded(_))
-    ));
+    // A taken name is taken in any case, and the error names the page as stored.
+    let taken = t.db.rename_page(g, "Alicia", "BOB", false, None);
+    assert_eq!(taken.unwrap_err().to_string(), "\"Bob\" already exists");
 
-    // Merge: blocks keep their ids, move after the target's blocks; the old page is gone.
-    t.save("alice", "- lower own");
+    // Merge: blocks keep their ids, move after the target's blocks; the old
+    // page is gone, and the target keeps its name.
+    t.save("Bob", "- bob's own");
     let moved = t.ids("Alicia");
-    t.db.rename_page(g, "Alicia", "alice", true, None).unwrap();
-    assert_eq!(t.text("alice"), "- lower own\n- own line");
-    assert_eq!(t.ids("alice")[1..], moved);
+    t.db.rename_page(g, "Alicia", "BOB", true, None).unwrap();
+    assert_eq!(t.text("Bob"), "- bob's own\n- own line");
+    assert_eq!(t.ids("Bob")[1..], moved);
     assert_eq!(
         t.text("2026-12-01"),
-        "- [[alice]] and [[alice]]\n- no reference here"
+        "- [[BOB]] and [[BOB]] and [[Bob]]\n- no reference here"
     );
-    assert_eq!(t.page_names(), ["2026-12-01", "2026-12-06", "alice"]);
+    assert_eq!(t.page_names(), ["2026-12-01", "2026-12-06", "Bob"]);
+}
+
+#[test]
+fn names_ignore_case() {
+    let mut t = TempDb::new();
+    let g = t.graph;
+    // The first spelling written is the page's name. One page, one index row.
+    let out = t.save(
+        "2026-12-06",
+        "- [[Rust]] and [[rust]] and #RUST\n- [[Ωmega]] [[ωMEGA]]",
+    );
+    assert_eq!(out.created, ["Rust", "Ωmega"]);
+    assert_eq!(t.page_names(), ["2026-12-06", "Rust", "Ωmega"]);
+    let view = t.db.load_page(g, "rUSt").unwrap();
+    assert_eq!((view.name.as_str(), view.linked.len()), ("Rust", 1));
+    // Saving under another case writes the same page, and keeps its name.
+    t.save("RUST", "- a language");
+    assert_eq!(t.text("rust"), "- a language");
+    assert_eq!(t.page_names(), ["2026-12-06", "Rust", "Ωmega"]);
+
+    // The list is A→Z whatever the case, and so is a position in it.
+    t.save("apple", "- x");
+    t.save("Banana", "- x");
+    t.save("cherry", "- x");
+    assert_eq!(
+        t.db.page_names(g, 0, 9).unwrap(),
+        ["apple", "Banana", "cherry", "Rust", "Ωmega"]
+    );
+    assert_eq!(t.db.pages_before(g, Some("CHERRY")).unwrap(), 2);
+    assert_eq!(t.db.find_pages(g, "ΩM", 9).unwrap(), ["Ωmega"]);
+
+    // A rename that only changes the case is not a merge. Links follow.
+    let out = t.db.rename_page(g, "Rust", "rust", false, None).unwrap();
+    assert_eq!((out.updated, out.renamed), (1, 1));
+    assert_eq!(
+        t.text("2026-12-06"),
+        "- [[rust]] and [[rust]] and #rust\n- [[Ωmega]] [[ωMEGA]]"
+    );
+    assert_eq!(t.db.load_page(g, "RUST").unwrap().name, "rust");
+    assert!(matches!(
+        t.db.rename_page(g, "rust", "rust", false, None),
+        Err(Error::InvalidName)
+    ));
+}
+
+#[test]
+fn a_hierarchy_is_read_from_the_names() {
+    let mut t = TempDb::new();
+    let g = t.graph;
+    for name in ["a/b", "A/b/c", "ab", "a b/c", "a/ x", "a0", "b/a/c"] {
+        t.save(name, "- x");
+    }
+    t.save("2026-12-06", "- [[a]] [[A/B]] [[a/b/c]] #a/d [[ab]]");
+    let children = |t: &TempDb, name: &str| t.db.load_page(g, name).unwrap().children;
+    // Under `a`, at any depth, whatever the case. Not `ab`, `a b/c` or `a/ x`.
+    assert_eq!(children(&t, "a"), ["a/b", "A/b/c", "a/d"]);
+    assert_eq!(children(&t, "A/B"), ["A/b/c"]);
+    assert_eq!(children(&t, "ab"), [] as [&str; 0]);
+    // A parent needs no page of its own.
+    assert_eq!(children(&t, "b"), ["b/a/c"]);
+
+    // A rename takes the pages under it along, with every link to them.
+    let out = t.db.rename_page(g, "a", "z", false, Some("a/b")).unwrap();
+    assert_eq!(out.renamed, 4);
+    assert_eq!(
+        t.text("2026-12-06"),
+        "- [[z]] [[z/B]] [[z/b/c]] #z/d [[ab]]"
+    );
+    assert_eq!(children(&t, "z"), ["z/b", "z/b/c", "z/d"]);
+    assert_eq!(children(&t, "a"), [] as [&str; 0]);
+    assert_eq!(t.text("z/b/c"), "- x");
+    assert_eq!(
+        t.page_names(),
+        [
+            "2026-12-06",
+            "a b/c",
+            "a/ x",
+            "a0",
+            "ab",
+            "b/a/c",
+            "z",
+            "z/b",
+            "z/b/c",
+            "z/d"
+        ]
+    );
+
+    // A name the pages under it can't sit under is refused, and nothing moves.
+    assert!(matches!(
+        t.db.rename_page(g, "z", "x/", false, None),
+        Err(Error::ChildNames)
+    ));
+    assert_eq!(children(&t, "z").len(), 3);
+
+    // Deeper under itself: each page makes room for the one above it.
+    t.db.rename_page(g, "z", "z/b", false, None).unwrap();
+    assert_eq!(children(&t, "z"), ["z/b", "z/b/b", "z/b/b/c", "z/b/d"]);
+    assert_eq!(
+        t.text("2026-12-06"),
+        "- [[z/b]] [[z/b/B]] [[z/b/b/c]] #z/b/d [[ab]]"
+    );
+
+    // And back up again.
+    t.db.rename_page(g, "z/b", "z", false, None).unwrap();
+    assert_eq!(children(&t, "z"), ["z/b", "z/b/c", "z/d"]);
+    t.db.rename_page(g, "z", "z/b", false, None).unwrap();
+
+    // Taken names: asked once for all of them; with merge, each pair is merged.
+    t.save("q/b", "- q's b");
+    t.save("q/b/b", "- q's bb");
+    let taken = t.db.rename_page(g, "z", "q", false, None).unwrap_err();
+    assert_eq!(taken.to_string(), "\"q/b\" and 1 more already exist");
+    assert_eq!(children(&t, "z").len(), 4);
+    t.db.rename_page(g, "z", "q", true, None).unwrap();
+    assert_eq!(children(&t, "q"), ["q/b", "q/b/b", "q/b/b/c", "q/b/d"]);
+    assert_eq!(t.text("q/b/b"), "- q's bb\n- x");
+    assert_eq!(children(&t, "z"), [] as [&str; 0]);
+
+    // A parent without a page of its own can be renamed: its pages move.
+    t.db.rename_page(g, "b", "c", false, None).unwrap();
+    assert_eq!(children(&t, "c"), ["c/a/c"]);
 }
 
 // ---- Random edits: the integrity rules must hold after every step. ----
@@ -478,8 +600,21 @@ enum Op {
     },
 }
 
-const NAMES: [&str; 6] = ["A", "B", "C", "D", "2026-01-01", "2026-01-02"];
-const CONTENT: [&str; 12] = [
+/// Pages first, then journals. `A` and `a` are one page; `A/b` is under it.
+const NAMES: [&str; 8] = [
+    "A",
+    "B",
+    "a",
+    "A/b",
+    "B/c/d",
+    "C",
+    "2026-01-01",
+    "2026-01-02",
+];
+const PAGES: usize = 6;
+const CONTENT: [&str; 14] = [
+    "[[a]] and [[a/B]]",
+    "#B/c/d [[b/C]]",
     "",
     "x",
     "y\nsecond line",
@@ -512,7 +647,7 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         4 => (0..NAMES.len(), blocks()).prop_map(|(page, blocks)| Op::Save { page, blocks }),
         3 => (0..NAMES.len(), 0..8usize, blocks()).prop_map(|(page, pick, blocks)| Op::EditSubtree { page, pick, blocks }),
-        2 => (0..4usize, 0..4usize).prop_map(|(from, to)| Op::Rename { from, to }),
+        2 => (0..PAGES, 0..PAGES).prop_map(|(from, to)| Op::Rename { from, to }),
         2 => (0..NAMES.len()).prop_map(|page| Op::Open { page }),
     ]
 }
@@ -578,7 +713,7 @@ proptest! {
                     }
                     Op::Rename { from, to } => {
                         match t.db.rename_page(g, NAMES[from], NAMES[to], true, Some(&open)) {
-                            Ok(_) => if open == NAMES[from] { open = NAMES[to].to_string(); },
+                            Ok(_) => if let Some(to) = lv_core::moved(&open, NAMES[from], NAMES[to]) { open = to; },
                             Err(Error::NotFound | Error::InvalidName | Error::EmptyName) => {}
                             Err(other) => prop_assert!(false, "rename failed: {other}"),
                         }

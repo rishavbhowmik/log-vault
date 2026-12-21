@@ -4,6 +4,8 @@ use std::fmt::Write;
 
 use rusqlite::types::Value;
 
+use lv_core::name_key;
+
 use crate::{Db, Id, PageInfo, Result};
 
 /// The fewest characters the index can look up (it stores 3-letter pieces).
@@ -20,7 +22,7 @@ pub struct TextHit {
 
 impl Db {
     /// Up to `limit` names of non-journal pages that contain every word of
-    /// `text`, in any order, whatever the case (of English letters). Best
+    /// `text`, in any order, whatever the case. Best
     /// first: the name is the text, then starts with it, then holds it as
     /// typed, then holds its words apart; shorter names first.
     ///
@@ -29,18 +31,14 @@ impl Db {
     pub fn find_pages(&self, graph: Id, text: &str, limit: usize) -> Result<Vec<String>> {
         let mut values = vec![
             Value::Integer(graph),
-            Value::Text(text.to_string()),
+            Value::Text(name_key(text)),
             Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
         ];
+        // Keys are compared, so case is ignored the way it is for names.
         let mut words = String::new();
         for word in text.split_whitespace() {
-            values.push(Value::Text(word.to_string()));
-            write!(
-                words,
-                " AND instr(lower(name), lower(?{})) > 0",
-                values.len()
-            )
-            .ok();
+            values.push(Value::Text(name_key(word)));
+            write!(words, " AND instr(name_key, ?{}) > 0", values.len()).ok();
         }
         if words.is_empty() {
             return Ok(Vec::new());
@@ -48,8 +46,8 @@ impl Db {
         let sql = format!(
             "SELECT name FROM page
              WHERE graph_id = ?1 AND NOT is_journal{words}
-             ORDER BY lower(name) = lower(?2) DESC, instr(lower(name), lower(?2)) = 1 DESC,
-                      instr(lower(name), lower(?2)) > 0 DESC, length(name), name
+             ORDER BY name_key = ?2 DESC, instr(name_key, ?2) = 1 DESC,
+                      instr(name_key, ?2) > 0 DESC, length(name), name_key
              LIMIT ?3"
         );
         let mut stmt = self.conn.prepare(&sql)?;

@@ -32,7 +32,7 @@ pub const COLORS: [&str; 16] = [
 const TAKEN: &str = "qfocxyaekjimh";
 
 /// Letters NAV mode already uses, so the search key can't be one of them.
-const NAV_LETTERS: &str = "rgo";
+const NAV_LETTERS: &str = "rgou";
 
 /// Checks a letter for the search key: one plain letter, pressed in NAV mode.
 ///
@@ -489,6 +489,7 @@ mod tests {
             "undo = \"ctrl-shift-z\"",
             "undo = \"ctrl-r\"",
             "search = \"g\"",
+            "search = \"u\"",
             "search = \"ff\"",
             "search = \"F\"",
         ] {

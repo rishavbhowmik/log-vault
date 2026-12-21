@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use lv_core::{extract_refs, is_journal_name, is_valid_name};
+use lv_core::{extract_refs, is_journal_name, is_valid_name, name_key};
 
 use crate::{Db, Id, load_blocks};
 
@@ -40,19 +40,26 @@ impl Db {
             return Ok(Err("a reference crosses graphs".into()));
         }
 
-        let pages: Vec<(Id, String, bool)> = conn
-            .prepare("SELECT id, name, is_journal FROM page WHERE graph_id = ?1")?
-            .query_map([graph], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let pages: Vec<(Id, String, bool, String)> = conn
+            .prepare("SELECT id, name, is_journal, name_key FROM page WHERE graph_id = ?1")?
+            .query_map([graph], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
+        // By key: a link finds its page whatever the case.
         let page_ids: HashMap<&str, Id> = pages
             .iter()
-            .map(|(id, name, _)| (name.as_str(), *id))
+            .map(|(id, _, _, key)| (key.as_str(), *id))
             .collect();
+        let open = open.map(name_key);
 
-        for (page, name, is_journal) in &pages {
-            if !is_valid_name(name) || *is_journal != is_journal_name(name) {
+        for (page, name, is_journal, key) in &pages {
+            if !is_valid_name(name)
+                || *is_journal != is_journal_name(name)
+                || *key != name_key(name)
+            {
                 return Ok(Err(format!(
-                    "page \"{name}\" has a bad name or journal flag"
+                    "page \"{name}\" has a bad name, key or journal flag"
                 )));
             }
 
@@ -80,7 +87,7 @@ impl Db {
             for block in &blocks {
                 let mut expected = BTreeSet::new();
                 for target in extract_refs(&block.content) {
-                    match page_ids.get(target.as_str()) {
+                    match page_ids.get(name_key(&target).as_str()) {
                         Some(id) => expected.insert(*id),
                         None => {
                             return Ok(Err(format!("[[{target}]] is referenced but has no page")));
@@ -107,7 +114,7 @@ impl Db {
                 [page],
                 |r| r.get(0),
             )?;
-            if !has_content && !referenced && open != Some(name.as_str()) {
+            if !has_content && !referenced && open.as_ref() != Some(key) {
                 return Ok(Err(format!(
                     "page \"{name}\" has no content and no references"
                 )));

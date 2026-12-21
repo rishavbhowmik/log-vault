@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lv_core::{Block, is_journal_name, is_valid_name, map_refs, parse, ref_spans, render};
+use lv_core::{
+    Block, is_journal_name, is_valid_name, map_refs, name_key, parse, ref_spans, render,
+};
 use lv_edn::Value;
 
 use crate::dates::journal_format;
@@ -81,19 +83,19 @@ pub fn read(text: &str) -> Result<Imported, ImportError> {
 
 /// The final name of every page and reference of an export.
 struct Names {
-    /// Lower-case name → its place in `names`.
+    /// The key of a name → its place in `names`.
     index: HashMap<String, usize>,
     names: Vec<String>,
 }
 
 impl Names {
     fn collect(pages: &[ImportedPage]) -> Self {
-        // Logseq ignores case in names; log-vault doesn't. The first
-        // spelling met, in file order, is the one kept.
+        // Names ignore case, in Logseq and here. The first spelling met, in
+        // file order, is the one kept, and every link is written with it.
         let mut index = HashMap::new();
         let mut names: Vec<String> = Vec::new();
         let mut meet = |name: &str| {
-            index.entry(name.to_lowercase()).or_insert_with(|| {
+            index.entry(name_key(name)).or_insert_with(|| {
                 names.push(name.to_string());
                 names.len() - 1
             });
@@ -118,7 +120,7 @@ impl Names {
     }
 
     fn of<'a>(&'a self, written: &'a str) -> &'a str {
-        match self.index.get(&written.to_lowercase()) {
+        match self.index.get(&name_key(written)) {
             Some(at) => &self.names[*at],
             None => written,
         }
@@ -145,13 +147,9 @@ fn name_the_nameless(pages: &mut [ImportedPage]) {
     }
     let mut taken: HashSet<String> = HashSet::new();
     for page in pages.iter() {
-        taken.insert(page.name.to_lowercase());
+        taken.insert(name_key(&page.name));
         for block in &page.blocks {
-            taken.extend(
-                ref_spans(&block.content)
-                    .iter()
-                    .map(|r| r.name.to_lowercase()),
-            );
+            taken.extend(ref_spans(&block.content).iter().map(|r| name_key(&r.name)));
         }
     }
     let mut number = 1;
@@ -162,7 +160,7 @@ fn name_the_nameless(pages: &mut [ImportedPage]) {
                 n => format!("Untitled ({n})"),
             };
             number += 1;
-            if taken.insert(name.to_lowercase()) {
+            if taken.insert(name_key(&name)) {
                 page.name = name;
                 break;
             }

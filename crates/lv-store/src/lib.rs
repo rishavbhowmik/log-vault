@@ -10,7 +10,7 @@ mod write;
 use std::collections::HashMap;
 use std::path::Path;
 
-use lv_core::Block;
+use lv_core::{Block, is_under, name_key};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub use search::{MIN_SEARCH_CHARS, TextHit};
@@ -35,8 +35,13 @@ pub enum Error {
     JournalRename,
     #[error("A page can't be renamed to a date")]
     DateName,
-    #[error("\"{0}\" already exists")]
-    MergeNeeded(String),
+    #[error("Pages under it can't keep that name")]
+    ChildNames,
+    /// A rename would land on pages that exist: the first one, and how many more.
+    #[error("{}", merge_question(.name, *.more))]
+    MergeNeeded { name: String, more: usize },
+    #[error("This database was made by an older log-vault. Create a new one and import again.")]
+    OldDatabase,
     #[error("That no longer exists")]
     NotFound,
     #[error("That graph already has pages")]
@@ -48,6 +53,14 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+fn merge_question(name: &str, more: usize) -> String {
+    if more == 0 {
+        format!("\"{name}\" already exists")
+    } else {
+        format!("\"{name}\" and {more} more already exist")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphInfo {
@@ -88,7 +101,10 @@ pub struct LinkedGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageView {
+    /// The page's name as stored, whatever the case it was asked for in.
     pub name: String,
+    /// The stored pages under it in the hierarchy, A→Z.
+    pub children: Vec<String>,
     pub blocks: Vec<StoredBlock>,
     pub linked: Vec<LinkedGroup>,
 }
@@ -103,6 +119,8 @@ pub struct Outcome {
     pub created: Vec<String>,
     /// Pages removed because they have no content and no references.
     pub removed: Vec<PageInfo>,
+    /// Pages a rename gave another name, or merged into another page.
+    pub renamed: usize,
 }
 
 /// What an import stored.
@@ -119,6 +137,9 @@ pub struct Db {
     conn: Connection,
 }
 
+/// The shape of the tables. A database with another number is refused.
+const SCHEMA_VERSION: &str = "2";
+
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE graph (
@@ -129,8 +150,9 @@ CREATE TABLE page (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     graph_id   INTEGER NOT NULL REFERENCES graph(id),
     name       TEXT NOT NULL,
+    name_key   TEXT NOT NULL,
     is_journal INTEGER NOT NULL,
-    UNIQUE (graph_id, name)
+    UNIQUE (graph_id, name_key)
 );
 CREATE TABLE block (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,7 +169,7 @@ CREATE TABLE block_ref (
     PRIMARY KEY (block_id, page_id)
 ) WITHOUT ROWID;
 CREATE INDEX block_ref_page ON block_ref(page_id);
-INSERT INTO meta VALUES ('app', 'log-vault'), ('schema', '1');
+INSERT INTO meta VALUES ('app', 'log-vault');
 ";
 
 /// The search index: an FTS5 table over the text of every block, inside
@@ -204,6 +226,7 @@ impl Db {
         let tx = db.conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(SEARCH_INDEX)?;
+        tx.execute("INSERT INTO meta VALUES ('schema', ?1)", [SCHEMA_VERSION])?;
         tx.execute("INSERT INTO graph (name) VALUES (?1)", [first_graph])?;
         tx.execute(
             "INSERT INTO meta VALUES ('last_graph', ?1)",
@@ -217,6 +240,7 @@ impl Db {
     ///
     /// # Errors
     /// `Unlock` for a wrong password or a file that isn't a log-vault database.
+    /// `OldDatabase` for one made before the tables had their present shape.
     pub fn open(path: &Path, password: &str) -> Result<Self> {
         if !path.is_file() {
             return Err(Error::Unlock);
@@ -228,6 +252,14 @@ impl Db {
             .map_err(|_| Error::Unlock)?;
         if app.as_deref() != Some("log-vault") {
             return Err(Error::Unlock);
+        }
+        let schema: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if schema.as_deref() != Some(SCHEMA_VERSION) {
+            return Err(Error::OldDatabase);
         }
         Ok(Self { conn })
     }
@@ -322,7 +354,7 @@ impl Db {
     pub fn pages(&self, graph: Id) -> Result<Vec<PageInfo>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, is_journal FROM page WHERE graph_id = ?1 ORDER BY name")?;
+            .prepare("SELECT name, is_journal FROM page WHERE graph_id = ?1 ORDER BY name_key")?;
         let rows = stmt.query_map([graph], |r| {
             Ok(PageInfo {
                 name: r.get(0)?,
@@ -340,20 +372,21 @@ impl Db {
     pub fn journals_between(&self, graph: Id, from: &str, to: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT name FROM page WHERE graph_id = ?1 AND is_journal
-             AND name BETWEEN ?2 AND ?3 ORDER BY name DESC",
+             AND name_key BETWEEN ?2 AND ?3 ORDER BY name_key DESC",
         )?;
         let rows = stmt.query_map((graph, from, to), |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// `rows` names of non-journal pages, A→Z, starting at position `top`.
+    /// `rows` names of non-journal pages, A→Z whatever the case, starting at
+    /// position `top`.
     ///
     /// # Errors
     /// Database errors.
     pub fn page_names(&self, graph: Id, top: usize, rows: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT name FROM page WHERE graph_id = ?1 AND NOT is_journal
-             ORDER BY name LIMIT ?2 OFFSET ?3",
+             ORDER BY name_key LIMIT ?2 OFFSET ?3",
         )?;
         let (rows, top) = (
             i64::try_from(rows).unwrap_or(0),
@@ -371,28 +404,35 @@ impl Db {
     pub fn pages_before(&self, graph: Id, name: Option<&str>) -> Result<usize> {
         let count: i64 = self.conn.query_row(
             "SELECT count(*) FROM page WHERE graph_id = ?1 AND NOT is_journal
-             AND (?2 IS NULL OR name < ?2)",
-            (graph, name),
+             AND (?2 IS NULL OR name_key < ?2)",
+            (graph, name.map(name_key)),
             |r| r.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// A page's own blocks plus its linked references. A page that doesn't
-    /// exist yet (e.g. today's empty journal) loads as empty.
+    /// A page's own blocks plus its linked references, and the pages under
+    /// it. A page that doesn't exist yet (e.g. today's empty journal) loads
+    /// as empty, under the name it was asked for.
     ///
     /// # Errors
     /// Database errors.
     pub fn load_page(&self, graph: Id, name: &str) -> Result<PageView> {
-        let Some(page) = page_id(&self.conn, graph, name)? else {
+        let children = children(&self.conn, graph, name)?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        let Some((page, stored)) = page_named(&self.conn, graph, name)? else {
             return Ok(PageView {
                 name: name.to_string(),
+                children,
                 blocks: Vec::new(),
                 linked: Vec::new(),
             });
         };
         Ok(PageView {
-            name: name.to_string(),
+            name: stored,
+            children,
             blocks: load_blocks(&self.conn, page)?,
             linked: self.linked_refs(page)?,
         })
@@ -461,7 +501,7 @@ impl Db {
                 if a.is_journal {
                     b.name.cmp(&a.name)
                 } else {
-                    a.name.cmp(&b.name)
+                    name_key(&a.name).cmp(&name_key(&b.name))
                 }
             })
         });
@@ -500,14 +540,42 @@ fn graph_name<'a>(conn: &Connection, name: &'a str, except: Option<Id>) -> Resul
     Ok(name)
 }
 
-fn page_id(conn: &Connection, graph: Id, name: &str) -> Result<Option<Id>> {
+/// The page with that name, whatever the case: its id and its name as stored.
+fn page_named(conn: &Connection, graph: Id, name: &str) -> Result<Option<(Id, String)>> {
     Ok(conn
         .query_row(
-            "SELECT id FROM page WHERE graph_id = ?1 AND name = ?2",
-            params![graph, name],
-            |r| r.get(0),
+            "SELECT id, name FROM page WHERE graph_id = ?1 AND name_key = ?2",
+            params![graph, name_key(name)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
+}
+
+fn page_id(conn: &Connection, graph: Id, name: &str) -> Result<Option<Id>> {
+    Ok(page_named(conn, graph, name)?.map(|(id, _)| id))
+}
+
+/// The stored pages under `name` in the hierarchy, at any depth, A→Z. One
+/// range of the name index holds every key that starts with the name's key
+/// and a `/` (`0` is the character after `/`). `is_under` then decides, so
+/// the rule for what a hierarchy is stays in `lv-core`.
+fn children(conn: &Connection, graph: Id, name: &str) -> Result<Vec<(Id, String)>> {
+    let key = name_key(name);
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, name FROM page
+         WHERE graph_id = ?1 AND name_key >= ?2 AND name_key < ?3 ORDER BY name_key",
+    )?;
+    let rows = stmt.query_map(params![graph, format!("{key}/"), format!("{key}0")], |r| {
+        Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (id, child) = row?;
+        if is_under(&child, name) {
+            found.push((id, child));
+        }
+    }
+    Ok(found)
 }
 
 /// A page's blocks in document order (parents before children, siblings by position).
@@ -548,4 +616,49 @@ fn subtree_end(blocks: &[StoredBlock], start: usize) -> usize {
         .iter()
         .position(|b| b.depth <= depth)
         .map_or(blocks.len(), |n| start + 1 + n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_of_another_shape_is_refused() {
+        let path = std::env::temp_dir().join(format!("lv-schema-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::create(&path, "correct horse", "Personal").unwrap();
+        db.conn
+            .execute("UPDATE meta SET value = '1' WHERE key = 'schema'", [])
+            .unwrap();
+        drop(db);
+        assert!(matches!(
+            Db::open(&path, "correct horse"),
+            Err(Error::OldDatabase)
+        ));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The pages under a page are one range of the name index, not a scan
+    /// of every page: the cost does not grow with the graph.
+    #[test]
+    fn the_pages_under_a_page_are_read_from_the_index() {
+        let path = std::env::temp_dir().join(format!("lv-plan-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::create(&path, "correct horse", "Personal").unwrap();
+        let plan: String = db
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id, name FROM page
+                 WHERE graph_id = ?1 AND name_key >= ?2 AND name_key < ?3 ORDER BY name_key",
+                params![1, "a/", "a0"],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("USING INDEX") && plan.contains("name_key>? AND name_key<?"),
+            "{plan}"
+        );
+        drop(db);
+        std::fs::remove_file(&path).unwrap();
+    }
 }

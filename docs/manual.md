@@ -4,8 +4,8 @@
 `log-vault` uses one file: `~/.local/share/log-vault/log-vault.db` (or `$XDG_DATA_HOME/log-vault/log-vault.db`). The screen always shows it.
 
 **First time** (no file yet): Create database.
-1. Type a password (8+ characters), the same again, and a name for your first graph.
-2. `Enter`. The file is created and the editor opens on today's journal.
+1. Type a password (8+ characters), the same again, and a name for your first graph. `Enter` after each takes you to the next.
+2. `Enter` once more. The file is created and the editor opens on today's journal.
 
 There is no way to recover a forgotten password.
 
@@ -18,7 +18,7 @@ Wrong password: the error shows, the password is cleared. Type it again.
 | Key | Action |
 |---|---|
 | `Tab` / `Shift-Tab`, or `↓` / `↑` | next / previous field |
-| `Enter` | open / create |
+| `Enter` | the first field that is still empty; when all are filled, open / create |
 | `Ctrl-Q` | quit |
 
 A different file: `log-vault <path>`. Its folder must exist.
@@ -95,6 +95,14 @@ A page is a stack of boxes: first the page's own blocks, then one box for every 
 - Edit one, and the source page (e.g. the journal) changes.
 - Empty one and leave the page: the block is deleted from its source page. Until then the empty box stays, and undo brings the text back.
 
+### Hierarchy
+A `/` in a page name puts the page under another: `[[Projects/log-vault]]` is under *Projects*. Each part must have something in it and no spaces at its ends, so `a / b` is one plain name.
+- A page with pages under it shows them in a **Hierarchy** list, below its own text. In NAV, `↓` walks into the list and `Enter` opens the selected row. A click opens a row too.
+- A page under another shows the way up in its title: `Projects / log-vault`. Click a part to open it, or press `u` in NAV for the parent.
+- A parent needs no text of its own. Open it and you see the list; it is kept as a page only if you write in it.
+
+Names ignore case: `[[Rust]]` and `[[rust]]` are one page, named as it was first written.
+
 ### Moving around (NAV mode)
 The screen has three columns: journals, the page, pages. `Esc` starts you in the page.
 
@@ -103,11 +111,12 @@ The screen has three columns: journals, the page, pages. `Esc` starts you in the
 | `←` / `→` | the column to the left / right |
 | `↑` / `↓` in journals | the day after / before. It opens as you move, written or not |
 | `↑` / `↓` in pages | the page above / below. It opens as you move |
-| `↑` / `↓` in the page | the box above / below (own text, then each linked reference) |
+| `↑` / `↓` in the page | the box above / below (own text, the rows of the hierarchy list, then each linked reference) |
 | `PageUp` / `PageDown` | a screenful at a time, in journals and pages |
 | `Enter` or `Esc` | write, in the selected page and box |
 | `f` | search (the key can be changed) |
 | `r` | rename the open page (not journals) |
+| `u` | the page this one is under (`a/b` → `a`). If there is none, the status bar says so |
 | `g` | graphs list |
 | `o` | options |
 | `Ctrl-F` | full screen on / off |
@@ -146,10 +155,12 @@ The lists only load the rows you can see, however many journals and pages there 
 
 ### Rename and merge
 1. Open the page, `Esc`, then `r`.
-2. Type the new name, `Enter`. Every link to the page in the graph changes too, and each keeps its form: `[[old name]]` stays a `[[ ]]` link, `#old` stays a tag.
-3. If the name already exists, you are asked to merge: `y` moves this page's blocks to the end of that page; `n` cancels.
+2. Type the new name, `Enter`. Every link to the page in the graph changes too, whatever its case, and each keeps its form: `[[old name]]` stays a `[[ ]]` link, `#old` stays a tag.
+   - The pages under it are renamed with it: *a* to *z* makes *a/b* into *z/b*, with their links. The message says how many (`Renamed 4 pages`).
+   - Changing only the case (*Rust* to *rust*) is fine.
+3. If the name already exists, you are asked to merge: `y` moves this page's blocks to the end of that page; `n` cancels. If pages under it land on existing pages too, you are asked once for all of them.
 
-Not allowed: renaming a journal, renaming to a date, an empty name, a name that holds `[[` or `]]` or starts with `[` or ends with `]`, and the name the page already has (`That is the current name`). A single `[` or `]` inside a name is fine. Spaces at the ends of the name are dropped.
+Not allowed: renaming a journal, renaming to a date, an empty name, a name that holds `[[` or `]]` or starts with `[` or ends with `]`, the name the page already has (`That is the current name`), and a name the pages under it could not keep, such as one ending in `/` (`Pages under it can't keep that name`). A single `[` or `]` inside a name is fine. Spaces at the ends of the name are dropped.
 
 ### When pages disappear
 A page with no text of its own and no references left is removed. The status bar says so: `Removed page "Alice": no content, no references`. The page you are on is only checked when you leave it.
@@ -158,6 +169,7 @@ A page with no text of its own and no references left is removed. The status bar
 - Click a field to type in it.
 - Click a journal or a page to open it. In the graphs list, click a graph to open it, or *+ New graph* to name a new one.
 - Click in the text to put the cursor there. Click a link (`[[x]]` or `#x`) to open its page.
+- Click a row of the hierarchy list, or a part of a title like `a / b / c`, to open that page.
 - The wheel scrolls what is under the pointer.
 
 ### Options
@@ -180,7 +192,7 @@ pages_list = false            # long names in the pages list
 [keys]
 undo = "ctrl-z"               # "ctrl-<letter>", "alt-<letter>", "cmd-<letter>" or "cmd-shift-<letter>"
 redo = "ctrl-r"
-search = "f"                  # one letter, pressed in NAV mode. Not r, g or o
+search = "f"                  # one letter, pressed in NAV mode. Not r, g, o or u
 
 [theme]
 accent = "cyan"               # color names or "#rrggbb"
@@ -228,6 +240,7 @@ Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, n
 | `Wrong password, or not a log-vault database` | The file can't be decrypted with that password. |
 | `Enter a name` | A page or graph name was left empty. |
 | `Names can't hold [[ or ]], or start with [ or end with ]` | A page name that could not be written as a link. `a]b` is fine; `a]` is not. |
+| `This database was made by an older log-vault. Create a new one and import again.` | The file's tables have an older shape. It is not changed. Move it aside, create a new database, and import your Logseq export again. |
 | `That folder doesn't exist` | Only with `log-vault <path>`: create the folder first. |
 | `Couldn't save: … Ctrl-Q again quits without saving` | Saving failed while quitting. Press `Ctrl-Q` again to leave anyway (the unsaved text is lost), or any other key to stay. |
 | `Import failed: …` | The import file was read, but its pages could not be stored. None of them are kept. |

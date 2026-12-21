@@ -1,13 +1,16 @@
 //! All writes. Each public function is one transaction.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use lv_core::{Block, extract_refs, is_journal_name, is_valid_name, match_blocks, rewrite_refs};
+use lv_core::{
+    Block, is_journal_name, is_under, is_valid_name, match_blocks, moved, name_key, ref_spans,
+    rewrite_refs,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{
-    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, graph_name,
-    load_blocks, page_id, subtree_end,
+    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, children,
+    graph_name, load_blocks, page_id, page_named, subtree_end,
 };
 
 /// A block to store: the old id it continues (if any), its depth and content.
@@ -141,14 +144,19 @@ impl Db {
         Ok(out.removed.pop())
     }
 
-    /// Renames a page and rewrites every `[[old]]` to `[[new]]`. Only blocks
-    /// in the reference index for `old` are touched.
+    /// Renames a page, and with it every page under it in the hierarchy:
+    /// `old/x` becomes `new/x`. Every link to a renamed page is rewritten,
+    /// whatever its case. Only blocks in the reference index for those pages
+    /// are touched. `old` and `new` may differ in case only.
     ///
-    /// If `new` exists: fails with `MergeNeeded` unless `merge` is set, in
-    /// which case `old`'s blocks move to the end of `new` and `old` is removed.
+    /// If a new name is taken by another page: fails with `MergeNeeded`
+    /// unless `merge` is set, in which case the renamed page's blocks move to
+    /// the end of that page, and the renamed page is removed.
     ///
     /// # Errors
-    /// `EmptyName`, `InvalidName`, `DateName`, `JournalRename`, `NotFound`, `MergeNeeded`.
+    /// `EmptyName`, `InvalidName`, `DateName`, `JournalRename`, `NotFound`,
+    /// `MergeNeeded`. `ChildNames` if a page under `old` could not be a page
+    /// under `new`.
     pub fn rename_page(
         &mut self,
         graph: Id,
@@ -170,17 +178,57 @@ impl Db {
             return Err(Error::JournalRename);
         }
         let tx = self.conn.transaction()?;
-        let old_id = page_id(&tx, graph, old)?.ok_or(Error::NotFound)?;
-        let target = page_id(&tx, graph, new)?;
-        if target.is_some() && !merge {
-            return Err(Error::MergeNeeded(new.to_string()));
+
+        // The pages that get a new name: the page, then the pages under it.
+        let mut moving: Vec<(Id, String)> = page_id(&tx, graph, old)?
+            .map(|id| (id, new.to_string()))
+            .into_iter()
+            .collect();
+        for (id, name) in children(&tx, graph, old)? {
+            let to = moved(&name, old, new).ok_or(Error::ChildNames)?;
+            if !is_valid_name(&to) || !is_under(&to, new) {
+                return Err(Error::ChildNames);
+            }
+            moving.push((id, to));
+        }
+        if moving.is_empty() {
+            return Err(Error::NotFound);
         }
 
-        let mut out = Outcome::default();
-        let referencing: Vec<(Id, String)> = tx
-            .prepare("SELECT b.id, b.content FROM block b JOIN block_ref r ON r.block_id = b.id WHERE r.page_id = ?1")?
-            .query_map([old_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        // New names that other pages have. A page that is renamed itself
+        // makes room: `a` to `a/b` while `a/b` goes to `a/b/b`.
+        let ids: BTreeSet<Id> = moving.iter().map(|(id, _)| *id).collect();
+        let mut taken = Vec::new();
+        for (_, to) in &moving {
+            if let Some((id, name)) = page_named(&tx, graph, to)?
+                && !ids.contains(&id)
+            {
+                taken.push(name);
+            }
+        }
+        if !merge && !taken.is_empty() {
+            return Err(Error::MergeNeeded {
+                name: taken.swap_remove(0),
+                more: taken.len(),
+            });
+        }
+
+        let mut out = Outcome {
+            renamed: moving.len(),
+            ..Outcome::default()
+        };
+        // Each block once, even if it links to several of the pages.
+        let mut referencing: BTreeMap<Id, String> = BTreeMap::new();
+        for id in &ids {
+            let mut stmt = tx.prepare_cached(
+                "SELECT b.id, b.content FROM block b JOIN block_ref r ON r.block_id = b.id WHERE r.page_id = ?1",
+            )?;
+            let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for row in rows {
+                let (block, content) = row?;
+                referencing.insert(block, content);
+            }
+        }
         for (block, content) in referencing {
             if let Some(rewritten) = rewrite_refs(&content, old, new) {
                 tx.execute(
@@ -191,36 +239,30 @@ impl Db {
             }
         }
 
-        match target {
-            None => {
-                tx.execute(
-                    "UPDATE page SET name = ?1 WHERE id = ?2",
-                    params![new, old_id],
-                )?;
-            }
-            Some(target) => {
-                // Append old's top-level blocks after the target's.
-                tx.execute(
-                    "UPDATE block SET position = position + (
-                         SELECT COALESCE(MAX(position) + 1, 0) FROM block WHERE page_id = ?2 AND parent_id IS NULL
-                     ) WHERE page_id = ?1 AND parent_id IS NULL",
-                    params![old_id, target],
-                )?;
-                tx.execute(
-                    "UPDATE block SET page_id = ?2 WHERE page_id = ?1",
-                    params![old_id, target],
-                )?;
-                // A block may already reference both pages: keep one index row.
-                tx.execute(
-                    "UPDATE OR IGNORE block_ref SET page_id = ?2 WHERE page_id = ?1",
-                    params![old_id, target],
-                )?;
-                tx.execute("DELETE FROM block_ref WHERE page_id = ?1", [old_id])?;
-                tx.execute("DELETE FROM page WHERE id = ?1", [old_id])?;
+        // A renamed page may have the new name of another: `a/b` when `a`
+        // goes to `a/b`, or when `a/b/c` goes up as `a/b` becomes `a`. It
+        // must move on first. Names get longer or shorter all together, so
+        // going from the far end does that: longest first when they grow,
+        // shortest first when they shrink.
+        let grows = name_key(new).len() > name_key(old).len();
+        moving.sort_by_key(|(_, to)| {
+            let len = name_key(to).len();
+            if grows { usize::MAX - len } else { len }
+        });
+        for (id, to) in moving {
+            match page_id(&tx, graph, &to)? {
+                Some(target) if target != id => merge_pages(&tx, id, target)?,
+                _ => {
+                    tx.execute(
+                        "UPDATE page SET name = ?1, name_key = ?2 WHERE id = ?3",
+                        params![to, name_key(&to), id],
+                    )?;
+                }
             }
         }
         tx.commit()?;
-        self.debug_check(graph, if open == Some(old) { Some(new) } else { open });
+        let open = open.map(|open| moved(open, old, new).unwrap_or(open.to_string()));
+        self.debug_check(graph, open.as_deref());
         Ok(out)
     }
 
@@ -294,6 +336,30 @@ impl Db {
     }
 }
 
+/// Moves the blocks of page `from` to the end of page `into`, points every
+/// reference at `into`, and removes `from`.
+fn merge_pages(tx: &Transaction, from: Id, into: Id) -> Result<()> {
+    // Append the top-level blocks after the target's.
+    tx.execute(
+        "UPDATE block SET position = position + (
+             SELECT COALESCE(MAX(position) + 1, 0) FROM block WHERE page_id = ?2 AND parent_id IS NULL
+         ) WHERE page_id = ?1 AND parent_id IS NULL",
+        params![from, into],
+    )?;
+    tx.execute(
+        "UPDATE block SET page_id = ?2 WHERE page_id = ?1",
+        params![from, into],
+    )?;
+    // A block may already reference both pages: keep one index row.
+    tx.execute(
+        "UPDATE OR IGNORE block_ref SET page_id = ?2 WHERE page_id = ?1",
+        params![from, into],
+    )?;
+    tx.execute("DELETE FROM block_ref WHERE page_id = ?1", [from])?;
+    tx.execute("DELETE FROM page WHERE id = ?1", [from])?;
+    Ok(())
+}
+
 /// A stored block that stays exactly as it is.
 fn keep(b: &StoredBlock) -> Planned<'_> {
     (Some(b.id), b.depth, b.content.as_str())
@@ -304,13 +370,14 @@ fn contents(blocks: &[StoredBlock]) -> Vec<&str> {
 }
 
 /// Returns the page's id, creating the page if needed (`true` if created).
+/// A page with that name in another case is that page; it keeps its name.
 fn ensure_page(tx: &Transaction, graph: Id, name: &str) -> Result<(Id, bool)> {
     if let Some(id) = page_id(tx, graph, name)? {
         return Ok((id, false));
     }
     tx.execute(
-        "INSERT INTO page (graph_id, name, is_journal) VALUES (?1, ?2, ?3)",
-        params![graph, name, is_journal_name(name)],
+        "INSERT INTO page (graph_id, name, name_key, is_journal) VALUES (?1, ?2, ?3, ?4)",
+        params![graph, name, name_key(name), is_journal_name(name)],
     )?;
     Ok((tx.last_insert_rowid(), true))
 }
@@ -398,10 +465,11 @@ fn index_block(
 ) -> Result<()> {
     let before = ref_targets(tx, block)?;
     let mut after = BTreeSet::new();
-    for name in extract_refs(content) {
-        let (page, created) = ensure_page(tx, graph, &name)?;
+    // In the order written: the first spelling of a new name is its name.
+    for link in ref_spans(content) {
+        let (page, created) = ensure_page(tx, graph, &link.name)?;
         if created {
-            out.created.push(name);
+            out.created.push(link.name);
         }
         after.insert(page);
     }
@@ -438,7 +506,7 @@ fn sweep(
             [page],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        if alive || open == Some(name.as_str()) {
+        if alive || open.is_some_and(|open| name_key(open) == name_key(&name)) {
             continue;
         }
         // Only empty blocks can remain, and those reference nothing.

@@ -13,9 +13,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// How many entries "Also written in" may hold, over all rows. Each entry is
-/// a rule written a second time. This number should only go down: merge the
-/// copy into its owner, then lower it.
-const MAX_COPIES: usize = 49;
+/// a rule written a second time. This number only goes down: merge a copy
+/// into its owner, then lower it. A new copy that must stay takes the place
+/// of another one.
+const MAX_COPIES: usize = 48;
 
 const SECTION: &str = "## Where rules live";
 /// The words that say what kind of copy an "Also written in" entry is.
@@ -273,8 +274,9 @@ fn check_rows(rows: &[Row], problems: &mut Vec<String>) -> Named {
     if copies > MAX_COPIES {
         problems.push(format!(
             "the map lists {copies} copies of rules, more than MAX_COPIES ({MAX_COPIES}). \
-             Call the owner instead of writing the rule again. If the copy must stay, \
-             raise MAX_COPIES in this file by hand"
+             Call the owner instead of writing the rule again. If the new copy must stay, \
+             remove another copy in the same change, or ask. MAX_COPIES is never raised \
+             to make this pass"
         ));
     }
     named

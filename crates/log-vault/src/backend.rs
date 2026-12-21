@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use lv_core::{Block, is_journal_name, parse, render};
+use lv_core::{Block, is_journal_name, moved, name_key, parse, render};
 use lv_store::{Db, Error, GraphInfo, Id, ImportOutcome, PageInfo, PageView};
 use zeroize::Zeroizing;
 
@@ -123,6 +123,8 @@ impl Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageData {
     pub name: String,
+    /// The stored pages under it in the hierarchy.
+    pub children: Vec<String>,
     /// The page's own blocks, as text.
     pub own: String,
     pub linked: Vec<LinkedData>,
@@ -173,10 +175,12 @@ pub enum Reply {
     /// A database or graph was opened (or couldn't be).
     Session(Result<Box<Session>, String>),
     /// A page was opened. `removed` is the page left behind, if it was empty.
+    /// `notice` is something to tell the user about how it came to be open.
     Page {
         page: PageData,
         lists: Lists,
         removed: Option<PageInfo>,
+        notice: Option<String>,
     },
     Saved {
         created: Vec<String>,
@@ -201,9 +205,13 @@ pub enum Reply {
     Stay,
     /// Done, with nothing to show.
     Done,
+    /// A rename would land on pages that exist. `question` says which.
+    /// `alone` is set when the only one is the page `new` itself.
     NeedsMerge {
         old: String,
         new: String,
+        question: String,
+        alone: bool,
     },
     Error(String),
     Bye,
@@ -284,7 +292,7 @@ impl Backend {
             Effect::OpenPage { name, leave } => {
                 let graph = self.graph;
                 self.open.clone_from(&name);
-                let removed = if leave == name {
+                let removed = if name_key(&leave) == name_key(&name) {
                     None
                 } else {
                     self.db()?.leave_page(graph, &leave)?
@@ -293,6 +301,7 @@ impl Backend {
                     page: self.page(&name)?,
                     lists: self.lists(true)?,
                     removed,
+                    notice: None,
                 })
             }
             Effect::StepPage { by, leave } => self.step_page(by, leave),
@@ -446,21 +455,29 @@ impl Backend {
 
     fn rename_page(&mut self, old: String, new: String, merge: bool) -> lv_store::Result<Reply> {
         let (graph, open) = (self.graph, self.open.clone());
-        match self
+        let renamed = match self
             .db()?
             .rename_page(graph, &old, &new, merge, Some(&open))
         {
-            Err(Error::MergeNeeded(_)) => return Ok(Reply::NeedsMerge { old, new }),
-            result => result?,
+            Err(Error::MergeNeeded { name, more }) => {
+                let alone = more == 0 && name_key(&name) == name_key(&new);
+                let question = Error::MergeNeeded { name, more }.to_string();
+                return Ok(Reply::NeedsMerge {
+                    old,
+                    new,
+                    question,
+                    alone,
+                });
+            }
+            result => result?.renamed,
         };
-        if open == old {
-            self.open = new;
-        }
-        let open = self.open.clone();
+        // The open page may be the renamed one, or a page under it.
+        let open = moved(&open, &old, &new).unwrap_or(open);
         Ok(Reply::Page {
             page: self.page(&open)?,
             lists: self.lists(true)?,
             removed: None,
+            notice: (renamed > 1).then(|| format!("Renamed {renamed} pages")),
         })
     }
 
@@ -562,14 +579,18 @@ impl Backend {
         Ok(lists)
     }
 
-    /// Loads a page and hands out fresh keys for its linked references.
+    /// Loads the page to open, and hands out fresh keys for its linked
+    /// references. The page is open under its stored name, whatever the case
+    /// it was asked for in.
     fn page(&mut self, name: &str) -> lv_store::Result<PageData> {
         let graph = self.graph;
         let PageView {
             name,
+            children,
             blocks,
             linked,
         } = self.db()?.load_page(graph, name)?;
+        self.open.clone_from(&name);
         let own: Vec<Block> = blocks
             .into_iter()
             .map(|b| Block {
@@ -580,6 +601,7 @@ impl Backend {
         self.bindings.clear();
         let mut data = PageData {
             name,
+            children,
             own: render(&own),
             linked: Vec::new(),
         };
