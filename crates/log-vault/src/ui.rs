@@ -1,5 +1,6 @@
 //! Drawing. Reads the state, never changes it.
 
+use lv_core::{STATES, state_index};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -8,6 +9,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DbForm, FORM_FIRST_ROW, FORM_PATH_ROW, Screen};
+use crate::config::KeyBind;
 use crate::editor::{Column, DocLine, Editor, MARKER, Mode, NAME_MARK, Popup, TEXT_INDENT};
 use crate::input::LineInput;
 use crate::options::{self, Options};
@@ -192,6 +194,21 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
             list(frame, regions.journals, rows.collect(), 0);
         }
     }
+    if regions.tasks_frame.width > 0 && regions.tasks_frame.height > 0 {
+        let block = Block::bordered()
+            .title(" Tasks ")
+            .border_style(frame_style(column == Some(Column::Tasks)));
+        frame.render_widget(block, regions.tasks_frame);
+        let open = state_index(&editor.page);
+        let rows = STATES.iter().zip(editor.lists.tasks).enumerate();
+        let lines = rows.map(|(row, (state, count))| {
+            let name = format!("{}{state} ", mark(open == Some(row)));
+            // The count ends at the right edge, with a space before the border.
+            let room = usize::from(regions.tasks.width).saturating_sub(width(&name) + 1);
+            format!("{name}{count:>room$}").into()
+        });
+        list(frame, regions.tasks, lines.collect(), 0);
+    }
     if regions.pages_frame.width > 0 {
         let block = Block::bordered()
             .title(" Pages ")
@@ -363,6 +380,9 @@ fn page_area(
                     shown = text_line(text, 0, room.saturating_sub(1), None);
                     shown.push_span("…");
                 }
+                if editor.is_finished(section, row) {
+                    shown = shown.style(Style::new().fg(dim));
+                }
                 let text_x = x + u16::try_from(MARKER).unwrap_or(0);
                 put(frame, area, text_x, y, shown);
 
@@ -426,10 +446,18 @@ fn child_row(editor: &Editor, row: usize, room: usize, accent: Color, dim: Color
 
 fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
     let hints = match editor.mode {
-        Mode::Edit => format!(
-            "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent · {} undo · ^Q quit",
-            app.config.undo.label().replace("Ctrl-", "^")
-        ),
+        Mode::Edit => {
+            let short = |key: KeyBind| key.label().replace("Ctrl-", "^");
+            let task = if app.config.tasks {
+                format!(" · {} task", short(app.config.task))
+            } else {
+                String::new()
+            };
+            format!(
+                "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent{task} · {} undo · ^Q quit",
+                short(app.config.undo)
+            )
+        }
         Mode::Nav(_) => format!(
             "NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · {} search · r rename · u parent · g graphs · o options",
             app.config.search

@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
 use lv_core::{
-    LinkForm, is_journal_name, is_valid_name, journal_date, name_key, parent, ref_spans, tree,
-    typed_link,
+    LinkForm, STATES, is_journal_name, is_valid_name, journal_date, name_key, next_state, parent,
+    ref_spans, state_index, state_of, tree, typed_link,
 };
 use lv_store::{Error, GraphInfo, Id};
 use ratatui::crossterm::event::{
@@ -37,16 +37,22 @@ const MIN_TEXT: usize = 10;
 /// The width of the journals column, and the narrowest the pages list gets
 /// when the terminal has room: a date, its marker, and the borders.
 const LIST_WIDTH: u16 = 14;
+/// The rows of the tasks box with its borders, and the fewest rows of names
+/// the pages list keeps under it. With less room the box is not shown.
+const TASKS_HEIGHT: u16 = 6;
+const MIN_PAGES_ROWS: u16 = 5;
 const WHEEL_LINES: usize = 3;
 const STALE: &str = "Nothing to undo: this page was changed from another page";
 
-/// The three columns of the screen.
+/// The three columns of the screen. The right one holds two boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
     /// Left: journals, one row per day.
     Journals,
     /// Middle: the open page.
     Editor,
+    /// Right, above the pages: the task states.
+    Tasks,
     /// Right: all other pages.
     Pages,
 }
@@ -169,14 +175,21 @@ pub struct Memory {
 pub struct Regions {
     pub journals_frame: Rect,
     pub pages_frame: Rect,
+    /// The box with the task states. No rows when it is not shown.
+    pub tasks_frame: Rect,
     /// Inside the frames' borders.
     pub journals: Rect,
     pub pages: Rect,
+    pub tasks: Rect,
     /// The page area. It has no frame: every section draws its own box.
     pub page: Rect,
     pub status: Rect,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the screen, not one state"
+)]
 pub struct Editor {
     pub graph: GraphInfo,
     pub graphs: Vec<GraphInfo>,
@@ -234,6 +247,9 @@ pub struct Editor {
     pub wrap: Wrap,
     undo_key: KeyBind,
     redo_key: KeyBind,
+    task_key: KeyBind,
+    /// Task tracking is on.
+    tasks: bool,
     search_key: char,
     /// Undo steps of the open page.
     history: History,
@@ -283,6 +299,8 @@ impl Editor {
             wrap: config.wrap,
             undo_key: config.undo,
             redo_key: config.redo,
+            task_key: config.task,
+            tasks: config.tasks,
             search_key: config.search,
             history: History::default(),
             stale: false,
@@ -299,6 +317,7 @@ impl Editor {
         self.page_percent = config.editor_width_percent;
         self.wrap = config.wrap;
         (self.undo_key, self.redo_key) = (config.undo, config.redo);
+        (self.task_key, self.tasks) = (config.task, config.tasks);
         self.search_key = config.search;
     }
 
@@ -471,17 +490,34 @@ impl Editor {
         }
     }
 
-    /// Rows of each list on a screen of this size.
-    fn list_rows(&self, size: (u16, u16)) -> usize {
-        usize::from(self.regions(size).journals_frame.height.saturating_sub(2))
+    /// Rows of the journals list and of the pages list on a screen of this
+    /// size, also when a list is hidden.
+    fn list_rows(&self, size: (u16, u16)) -> (usize, usize) {
+        let regions = self.regions(size);
+        let rows = |frame: Rect| usize::from(frame.height.saturating_sub(2));
+        (rows(regions.journals_frame), rows(regions.pages_frame))
+    }
+
+    /// Whether the box with the task states has room on a screen of this size.
+    fn shows_tasks(&self, size: (u16, u16)) -> bool {
+        self.regions(size).tasks_frame.height > 0
+    }
+
+    /// Whether a block is drawn as finished: it is DONE, and not the block
+    /// with the cursor.
+    #[must_use]
+    pub fn is_finished(&self, section: usize, row: usize) -> bool {
+        self.tasks
+            && (section, row) != (self.cursor.section, self.cursor.row)
+            && state_of(&self.sections[section].rows[row].text) == Some("DONE")
     }
 
     /// Tells the backend which rows of the lists are in view, if that changed.
     fn sync_view(&mut self, size: (u16, u16), fx: &mut Vec<Effect>) {
-        let rows = self.list_rows(size);
+        let (days, rows) = self.list_rows(size);
         let day = |row: usize| self.day_at(self.journals_top + row).unwrap_or_default();
         let view = View {
-            from: day(rows.saturating_sub(1)),
+            from: day(days.saturating_sub(1)),
             to: day(0),
             rows,
         };
@@ -628,14 +664,17 @@ impl Editor {
         };
         let (left, right) = match (&self.mode, self.fullscreen) {
             (Mode::Edit | Mode::Nav(Column::Editor), true) => (0, 0),
-            (Mode::Nav(Column::Pages), true) => (0, width),
+            (Mode::Nav(Column::Pages | Column::Tasks), true) => (0, width),
             (_, true) => (width, 0),
             // Graph names are not dates: the graphs list takes the room of both lists.
             (Mode::Graphs { .. }, false) => (share(width), 0),
             (_, false) => (narrow, share(width - narrow)),
         };
         let journals_frame = Rect::new(0, 0, left, body);
-        let pages_frame = Rect::new(width - right, 0, right, body);
+        let room = body >= TASKS_HEIGHT + MIN_PAGES_ROWS + 2;
+        let above = if self.tasks && room { TASKS_HEIGHT } else { 0 };
+        let tasks_frame = Rect::new(width - right, 0, right, above);
+        let pages_frame = Rect::new(width - right, above, right, body - above);
         let inner = |r: Rect| {
             Rect::new(
                 r.x + 1,
@@ -647,8 +686,10 @@ impl Editor {
         Regions {
             journals_frame,
             pages_frame,
+            tasks_frame,
             journals: inner(journals_frame),
             pages: inner(pages_frame),
+            tasks: inner(tasks_frame),
             page: Rect::new(left, 0, width - left - right, body),
             status: Rect::new(0, body, width, height - body),
         }
@@ -700,6 +741,7 @@ impl Editor {
     }
 
     pub fn tick(&mut self, size: (u16, u16), fx: &mut Vec<Effect>) {
+        self.leave_hidden_tasks(size);
         self.sync_view(size, fx);
         if self.alert.is_some() {
             self.alert_ticks = self.alert_ticks.saturating_sub(1);
@@ -739,9 +781,51 @@ impl Editor {
         }
     }
 
+    /// The box with the task states may go away while it has the focus: the
+    /// pages list gets it then.
+    fn leave_hidden_tasks(&mut self, size: (u16, u16)) {
+        if matches!(self.mode, Mode::Nav(Column::Tasks)) && !self.shows_tasks(size) {
+            self.mode = Mode::Nav(Column::Pages);
+        }
+    }
+
+    /// Whether nothing is above the open page in the pages list.
+    fn at_first_page(&self) -> bool {
+        let lists = &self.lists;
+        let first = lists.pages_top == 0 && lists.pages.first() == Some(&self.page);
+        first || lists.pages_total == 0
+    }
+
     /// Moves `steps` rows up or down in the column that has the focus.
-    fn step(&mut self, column: Column, down: bool, steps: usize, fx: &mut Vec<Effect>) {
+    fn step(
+        &mut self,
+        column: Column,
+        down: bool,
+        steps: usize,
+        size: (u16, u16),
+        fx: &mut Vec<Effect>,
+    ) {
         match column {
+            // From state to state; below the last one is the pages list.
+            Column::Tasks => {
+                let last = STATES.len() - 1;
+                let to = match state_index(&self.page) {
+                    Some(row) if down => row + steps,
+                    Some(row) => row.saturating_sub(steps),
+                    None if down => 0,
+                    None => last,
+                };
+                if to <= last {
+                    self.go(STATES[to].to_string(), true, fx);
+                } else {
+                    self.mode = Mode::Nav(Column::Pages);
+                    self.step_page(-isize::MAX, fx);
+                }
+            }
+            Column::Pages if !down && self.shows_tasks(size) && self.at_first_page() => {
+                self.mode = Mode::Nav(Column::Tasks);
+                self.go(STATES[STATES.len() - 1].to_string(), true, fx);
+            }
             // From box to box. The hierarchy list is between the page's own
             // box and the linked references, and is walked row by row.
             Column::Editor => {
@@ -777,16 +861,20 @@ impl Editor {
             }
             // Only the rows in view are loaded, so the backend finds the page.
             Column::Pages => {
-                self.flush(fx);
-                self.back.push(self.page.clone());
                 let by = isize::try_from(steps).unwrap_or(1);
-                fx.push(Effect::StepPage {
-                    by: if down { by } else { -by },
-                    leave: self.page.clone(),
-                });
-                self.loading = true;
+                self.step_page(if down { by } else { -by }, fx);
             }
         }
+    }
+
+    fn step_page(&mut self, by: isize, fx: &mut Vec<Effect>) {
+        self.flush(fx);
+        self.back.push(self.page.clone());
+        fx.push(Effect::StepPage {
+            by,
+            leave: self.page.clone(),
+        });
+        self.loading = true;
     }
 
     // ---- Keys ----------------------------------------------------------
@@ -795,6 +883,7 @@ impl Editor {
         if self.loading {
             return;
         }
+        self.leave_hidden_tasks(size);
         if self.popup.is_some() {
             self.popup_key(key, fx);
         } else if let Some(search) = &mut self.search {
@@ -820,6 +909,12 @@ impl Editor {
     /// A key in EDIT mode. While suggestions are open, the arrows, Enter,
     /// Tab and Esc are theirs; typing goes on and the list follows.
     fn edit_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
+        let cmd_enter = key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SUPER;
+        if cmd_enter || self.task_key.matches(key) {
+            self.suggest = None;
+            self.next_task_state();
+            return;
+        }
         if let Some(suggest) = &mut self.suggest {
             match key.code {
                 KeyCode::Up | KeyCode::Down => suggest.step(key.code == KeyCode::Down),
@@ -848,6 +943,24 @@ impl Editor {
         } else {
             self.suggest = None;
         }
+    }
+
+    /// The task key: moves the block with the cursor to its next state. The
+    /// cursor stays on its character.
+    fn next_task_state(&mut self) {
+        if !self.tasks {
+            self.set_alert("Task tracking is off".into());
+            return;
+        }
+        let (range, new) = next_state(&self.row().text);
+        self.edit(Kind::Structure, |rows, cursor| {
+            rows[cursor.row].text.replace_range(range.clone(), &new);
+            if cursor.at >= range.end {
+                cursor.at = cursor.at - range.len() + new.len();
+            } else if cursor.at > range.start {
+                cursor.at = cursor.at.min(range.start + new.len());
+            }
+        });
     }
 
     /// Opens, updates or closes the suggestions for the link at the cursor.
@@ -1275,20 +1388,26 @@ impl Editor {
         match key.code {
             KeyCode::Left => {
                 self.mode = Mode::Nav(match column {
-                    Column::Pages => Column::Editor,
+                    Column::Pages | Column::Tasks => Column::Editor,
                     _ => Column::Journals,
                 });
             }
             KeyCode::Right => {
                 self.mode = Mode::Nav(match column {
                     Column::Journals => Column::Editor,
+                    Column::Tasks => Column::Tasks,
                     _ => Column::Pages,
                 });
             }
-            KeyCode::Up | KeyCode::Down => self.step(column, down, 1, fx),
+            KeyCode::Up | KeyCode::Down => self.step(column, down, 1, size, fx),
             KeyCode::PageUp | KeyCode::PageDown => {
-                let rows = self.list_rows(size).max(1);
-                self.step(column, down, rows, fx);
+                let (days, pages) = self.list_rows(size);
+                let rows = if column == Column::Journals {
+                    days
+                } else {
+                    pages
+                };
+                self.step(column, down, rows.max(1), size, fx);
             }
             KeyCode::Enter if self.child.is_some() => {
                 let row = self.child.and_then(|row| self.children.get(row));
@@ -1498,6 +1617,12 @@ impl Editor {
                 } else if in_page {
                     let len = self.doc(regions.page.width).len();
                     scroll(&mut self.top, down, len);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if regions.tasks.contains(at) => {
+                let row = usize::from(mouse.row - regions.tasks.y);
+                if let Some(state) = STATES.get(row) {
+                    self.go((*state).to_string(), true, fx);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if in_pages => {

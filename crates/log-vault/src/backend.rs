@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use lv_core::{Block, is_journal_name, moved, name_key, parse, render};
+use lv_core::{Block, STATES, is_journal_name, moved, name_key, parse, render};
 use lv_store::{Db, Error, GraphInfo, Id, ImportOutcome, PageInfo, PageView};
 use zeroize::Zeroizing;
 
@@ -158,6 +158,8 @@ pub struct Lists {
     pub pages: Vec<String>,
     pub pages_top: usize,
     pub pages_total: usize,
+    /// How many blocks link to each task state, in the order of `STATES`.
+    pub tasks: [usize; STATES.len()],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,11 +571,16 @@ impl Backend {
             top = top.clamp((at + 1).saturating_sub(view.rows.max(1)), at);
         }
         top = top.min(total.saturating_sub(1));
+        let mut tasks = [0; STATES.len()];
+        for (count, state) in tasks.iter_mut().zip(STATES) {
+            *count = db.count_refs(graph, state)?;
+        }
         let lists = Lists {
             journals: db.journals_between(graph, &view.from, &view.to)?,
             pages: db.page_names(graph, top, view.rows)?,
             pages_top: top,
             pages_total: total,
+            tasks,
         };
         self.pages_top = top;
         Ok(lists)

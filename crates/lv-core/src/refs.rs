@@ -5,7 +5,10 @@ use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-/// One link: `[[name]]`, `#name` or `#[[name]]`.
+use crate::task::plain_state;
+
+/// One link: `[[name]]`, `#name`, `#[[name]]`, or a task state as a plain
+/// word at the start of a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefSpan {
     /// Byte range of the whole link, with its `[[ ]]` or `#`.
@@ -35,9 +38,18 @@ pub struct TypedLink {
     pub name: String,
 }
 
-/// Finds every reference in `content`, skipping inline code and fenced code.
+/// Finds every reference in `content`, the text of one block, skipping
+/// inline code and fenced code. A task state written as a plain word at its
+/// start (`TODO buy milk`) is one too.
 #[must_use]
 pub fn ref_spans(content: &str) -> Vec<RefSpan> {
+    let mut spans: Vec<RefSpan> = plain_state(content).into_iter().collect();
+    spans.extend(marked_spans(content));
+    spans
+}
+
+/// The references written with `[[ ]]` or `#`.
+fn marked_spans(content: &str) -> Vec<RefSpan> {
     let mut spans = Vec::new();
     for (start, line) in text_lines(content) {
         scan_line(line, line.len(), start, &mut spans);
@@ -159,7 +171,7 @@ fn after_space(line: &str, i: usize) -> bool {
 
 /// Punctuation that ends a sentence. At the end of a `#name` tag it is not
 /// part of the name.
-const TAG_TAIL: [char; 9] = [',', '.', ';', ':', '!', '?', ')', ']', '}'];
+pub(crate) const TAG_TAIL: [char; 9] = [',', '.', ';', ':', '!', '?', ')', ']', '}'];
 
 /// The link at the start of `text`, which starts with `[[`: how many bytes
 /// it uses, and its name. The link ends at the first `]]`. Spaces around the
@@ -207,11 +219,12 @@ pub fn rewrite_refs(content: &str, old: &str, new: &str) -> Option<String> {
 /// is written again in the form it had: `[[new]]` stays `[[ ]]`, `#new`
 /// stays a tag (`#[[Multi word]]` for a name with spaces), and the right
 /// amount of the original text is replaced so spacing around it is kept.
+/// A task state written as a plain word is left as it is: it has one spelling.
 /// `None` if nothing changed.
 pub fn map_refs(content: &str, mut rename: impl FnMut(&str) -> Option<String>) -> Option<String> {
     let mut out = String::new();
     let mut last = 0;
-    for span in ref_spans(content) {
+    for span in marked_spans(content) {
         let Some(new) = rename(&span.name) else {
             continue;
         };
@@ -233,7 +246,7 @@ pub fn map_refs(content: &str, mut rename: impl FnMut(&str) -> Option<String>) -
 /// back as the same name; otherwise (spaces, or punctuation at its end) it
 /// becomes `#[[name]]`. A `#[[ ]]` tag stays as it is: text may follow it
 /// directly, which a plain tag would swallow.
-fn write_link(original: &str, name: &str) -> String {
+pub(crate) fn write_link(original: &str, name: &str) -> String {
     let plain =
         !original.starts_with("#[[") && tag_name(name) == Some((name.len(), name.to_string()));
     if original.starts_with("[[") {

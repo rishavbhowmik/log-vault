@@ -19,6 +19,10 @@ pub const MIN_PASSWORD_CHARS: usize = 8;
 pub const FORM_PATH_ROW: u16 = 4;
 pub const FORM_FIRST_ROW: u16 = 6;
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "events are handled one at a time, never kept in bulk"
+)]
 pub enum Event {
     Key(KeyEvent),
     Mouse(MouseEvent),

@@ -31,6 +31,7 @@ A different file: `log-vault <path>`. Its folder must exist.
 - **No database yet:** the form is the usual create form (password, confirm, graph). The import becomes the database's first and only graph, under the name in *Graph*.
 - **A database exists:** the form asks for the password and the graph name. The import always goes into a **new graph**; your other graphs are not touched. A name another graph has is refused (`That name is already used`): type another one and the password again.
 - Logseq journals (`Dec 6th, 2026`) become log-vault journals (`2026-12-06`), and references to them follow.
+- Logseq tasks stay tasks: `TODO buy milk` comes in as it is. `NOW` becomes `DOING`.
 - A file that can't be read or converted: nothing is written, and the message says why. A new database is not created; an existing one opens as it was.
 - If storing the pages fails after that, none of them are kept and the status bar says `Import failed: …`. A database that was just being created stays, with its first graph empty.
 - The `.edn` file is not encrypted. Delete it when you are done.
@@ -39,7 +40,7 @@ A different file: `log-vault <path>`. Its folder must exist.
 Only exports from Logseq file graphs work for now. What exactly is converted: `docs/concepts.md`, *Import*.
 
 ## Editor
-Left: journals, one row per day, from today back (days with nothing written are dim). Middle: the open page. Right: all other pages, A→Z, each name after a `#`. Bottom: mode, keys, what is running in the background, and the graph you are in.
+Left: journals, one row per day, from today back (days with nothing written are dim). Middle: the open page. Right: how many tasks are in each state, and below that all other pages, A→Z, each name after a `#`. Bottom: mode, keys, what is running in the background, and the graph you are in.
 
 `Esc` switches between writing (EDIT) and moving around (NAV). That is the only mode key. In NAV the arrow keys take you anywhere.
 
@@ -54,6 +55,7 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 | `Backspace` at the start of a block | join it to the block above |
 | `Delete` at the end of a block | join the block below to it |
 | `Ctrl-Z` / `Ctrl-R` | undo / redo, for the whole page. On a Mac also `Cmd+Z` / `Cmd+Shift+Z`, if your terminal sends them (see *Cmd+Z on a Mac*) |
+| `Ctrl-T` | the block's next task state (see *Tasks*). Also `Cmd+Enter`, if your terminal sends it |
 | `Home` / `End` (`Ctrl-A` / `Ctrl-E`) | start / end of the row on screen |
 | `PageUp` / `PageDown` | the cursor a screenful up / down |
 | `Ctrl-K` | delete to the end of the line |
@@ -73,6 +75,16 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 - Undo is kept per page until you quit, also when you go to another page and come back. If the page was changed from somewhere else in between, its undo steps are dropped and the status bar says so.
 
 Every rule (what `Tab` does to the blocks below, how joins and pastes work, what one undo step is): `docs/concepts.md`, *The editor, in detail*.
+
+### Tasks
+A block is a task when it starts with `LATER`, `TODO`, `DOING` or `DONE`, or links to one of them: `TODO buy milk`, `buy milk #TODO`, `[[TODO]]`.
+
+- **`Ctrl-T`** moves the block on: nothing → `TODO` → `DOING` → `DONE` → nothing. `LATER` you type yourself; from there the key goes to `DOING`.
+- The plain word counts only as the first word of a block, in capitals. With `#` or `[[ ]]` it can be anywhere, in any case.
+- The **Tasks** box above the pages shows how many blocks each state has. Open a state to see them all, each in its own box: change them right there.
+- A `DONE` block is dim, except while the cursor is in it.
+- The four pages can't be renamed. On a short screen the box is not shown.
+- Turn it off on the options screen, *Task tracking*. The words and pages stay.
 
 ### Suggestions while typing a link
 Type `[[` or `#` and a small list of page names opens under the cursor. It narrows as you type the name.
@@ -111,6 +123,8 @@ The screen has three columns: journals, the page, pages. `Esc` starts you in the
 | `←` / `→` | the column to the left / right |
 | `↑` / `↓` in journals | the day after / before. It opens as you move, written or not |
 | `↑` / `↓` in pages | the page above / below. It opens as you move |
+| `↑` on the first page | into the Tasks box. `↓` on DONE goes back to the pages |
+| `↑` / `↓` in the Tasks box | the state above / below. It opens as you move |
 | `↑` / `↓` in the page | the box above / below (own text, the rows of the hierarchy list, then each linked reference) |
 | `PageUp` / `PageDown` | a screenful at a time, in journals and pages |
 | `Enter` or `Esc` | write, in the selected page and box |
@@ -160,20 +174,20 @@ The lists only load the rows you can see, however many journals and pages there 
    - Changing only the case (*Rust* to *rust*) is fine.
 3. If the name already exists, you are asked to merge: `y` moves this page's blocks to the end of that page; `n` cancels. If pages under it land on existing pages too, you are asked once for all of them.
 
-Not allowed: renaming a journal, renaming to a date, an empty name, a name that holds `[[` or `]]` or starts with `[` or ends with `]`, the name the page already has (`That is the current name`), and a name the pages under it could not keep, such as one ending in `/` (`Pages under it can't keep that name`). A single `[` or `]` inside a name is fine. Spaces at the ends of the name are dropped.
+Not allowed: renaming a journal or a task state (*LATER*, *TODO*, *DOING*, *DONE*), renaming to a date, an empty name, a name that holds `[[` or `]]` or starts with `[` or ends with `]`, the name the page already has (`That is the current name`), and a name the pages under it could not keep, such as one ending in `/` (`Pages under it can't keep that name`). A single `[` or `]` inside a name is fine. Spaces at the ends of the name are dropped.
 
 ### When pages disappear
 A page with no text of its own and no references left is removed. The status bar says so: `Removed page "Alice": no content, no references`. The page you are on is only checked when you leave it.
 
 ### Mouse
 - Click a field to type in it.
-- Click a journal or a page to open it. In the graphs list, click a graph to open it, or *+ New graph* to name a new one.
+- Click a journal, a page or a task state to open it. In the graphs list, click a graph to open it, or *+ New graph* to name a new one.
 - Click in the text to put the cursor there. Click a link (`[[x]]` or `#x`) to open its page.
 - Click a row of the hierarchy list, or a part of a title like `a / b / c`, to open that page.
 - The wheel scrolls what is under the pointer.
 
 ### Options
-`o` in NAV mode. `↑` `↓` select a setting, `←` `→`, `Enter` or `Space` change it, `Esc` closes. For the undo and redo keys: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter. Cmd can have Shift too. For the search key: `Enter`, then one plain letter.
+`o` in NAV mode. `↑` `↓` select a setting, `←` `→`, `Enter` or `Space` change it, `Esc` closes. For the undo, redo and task keys: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter. Cmd can have Shift too. For the search key: `Enter`, then one plain letter.
 
 A change works at once and is written to the config file at once. Your comments and layout in that file are kept.
 
@@ -189,9 +203,13 @@ focused_block = true          # the block you are typing in
 titles = false                # long page names in box titles
 pages_list = false            # long names in the pages list
 
+[tasks]
+enabled = true                # the Tasks box and the task key
+
 [keys]
 undo = "ctrl-z"               # "ctrl-<letter>", "alt-<letter>", "cmd-<letter>" or "cmd-shift-<letter>"
 redo = "ctrl-r"
+task = "ctrl-t"               # the block's next task state
 search = "f"                  # one letter, pressed in NAV mode. Not r, g, o or u
 
 [theme]
@@ -200,7 +218,7 @@ border = "darkgray"
 error  = "red"
 ```
 - Text that is not wrapped is cut with `…`. The block you are typing in scrolls sideways instead.
-- Letters that already do something (like `q`, `c`, `x`, `y`) can't be used for undo or redo.
+- Letters that already do something (like `q`, `c`, `x`, `y`) can't be used for undo, redo or task. The three must be different.
 - A mistake in the file: defaults are used and a one-line warning is shown. The options screen will not write to a file with a mistake in it: fix the file first.
 
 ### Cmd+Z on a Mac
@@ -234,13 +252,17 @@ Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, n
   chars = "\u0012"
   ```
 
+**`Cmd+Enter`** (the next task state) also depends on the terminal, and is not tried in any of them. Many use it for their own windows, such as full screen. `log-vault --keys` shows whether it arrives. If it doesn't, use `Ctrl-T`, or make the terminal send Ctrl-T for it in the same way: hex code `0x14` in iTerm2, `chars = "\u0014"` for the key `Return` in Alacritty. A terminal that sends it as a plain `Enter` starts a new block.
+
 ## If something goes wrong
 | You see | Meaning |
 |---|---|
 | `Wrong password, or not a log-vault database` | The file can't be decrypted with that password. |
 | `Enter a name` | A page or graph name was left empty. |
 | `Names can't hold [[ or ]], or start with [ or end with ]` | A page name that could not be written as a link. `a]b` is fine; `a]` is not. |
-| `This database was made by an older log-vault. Create a new one and import again.` | The file's tables have an older shape. It is not changed. Move it aside, create a new database, and import your Logseq export again. |
+| `This database was made by an older log-vault. Create a new one and import again.` | The file was made for older rules. It is not changed. Move it aside, create a new database, and import your Logseq export again. |
+| `Task tracking is off` | You pressed the task key while *Task tracking* is off. Turn it on in the options (`o` in NAV). |
+| `A task state can't be renamed` | *LATER*, *TODO*, *DOING* and *DONE* keep their names. |
 | `That folder doesn't exist` | Only with `log-vault <path>`: create the folder first. |
 | `Couldn't save: … Ctrl-Q again quits without saving` | Saving failed while quitting. Press `Ctrl-Q` again to leave anyway (the unsaved text is lost), or any other key to stay. |
 | `Import failed: …` | The import file was read, but its pages could not be stored. None of them are kept. |

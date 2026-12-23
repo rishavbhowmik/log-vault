@@ -124,6 +124,29 @@ fn the_first_spelling_wins() {
 }
 
 #[test]
+fn task_words_are_kept_and_now_is_doing() {
+    // `[[todo]]` is met first; the plain words are still written in capitals.
+    assert_eq!(
+        import(&[(
+            "A",
+            &[
+                "[[todo]]",
+                "TODO x",
+                "NOW y",
+                "NOWHERE",
+                "in NOW",
+                "WAITING z"
+            ]
+        )]),
+        [page(
+            "A",
+            "- [[todo]]\n- TODO x\n- DOING y\n- NOWHERE\n- in NOW\n- WAITING z"
+        )]
+    );
+    assert_eq!(lv_core::state_of("DOING y"), Some("DOING"));
+}
+
+#[test]
 fn journals_become_dates() {
     assert_eq!(
         import(&[

@@ -5,7 +5,7 @@ use ratatui::style::Color;
 
 use crate::config::{COLORS, Change, Config, KeyBind, Setting, search_key};
 
-pub const ROWS: [&str; 11] = [
+pub const ROWS: [&str; 13] = [
     "Wrap blocks",
     "Wrap the focused block",
     "Wrap titles",
@@ -14,13 +14,17 @@ pub const ROWS: [&str; 11] = [
     "Accent colour",
     "Border colour",
     "Error colour",
+    "Task tracking",
     "Undo key",
     "Redo key",
+    "Task key",
     "Search key",
 ];
 /// The rows from here on are keys: Enter, then the new key.
-pub const UNDO: usize = 8;
-const SEARCH: usize = 10;
+pub const UNDO: usize = 9;
+const REDO: usize = 10;
+const TASK: usize = 11;
+const SEARCH: usize = 12;
 
 #[derive(Default)]
 pub struct Options {
@@ -51,9 +55,11 @@ pub fn shown(config: &Config, row: usize) -> String {
         5 => color_name(config.accent),
         6 => color_name(config.border),
         7 => color_name(config.error),
+        8 => yes_no(config.tasks),
         UNDO => config.undo.label(),
-        SEARCH => config.search.to_string(),
-        _ => config.redo.label(),
+        REDO => config.redo.label(),
+        TASK => config.task.label(),
+        _ => config.search.to_string(),
     }
 }
 
@@ -91,9 +97,9 @@ impl Options {
     /// Steps the selected setting to its next (or previous) value.
     fn change(&mut self, forward: bool, config: &mut Config) -> Outcome {
         let change = |table, key, value| Outcome::Changed(Change { table, key, value });
-        let toggle = |on: &mut bool, key| {
+        let toggle = |on: &mut bool, table, key| {
             *on = !*on;
-            change("wrap", key, Setting::Bool(*on))
+            change(table, key, Setting::Bool(*on))
         };
         let mut color = |slot: &mut Color, key| {
             let Some(index) = color_index(*slot) else {
@@ -106,10 +112,10 @@ impl Options {
             change("theme", key, Setting::Text(name.into()))
         };
         match self.selected {
-            0 => toggle(&mut config.wrap.blocks, "blocks"),
-            1 => toggle(&mut config.wrap.focused_block, "focused_block"),
-            2 => toggle(&mut config.wrap.titles, "titles"),
-            3 => toggle(&mut config.wrap.pages_list, "pages_list"),
+            0 => toggle(&mut config.wrap.blocks, "wrap", "blocks"),
+            1 => toggle(&mut config.wrap.focused_block, "wrap", "focused_block"),
+            2 => toggle(&mut config.wrap.titles, "wrap", "titles"),
+            3 => toggle(&mut config.wrap.pages_list, "wrap", "pages_list"),
             4 => {
                 let percent = &mut config.editor_width_percent;
                 *percent = if forward { *percent + 1 } else { *percent - 1 }.clamp(20, 90);
@@ -118,6 +124,7 @@ impl Options {
             5 => color(&mut config.accent, "accent"),
             6 => color(&mut config.border, "border"),
             7 => color(&mut config.error, "error"),
+            8 => toggle(&mut config.tasks, "tasks", "enabled"),
             _ => Outcome::Nothing,
         }
     }
@@ -146,19 +153,26 @@ impl Options {
                 }
             };
         }
-        let undo = self.selected == UNDO;
-        let other = if undo { config.redo } else { config.undo };
+        let mut keys = [
+            (UNDO, "undo", &mut config.undo),
+            (REDO, "redo", &mut config.redo),
+            (TASK, "task", &mut config.task),
+        ];
+        let selected = self.selected;
+        let taken = |bind| {
+            keys.iter()
+                .any(|(row, _, key)| *row != selected && **key == bind)
+        };
         match KeyBind::pressed(key) {
-            Ok(bind) if bind == other => {
+            Ok(bind) if taken(bind) => {
                 self.error = Some(format!("{} is already used", bind.label()));
             }
             Ok(bind) => {
-                let (slot, name) = if undo {
-                    (&mut config.undo, "undo")
-                } else {
-                    (&mut config.redo, "redo")
+                let Some((_, name, slot)) = keys.iter_mut().find(|(row, ..)| *row == selected)
+                else {
+                    return Outcome::Nothing;
                 };
-                *slot = bind;
+                **slot = bind;
                 return Outcome::Changed(Change {
                     table: "keys",
                     key: name,

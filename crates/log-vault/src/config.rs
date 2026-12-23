@@ -28,7 +28,7 @@ pub const COLORS: [&str; 16] = [
 ];
 
 /// Ctrl + these letters already do something (or are how a terminal sends
-/// Tab, Enter and Backspace), so they can't be given to undo or redo.
+/// Tab, Enter and Backspace), so they can't be given to undo, redo or task.
 const TAKEN: &str = "qfocxyaekjimh";
 
 /// Letters NAV mode already uses, so the search key can't be one of them.
@@ -200,6 +200,10 @@ pub struct Config {
     pub wrap: Wrap,
     pub undo: KeyBind,
     pub redo: KeyBind,
+    /// Moves a block to its next task state.
+    pub task: KeyBind,
+    /// Task tracking: the task key and the box with the states.
+    pub tasks: bool,
     /// The letter that opens search in NAV mode.
     pub search: char,
 }
@@ -219,6 +223,8 @@ impl Default for Config {
             },
             undo: KeyBind::ctrl('z'),
             redo: KeyBind::ctrl('r'),
+            task: KeyBind::ctrl('t'),
+            tasks: true,
             search: 'f',
         }
     }
@@ -250,7 +256,15 @@ struct File {
     #[serde(default)]
     wrap: WrapFile,
     #[serde(default)]
+    tasks: Tasks,
+    #[serde(default)]
     keys: Keys,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Tasks {
+    enabled: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -267,6 +281,7 @@ struct WrapFile {
 struct Keys {
     undo: Option<String>,
     redo: Option<String>,
+    task: Option<String>,
     search: Option<String>,
 }
 
@@ -321,6 +336,10 @@ impl Config {
         if let Some(key) = file.keys.redo {
             config.redo = KeyBind::parse(&key)?;
         }
+        if let Some(key) = file.keys.task {
+            config.task = KeyBind::parse(&key)?;
+        }
+        config.tasks = file.tasks.enabled.unwrap_or(config.tasks);
         if let Some(key) = file.keys.search {
             let mut letters = key.chars();
             config.search = match (letters.next(), letters.next()) {
@@ -328,8 +347,8 @@ impl Config {
                 _ => return Err("The search key must be one letter, a to z".into()),
             };
         }
-        if config.undo == config.redo {
-            return Err("undo and redo can't be the same key".into());
+        if config.undo == config.redo || config.task == config.undo || config.task == config.redo {
+            return Err("undo, redo and task must be three different keys".into());
         }
         Ok(config)
     }
@@ -481,6 +500,8 @@ mod tests {
             (KeyBind::CMD_UNDO, KeyBind::CMD_REDO)
         );
         assert_eq!(config.redo.to_string(), "cmd-shift-z");
+        let config = Config::parse("[tasks]\nenabled = false\n[keys]\ntask = \"alt-t\"").unwrap();
+        assert_eq!((config.tasks, config.task.label()), (false, "Alt-T".into()));
         assert_eq!(Config::parse("[keys]\nsearch = \"s\"").unwrap().search, 's');
         for bad in [
             "undo = \"ctrl-q\"",
@@ -488,6 +509,9 @@ mod tests {
             "undo = \"ctrl-zz\"",
             "undo = \"ctrl-shift-z\"",
             "undo = \"ctrl-r\"",
+            "undo = \"ctrl-t\"",
+            "task = \"ctrl-z\"",
+            "task = \"ctrl-r\"",
             "search = \"g\"",
             "search = \"u\"",
             "search = \"ff\"",

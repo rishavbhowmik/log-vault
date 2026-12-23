@@ -33,6 +33,8 @@ pub enum Error {
     InvalidName,
     #[error("Journals can't be renamed")]
     JournalRename,
+    #[error("A task state can't be renamed")]
+    StateRename,
     #[error("A page can't be renamed to a date")]
     DateName,
     #[error("Pages under it can't keep that name")]
@@ -137,8 +139,9 @@ pub struct Db {
     conn: Connection,
 }
 
-/// The shape of the tables. A database with another number is refused.
-const SCHEMA_VERSION: &str = "2";
+/// The shape of the tables, and what counts as a link in the reference
+/// index. A database with another number is refused.
+const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -240,7 +243,7 @@ impl Db {
     ///
     /// # Errors
     /// `Unlock` for a wrong password or a file that isn't a log-vault database.
-    /// `OldDatabase` for one made before the tables had their present shape.
+    /// `OldDatabase` for one with another schema number.
     pub fn open(path: &Path, password: &str) -> Result<Self> {
         if !path.is_file() {
             return Err(Error::Unlock);
@@ -406,6 +409,20 @@ impl Db {
             "SELECT count(*) FROM page WHERE graph_id = ?1 AND NOT is_journal
              AND (?2 IS NULL OR name_key < ?2)",
             (graph, name.map(name_key)),
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// How many blocks of the graph link to the page `name`.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn count_refs(&self, graph: Id, name: &str) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM block_ref r JOIN page p ON p.id = r.page_id
+             WHERE p.graph_id = ?1 AND p.name_key = ?2",
+            (graph, name_key(name)),
             |r| r.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(0))

@@ -166,6 +166,11 @@ impl Harness {
             self.key(KeyCode::Right);
             self.key(KeyCode::Right);
             for _ in 0..=self.editor().lists.pages_total {
+                // Above the first page is the box with the task states.
+                let lists = &self.editor().lists;
+                if lists.pages_top == 0 && lists.pages.first() == Some(&self.editor().page) {
+                    break;
+                }
                 self.key(KeyCode::Up);
             }
             while self.editor().page != page {
@@ -687,7 +692,7 @@ fn layout_mouse_and_spinner() {
     // Click a row of a list: that page opens. The first journal is today's.
     h.click(3, 1);
     assert_eq!(h.editor().page, TODAY);
-    h.click(80 - 22 + 3, 1);
+    h.click(80 - 22 + 3, 6 + 1); // under the box with the task states
     assert_eq!(h.editor().page, "Alice");
     h.click(3, 1);
 
@@ -713,6 +718,155 @@ fn layout_mouse_and_spinner() {
     // Typing is not blocked meanwhile.
     h.type_text("?");
     assert!(h.sections()[0].ends_with("!?"));
+}
+
+#[test]
+fn tasks_move_through_their_states() {
+    let mut h = Harness::in_editor();
+    h.type_text("buy milk\ncall [[Bob]]");
+    h.key(KeyCode::Up);
+    h.key(KeyCode::End);
+    h.key(KeyCode::Left);
+    let row = |h: &Harness| h.editor().sections[0].rows[0].text.clone();
+    let cursor_after = |h: &Harness| row(h)[..h.editor().cursor.at].to_string();
+
+    // Ctrl-T, or Cmd+Enter: the next state. The cursor stays on the `k`.
+    h.ctrl('t');
+    assert_eq!(cursor_after(&h), "TODO buy mil");
+    h.with(KeyModifiers::SUPER, KeyCode::Enter);
+    assert_eq!(cursor_after(&h), "DOING buy mil");
+    h.ctrl('t');
+    assert_eq!(row(&h), "DONE buy milk");
+    h.ctrl('t');
+    assert_eq!(cursor_after(&h), "buy mil");
+    // Each press is one step to undo.
+    h.ctrl('z');
+    h.ctrl('z');
+    assert_eq!(row(&h), "DOING buy milk");
+
+    // The box counts the blocks of each state after a save.
+    h.wait_for_save();
+    assert_eq!(h.editor().lists.tasks, [0, 0, 1, 0]);
+    let screen = h.screen();
+    for expected in [" Tasks ", "  LATER           0 │", "  DOING           1 │"] {
+        assert!(
+            screen.contains(expected),
+            "missing {expected:?} in:\n{screen}"
+        );
+    }
+
+    // While a link is typed the key still works, and closes the suggestions.
+    h.key(KeyCode::Down);
+    h.key(KeyCode::End);
+    h.type_text(" #TO");
+    h.ctrl('t');
+    assert!(h.editor().suggest.is_none());
+    assert_eq!(h.sections()[0], "- DOING buy milk\n- TODO call [[Bob]] #TO");
+
+    // A finished block is dim, but not while the cursor is in it.
+    h.ctrl('t');
+    h.ctrl('t');
+    let color = |h: &Harness, text: &str| {
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|frame| ui::render(&h.app, frame)).unwrap();
+        let rows: Vec<_> = terminal.backend().buffer().content().chunks(80).collect();
+        let row = rows.iter().find(|row| {
+            let line: String = row.iter().map(ratatui::buffer::Cell::symbol).collect();
+            line.contains(text)
+        });
+        row.unwrap()[14 + 2 + 2].fg
+    };
+    let (dim, plain) = (h.app.config.border, ratatui::style::Color::Reset);
+    assert_eq!(color(&h, "DONE call"), plain);
+    h.key(KeyCode::Up);
+    assert_eq!(
+        (color(&h, "DONE call"), color(&h, "DOING buy")),
+        (dim, plain)
+    );
+
+    // A click on a state opens its page. Its tasks are changed there too.
+    h.click(80 - 22 + 3, 3);
+    assert_eq!(h.editor().page, "DOING");
+    assert!(h.screen().contains("▶ DOING"));
+    assert_eq!(h.sections(), ["", "- DOING buy milk"]);
+    h.key(KeyCode::Down);
+    h.ctrl('t');
+    h.wait_for_save();
+    assert_eq!(h.editor().lists.tasks, [0, 0, 0, 2]);
+
+    // The link index holds the plain word, so it is a link to follow.
+    h.ctrl(']');
+    assert_eq!(h.editor().page, "DONE");
+    // A state's page keeps its name.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('r'));
+    h.type_text("x\n");
+    assert!(
+        h.screen().contains("✗ A task state can't be renamed"),
+        "{}",
+        h.screen()
+    );
+    h.key(KeyCode::Esc);
+}
+
+#[test]
+fn task_tracking_can_be_turned_off() {
+    let mut h = Harness::in_editor();
+    h.type_text("DONE one\ntwo");
+    h.wait_for_save();
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down); // from the journal to the first page
+    h.key(KeyCode::Up);
+    assert!(matches!(h.editor().mode, Mode::Nav(Column::Tasks)));
+
+    // Off: the box goes, and the pages list has the focus and the whole column.
+    h.key(KeyCode::Char('o'));
+    for _ in 0..8 {
+        h.key(KeyCode::Down);
+    }
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Esc);
+    let written = std::fs::read_to_string(h.config_file()).unwrap();
+    assert_eq!(written, "[tasks]\nenabled = false\n");
+    h.send(Event::Tick);
+    assert!(matches!(h.editor().mode, Mode::Nav(Column::Pages)));
+    let regions = h.editor().regions((80, 20));
+    assert_eq!((regions.tasks_frame.height, regions.pages_frame.y), (0, 0));
+    assert!(!h.screen().contains(" Tasks "));
+
+    // The keys only say so: no change, and no new block.
+    h.open(TODAY);
+    let before = h.sections();
+    h.ctrl('t');
+    assert_eq!(h.editor().alert.as_deref(), Some("Task tracking is off"));
+    h.with(KeyModifiers::SUPER, KeyCode::Enter);
+    assert_eq!(h.sections(), before);
+    // The words are links all the same.
+    assert_eq!(h.editor().lists.pages, ["DONE"]);
+}
+
+#[test]
+fn the_tasks_box_needs_room() {
+    let mut h = Harness::in_editor();
+    h.type_text("- [[A]]");
+    h.open("A");
+    let boxes = |h: &Harness, height: u16| {
+        let regions = h.editor().regions((80, height));
+        (regions.tasks.height, regions.pages.height)
+    };
+    // The last row is the status bar.
+    assert_eq!((boxes(&h, 14), boxes(&h, 13)), ((4, 5), (0, 10)));
+
+    // The box goes away while it has the focus: the pages list gets it.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Up);
+    assert_eq!(h.editor().page, "DONE");
+    h.send(Event::Resize(80, 13));
+    h.key(KeyCode::Up);
+    assert!(matches!(h.editor().mode, Mode::Nav(Column::Pages)));
+    assert_eq!(h.editor().page, "A");
 }
 
 #[test]
@@ -760,7 +914,15 @@ fn arrows_reach_every_day_page_and_box() {
         (KeyCode::Down, "A"),
         (KeyCode::Down, "B"),
         (KeyCode::Up, "A"),
-        (KeyCode::Up, "A"),
+        // Above the first page: the task states, and back.
+        (KeyCode::Up, "DONE"),
+        (KeyCode::Up, "DOING"),
+        (KeyCode::PageUp, "LATER"),
+        (KeyCode::Up, "LATER"),
+        (KeyCode::Down, "TODO"),
+        (KeyCode::Down, "DOING"),
+        (KeyCode::Down, "DONE"),
+        (KeyCode::Down, "A"),
     ] {
         h.key(key);
         assert_eq!(h.editor().page, expected);
@@ -1326,9 +1488,12 @@ fn options_change_settings_and_keep_your_file() {
     assert!(file(&h).contains("accent = \"green\" # loud\n"));
 
     // A key: Enter, then the key. One that is taken is refused.
-    for _ in 0..3 {
+    for _ in 0..4 {
         h.key(KeyCode::Down);
     }
+    h.key(KeyCode::Enter);
+    h.ctrl('t');
+    assert!(h.screen().contains("Ctrl-T is already used"));
     h.key(KeyCode::Enter);
     h.ctrl('r');
     assert!(h.screen().contains("Ctrl-R is already used"));

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lv_core::{
     Block, is_journal_name, is_under, is_valid_name, match_blocks, moved, name_key, ref_spans,
-    rewrite_refs,
+    rewrite_refs, state_index,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -154,8 +154,8 @@ impl Db {
     /// the end of that page, and the renamed page is removed.
     ///
     /// # Errors
-    /// `EmptyName`, `InvalidName`, `DateName`, `JournalRename`, `NotFound`,
-    /// `MergeNeeded`. `ChildNames` if a page under `old` could not be a page
+    /// `EmptyName`, `InvalidName`, `DateName`, `JournalRename`, `StateRename`,
+    /// `NotFound`, `MergeNeeded`. `ChildNames` if a page under `old` could not be a page
     /// under `new`.
     pub fn rename_page(
         &mut self,
@@ -176,6 +176,10 @@ impl Db {
         }
         if is_journal_name(old) {
             return Err(Error::JournalRename);
+        }
+        // `TODO` as a plain word is always the page TODO: no other name fits it.
+        if state_index(old).is_some() {
+            return Err(Error::StateRename);
         }
         let tx = self.conn.transaction()?;
 

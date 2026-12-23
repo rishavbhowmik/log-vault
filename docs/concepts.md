@@ -13,6 +13,7 @@ How log-vault works and why it is built this way. This is the lasting reference.
 | **Block** | One entry of a page: a `- ` bullet, its extra lines, and its child blocks. |
 | **Reference** | `[[Page name]]` or `#name` inside a block. It links that block to the page. |
 | **Tag** | A reference written as `#name`. Nothing else is different about it. |
+| **Task** | A block that links to one of the pages *LATER*, *TODO*, *DOING* and *DONE*, its state. See *Tasks*. |
 
 ---
 
@@ -217,6 +218,7 @@ Block after:    - top x
   - Why not at the ends: `[see [[Rust]]]` must link to *Rust*, not to *Rust]*. With this rule every allowed name reads back as itself from `[[name]]`.
   - `[[[Go]]` links to *Go*: of a run of `[`, the last two open the link.
 - **What is not a link is plain text** and stays where it is: `[[]]`, `[[ ]]`, `[[x` with no `]]` after it, `[[ [abc]]`.
+- **One kind of link has no `[[ ]]` or `#`:** a task state as the first word of a block, `TODO buy milk` (see *Tasks*).
 - `[[ ]]` inside `` `inline code` `` or inside a ```` ``` ```` fenced code block is not a reference. It is just text. A single `` ` `` with no second one on the line is not code.
 - `[[2026-12-01]]` references that day's journal, which creates it if needed. A reference can create a journal for a future date too.
 
@@ -288,6 +290,7 @@ The list has **one row per day**, newest at the top, going back without end. It 
 
 ## Pages and the pages list (right)
 
+- Above it is the box with the task states (see *Tasks*).
 - The right list holds every page that is not a journal, A→Z.
 - Each name starts with a drawn `# `, like the `- ` of a block. When a long name wraps, its other rows line up under the name, after the `# `, so every name visibly starts at the left.
 - **Only the rows on screen are loaded.** The app asks for "rows *top* to *top + height*" of the A→Z list (`LIMIT`/`OFFSET` on the page-name index), plus the total count. With 10 pages or 50,000, the list holds only what fits on screen.
@@ -345,6 +348,38 @@ How the pages under one are found, with no table of their own: every key that st
 
 ---
 
+## Tasks
+
+A block is a task when it links to a state: one of the pages *LATER*, *TODO*, *DOING* and *DONE*. There is no other kind of data behind it. `lv-core` owns the states and all the rules here.
+
+- **Written as in Logseq,** a state is the first word of the block: `TODO buy milk`. It must be at the very start, in capitals, and followed by white space or nothing. So `Todo buy milk`, `TODO: buy milk` and `buy milk TODO` are plain text, and so is `## TODO x`.
+- **Written as a link,** it can be anywhere in the block and in any case: `buy milk #todo`, `[[TODO]]`, `#[[TODO]]`.
+- **All forms are the same link.** The plain word is found by the same function as every other link, so it is in the reference index, creates the page, shows under its linked references, and opens with `Ctrl-]` or a click.
+- **A block with two states** is on both pages and in both counts. Its own state is the first one in the text.
+- Not everything you write is meant as a task: a block that begins `DONE deal` is one too. Logseq does the same.
+
+### The task key
+`Ctrl-T` moves the block with the cursor on: no state → TODO → DOING → DONE → no state. LATER goes to DOING, like TODO; the key never writes LATER.
+
+- A block with no state gets the plain word: `TODO buy milk`. A state that is there is changed in place and keeps its form: `#todo` becomes `#DOING`.
+- After DONE the state is taken out with the one space after it, so four presses give back the text you began with. Two words or two lines never join.
+- A block that starts with a code fence gets `TODO` on a line of its own. On the line of the fence it would break the fence.
+- The cursor stays on its character. One press is one undo step.
+- `Cmd+Enter`, Logseq's key, does the same where the terminal sends it (see *Ctrl-Z and Cmd+Z*).
+
+### The Tasks box
+Above the pages list: the four states, always all four, each with the number of blocks in the graph that link to it. Each number is one count in the reference index, and they are refreshed together with the lists. Nothing is ever taken off the DONE count by itself.
+
+- In NAV, `↑` from the first page of the list goes into the box, and `↓` from DONE goes to the first page. As in the pages list, a row opens as you move to it.
+- The box needs 6 rows and leaves the pages list at least 5. On a shorter screen it is not shown.
+- A DONE block is drawn dim, except while the cursor is in it.
+
+**A state's page can't be renamed** (`A task state can't be renamed`), not even its case: the plain word `TODO` is always the page *TODO*, so no other name would fit it. Another page can be renamed to *TODO*: it merges, and its links become tasks. If the first link ever written was `#todo`, the page is named *todo*. The box still says TODO.
+
+**Turned off** (`[tasks] enabled = false`), the box, the dimming and the key are gone. The words are still links and the pages are still there, because the setting is about the screen, and the reference index must not depend on it.
+
+---
+
 ## Rename and merge
 
 - Renaming *Alice* to *Alicia* rewrites every link to *Alice* (`[[Alice]]` to `[[Alicia]]`) everywhere in the graph. It finds those blocks through the reference index, so only blocks that really mention *Alice* are read and written.
@@ -354,6 +389,7 @@ How the pages under one are found, with no table of their own: every key that st
 - **The pages under it are renamed with it:** *a* to *z* also makes *a/b* into *z/b* and *a/b/c* into *z/b/c*, and rewrites every link to them. Only the start of each name changes; the rest stays as written. A parent with no page of its own can be renamed too: its pages move.
 - **Refused: a name its pages could not sit under.** Renaming *a* to `x/` would make *a/b* into `x//b`, which is under nothing (`Pages under it can't keep that name`). A page with nothing under it can take such a name.
 - **If *Alicia* already exists, the pages are merged** after you confirm: *Alice*'s blocks move to the end of *Alicia*, keeping their identity, all references point to *Alicia*, and *Alice* is deleted. *Alicia* keeps its spelling. When pages under it land on existing pages too, you are asked once for all of them (`"z/b" and 2 more already exist`), and each pair is merged.
+- **Refused: a task state** (see *Tasks*).
 - All of it is one transaction: you never see half a rename.
 
 ---
@@ -450,7 +486,7 @@ block_text the search index over block.content  (FTS5)
 
 `name` is the page's name as shown. `name_key` is the same name in lower case (see *Names ignore case*); it is what makes two spellings one page, and what the lists are sorted by. It is made in Rust, not in SQL: SQLite's own `lower()` and `NOCASE` know only English letters.
 
-The schema version is 2. There is no upgrade from another version: such a database is refused when it opens (`This database was made by an older log-vault…`) and is not changed.
+The schema version is 3. It changes when the tables do, and when what counts as a link does: the reference index of an older file would not match its text. There is no upgrade from another version: such a database is refused when it opens (`This database was made by an older log-vault…`) and is not changed.
 
 ### The search index
 `block_text` is an SQLite FTS5 table over the text of every block. It is what makes text search fast (see *Search*).
@@ -526,7 +562,9 @@ file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name +
 | A block's properties, exported as `{:owner #{"Rishav"} :year "2026"}` | Lines `owner:: [[Rishav]]` and `year:: 2026` at the end of the block | Logseq exports properties apart from the text. They are written back as text so nothing is lost. Values exported as a set were page references in Logseq, so they are here too. Logseq's own `id` and `collapsed` are left out. |
 | Page properties | A first block holding those lines | |
 | `#tag`, `#[[multi word]]` | The same text, and a link | Tags are links here too, so they follow the renames above: `#RUST` becomes `#rust` when `rust` was written first, and `#[[Dec 4th, 2026]]` becomes `#[[2026-12-04]]`. Each keeps its form. |
-| `TODO`, `SCHEDULED:`, `((block ref))` | The same text | log-vault doesn't understand these yet. Kept as text, nothing is lost. |
+| `TODO`, `LATER`, `DOING`, `DONE` at the start of a block | The same text, and a task | Both apps write a state this way (see *Tasks*). |
+| `NOW` at the start of a block | `DOING` | It is Logseq's other word for the same state. |
+| `WAITING`, `CANCELED`, `SCHEDULED:`, `((block ref))` | The same text | log-vault doesn't understand these yet. Kept as text, nothing is lost. |
 | Empty blocks without children | Dropped | Logseq leaves many behind. |
 | Page name that is not allowed here (`[[`, `]]`, `[` first, `]` last), also inside a property value | Its `[` `]` become `(` `)`; a line break becomes a space | A name that is allowed, such as `a]b`, is kept as written. |
 | A page referenced but never written | Exists while something references it | The normal page rule. |
@@ -599,6 +637,6 @@ If there is one, the name so far is sent to the database worker (numbered, like 
 ## EDIT and NAV
 
 - **EDIT:** typing goes into the block with the cursor.
-- **NAV:** `Esc` from EDIT. The screen is three columns: journals, the page, pages. `←` `→` choose a column, `↑` `↓` move in it: day to day, box to box, page to page. `Enter` or `Esc` goes back to writing. `f` opens search, `o` the options.
+- **NAV:** `Esc` from EDIT. The screen is three columns: journals, the page, pages. `←` `→` choose a column, `↑` `↓` move in it: day to day, box to box, page to page, and above the first page the task states. `Enter` or `Esc` goes back to writing. `f` opens search, `o` the options.
 
 `Esc` is the only mode key. Key details are in `docs/manual.md`.

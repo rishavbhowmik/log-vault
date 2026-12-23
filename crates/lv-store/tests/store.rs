@@ -431,6 +431,39 @@ fn names_ignore_case() {
 }
 
 #[test]
+fn task_states_are_pages() {
+    let mut t = TempDb::new();
+    let g = t.graph;
+    let counts = |t: &TempDb| lv_core::STATES.map(|state| t.db.count_refs(g, state).unwrap());
+    assert_eq!(counts(&t), [0; 4]);
+    // Written any way, a state is a link to its page. One block counts once.
+    t.save(
+        "2026-12-06",
+        "- TODO plain #todo\n- a #TODO\n  - b #[[Todo]]\n- c [[todo]]\n- no TODO\n- DONE",
+    );
+    t.save("Trip", "- LATER pack\n- DOING book");
+    assert_eq!(counts(&t), [1, 4, 1, 1]);
+    assert_eq!(t.db.load_page(g, "TODO").unwrap().linked.len(), 1);
+
+    // Another page may be renamed; its tasks stay tasks.
+    t.db.rename_page(g, "Trip", "Holiday", false, None).unwrap();
+    assert_eq!(counts(&t), [1, 4, 1, 1]);
+    t.save("Holiday", "- pack");
+    assert_eq!(counts(&t), [0, 4, 0, 1]);
+
+    // A state's page keeps its name.
+    for (old, new) in [("TODO", "Someday"), ("todo", "ToDo")] {
+        let refused = t.db.rename_page(g, old, new, true, None).unwrap_err();
+        assert_eq!(refused.to_string(), "A task state can't be renamed");
+    }
+    // Merging into one makes its links tasks. The plain word stays plain.
+    t.save("Trip", "- see [[Holiday]]");
+    t.db.rename_page(g, "Holiday", "TODO", true, None).unwrap();
+    assert_eq!(t.text("Trip"), "- see [[TODO]]");
+    assert_eq!(counts(&t), [0, 5, 0, 1]);
+}
+
+#[test]
 fn a_hierarchy_is_read_from_the_names() {
     let mut t = TempDb::new();
     let g = t.graph;
@@ -601,7 +634,8 @@ enum Op {
 }
 
 /// Pages first, then journals. `A` and `a` are one page; `A/b` is under it.
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 9] = [
+    "todo",
     "A",
     "B",
     "a",
@@ -611,8 +645,11 @@ const NAMES: [&str; 8] = [
     "2026-01-01",
     "2026-01-02",
 ];
-const PAGES: usize = 6;
-const CONTENT: [&str; 14] = [
+const PAGES: usize = 7;
+const CONTENT: [&str; 17] = [
+    "TODO x",
+    "DONE",
+    "LATER #a [[todo]]",
     "[[a]] and [[a/B]]",
     "#B/c/d [[b/C]]",
     "",
@@ -714,7 +751,7 @@ proptest! {
                     Op::Rename { from, to } => {
                         match t.db.rename_page(g, NAMES[from], NAMES[to], true, Some(&open)) {
                             Ok(_) => if let Some(to) = lv_core::moved(&open, NAMES[from], NAMES[to]) { open = to; },
-                            Err(Error::NotFound | Error::InvalidName | Error::EmptyName) => {}
+                            Err(Error::NotFound | Error::InvalidName | Error::EmptyName | Error::StateRename) => {}
                             Err(other) => prop_assert!(false, "rename failed: {other}"),
                         }
                     }

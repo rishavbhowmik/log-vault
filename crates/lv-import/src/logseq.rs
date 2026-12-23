@@ -194,7 +194,7 @@ fn page_blocks(page: &Value) -> Vec<Block> {
         };
         *level = rest;
         let content = block.get("block/content").and_then(Value::as_str);
-        let mut lines = vec![content.unwrap_or("").replace("\r\n", "\n")];
+        let mut lines = vec![now_is_doing(content.unwrap_or("").replace("\r\n", "\n"))];
         lines.extend(property_lines(block));
         blocks.push(Block {
             depth: levels.len() - 1,
@@ -203,6 +203,17 @@ fn page_blocks(page: &Value) -> Vec<Block> {
         levels.push(children(block));
     }
     blocks
+}
+
+/// Logseq's NOW is the DOING of its other set of task words. The words both
+/// apps have are kept as they are: they are read the same here.
+fn now_is_doing(content: String) -> String {
+    match content.strip_prefix("NOW") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+            format!("DOING{rest}")
+        }
+        _ => content,
+    }
 }
 
 /// Logseq takes `key:: value` lines out of the text and exports them as a
