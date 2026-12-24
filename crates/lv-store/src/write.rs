@@ -9,8 +9,8 @@ use lv_core::{
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{
-    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, children,
-    graph_name, load_blocks, page_id, page_named, subtree_end,
+    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, block_page,
+    children, graph_name, load_blocks, page_id, page_named, subtree_end,
 };
 
 /// A block to store: the old id it continues (if any), its depth and content.
@@ -73,13 +73,7 @@ impl Db {
     ) -> Result<(Outcome, Vec<Id>)> {
         let tx = self.conn.transaction()?;
         let first = *roots.first().ok_or(Error::NotFound)?;
-        let page: Id = tx
-            .query_row(
-                "SELECT b.page_id FROM block b JOIN page p ON p.id = b.page_id WHERE b.id = ?1 AND p.graph_id = ?2",
-                params![first, graph],
-                |r| r.get(0),
-            )
-            .map_err(|_| Error::NotFound)?;
+        let page = block_page(&tx, graph, first)?;
         let old = load_blocks(&tx, page)?;
 
         // Locate the range [start, end) the roots cover, and check they are
@@ -400,17 +394,17 @@ fn write_blocks(
 ) -> Result<Vec<Id>> {
     let old_by_id: HashMap<Id, &StoredBlock> = old.iter().map(|b| (b.id, b)).collect();
     let mut ids = Vec::with_capacity(plan.len());
-    let mut ancestors: Vec<Id> = Vec::new(); // ids of the current block's ancestors
+    let mut path: Vec<Id> = Vec::new(); // the blocks above the current one, outermost first
     let mut next_position: Vec<i64> = Vec::new(); // per depth, under the current parent
 
     for &(keep, depth, content) in plan {
-        let depth = depth.min(ancestors.len());
-        ancestors.truncate(depth);
+        let depth = depth.min(path.len());
+        path.truncate(depth);
         next_position.truncate(depth + 1);
         if next_position.len() == depth {
             next_position.push(0);
         }
-        let parent = ancestors.last().copied();
+        let parent = path.last().copied();
         let position = next_position[depth];
         next_position[depth] += 1;
 
@@ -437,7 +431,7 @@ fn write_blocks(
             id
         };
         ids.push(id);
-        ancestors.push(id);
+        path.push(id);
     }
 
     let kept: HashSet<Id> = ids.iter().copied().collect();

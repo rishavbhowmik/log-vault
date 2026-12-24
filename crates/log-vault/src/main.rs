@@ -97,8 +97,6 @@ fn main() -> Result<()> {
     result
 }
 
-/// The export file to import and the database file, as given on the command
-/// line. `None` if the arguments make no sense.
 /// `--keys`: shows what the terminal sends for each key, to find out
 /// whether a key (Cmd+Z, Shift+Enter) can reach the app at all. Opens no
 /// database.
@@ -136,6 +134,8 @@ fn show_keys() -> Result<()> {
     Ok(shown?)
 }
 
+/// The export file to import and the database file, as given on the command
+/// line. `None` if the arguments make no sense.
 fn arguments(
     mut args: impl Iterator<Item = OsString>,
 ) -> Option<(Option<String>, Option<PathBuf>)> {

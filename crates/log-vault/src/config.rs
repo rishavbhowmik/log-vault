@@ -29,7 +29,7 @@ pub const COLORS: [&str; 16] = [
 
 /// Ctrl + these letters already do something (or are how a terminal sends
 /// Tab, Enter and Backspace), so they can't be given to undo, redo or task.
-const TAKEN: &str = "qfocxyaekjimh";
+const TAKEN: &str = "qfocxyaekjimhb";
 
 /// Letters NAV mode already uses, so the search key can't be one of them.
 const NAV_LETTERS: &str = "rgou";

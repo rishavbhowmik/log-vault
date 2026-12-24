@@ -360,7 +360,8 @@ fn page_area(
             } => {
                 let block = &editor.sections[section].rows[row];
                 let focused = (section, row) == (at.section, at.row);
-                let (indent, room) = Editor::text_room(area.width, block.depth);
+                let (indent, room) =
+                    Editor::text_room(area.width, editor.drawn_depth(section, row));
                 let x = area.x + TEXT_INDENT + u16::try_from(indent).unwrap_or(0);
                 sides(frame, y, section);
                 if line == 0 {
@@ -411,6 +412,12 @@ fn page_area(
                     Span::styled(title, border(section)),
                 );
             }
+            DocLine::Above { section, level } => {
+                sides(frame, y, section);
+                let (indent, shown) = above_row(editor, section, level, area.width);
+                let x = area.x + TEXT_INDENT + u16::try_from(indent).unwrap_or(0);
+                put(frame, area, x, y, Span::styled(shown, Style::new().fg(dim)));
+            }
             DocLine::Bottom(section) => {
                 let edge = box_edge('└', '┘', "", usize::from(area.width));
                 put(frame, area, area.x, y, Span::styled(edge, border(section)));
@@ -418,18 +425,44 @@ fn page_area(
             // The lines between the boxes.
             DocLine::Hierarchy | DocLine::Child(_) | DocLine::Title | DocLine::Empty => {
                 let room = usize::from(area.width.saturating_sub(2));
-                let bold = Style::new().add_modifier(Modifier::BOLD);
-                let shown = match line {
-                    DocLine::Hierarchy => Span::styled("Hierarchy", bold),
-                    DocLine::Child(row) => child_row(editor, row, room, accent, dim),
-                    DocLine::Title => Span::styled("Linked references", bold),
-                    _ => Span::styled("(none)", Style::new().fg(dim)),
-                };
+                let shown = between_row(editor, &line, room, accent, dim);
                 put(frame, area, area.x + 1, y, shown);
             }
         }
     }
     cursor.filter(|at| at.x < area.right().saturating_sub(1))
+}
+
+/// A line between the boxes: a title, a row of the hierarchy list, or "(none)".
+fn between_row(
+    editor: &Editor,
+    line: &DocLine,
+    room: usize,
+    accent: Color,
+    dim: Color,
+) -> Span<'static> {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    match line {
+        DocLine::Hierarchy => Span::styled("Hierarchy", bold),
+        DocLine::Child(row) => child_row(editor, *row, room, accent, dim),
+        DocLine::Title => Span::styled("Linked references", bold),
+        _ => Span::styled("(none)", Style::new().fg(dim)),
+    }
+}
+
+/// A block above a linked reference, as its row shows it: how far it is
+/// indented, and its first line, cut with `…` when there is more. It has
+/// no marker, so it gets that room too.
+fn above_row(editor: &Editor, section: usize, level: usize, page_width: u16) -> (usize, String) {
+    let (indent, room) = Editor::text_room(page_width, level);
+    let (text, more) = editor.above_line(section, level);
+    let room = room + MARKER;
+    let shown = if more {
+        format!("{}…", clip(text, 0, room.saturating_sub(1)))
+    } else {
+        cut(text, room)
+    };
+    (indent, shown)
 }
 
 /// A row of the hierarchy list: only the last part of the name, indented
@@ -454,7 +487,7 @@ fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
                 String::new()
             };
             format!(
-                "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent{task} · {} undo · ^Q quit",
+                "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent{task} · ^B block · {} undo · ^Q quit",
                 short(app.config.undo)
             )
         }

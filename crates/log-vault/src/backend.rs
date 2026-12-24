@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use lv_core::{Block, STATES, is_journal_name, moved, name_key, parse, render};
-use lv_store::{Db, Error, GraphInfo, Id, ImportOutcome, PageInfo, PageView};
+use lv_store::{Db, Error, GraphInfo, Id, ImportOutcome, LinkedRef, PageInfo, PageView, Start};
 use zeroize::Zeroizing;
 
 use crate::config::{Change, Config};
@@ -44,6 +44,11 @@ pub enum Effect {
     },
     OpenPage {
         name: String,
+        leave: String,
+    },
+    /// Open one block alone, in a block view.
+    OpenBlock {
+        target: Target,
         leave: String,
     },
     /// Open the page `by` rows down (or up) the pages list from the open one.
@@ -108,6 +113,7 @@ impl Effect {
             Self::CreateDb { .. } => "Creating database…",
             Self::SavePage { .. } | Self::SaveLinked { .. } | Self::Quit { .. } => "Saving…",
             Self::OpenPage { .. } | Self::StepPage { .. } => "Opening page…",
+            Self::OpenBlock { .. } => "Opening block…",
             // Too quick and too frequent to announce.
             Self::View { .. } | Self::SetConfig(_) | Self::Search { .. } | Self::Suggest { .. } => {
                 ""
@@ -119,6 +125,17 @@ impl Effect {
     }
 }
 
+/// The block a block view is asked for, in the editor's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// Line `level` of the blocks above the linked reference `key`. 0 is
+    /// the outermost.
+    Above { key: u64, level: usize },
+    /// Block number `row` of the linked reference `key`, or of the open
+    /// page's own text, as stored.
+    Row { key: Option<u64>, row: usize },
+}
+
 /// A page as the editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageData {
@@ -128,6 +145,9 @@ pub struct PageData {
     /// The page's own blocks, as text.
     pub own: String,
     pub linked: Vec<LinkedData>,
+    /// A block view: one block of the page `name` alone, as the only
+    /// entry of `linked`. There is no own text then.
+    pub block: bool,
 }
 
 /// One linked reference: a block (with children) on another page.
@@ -136,6 +156,8 @@ pub struct LinkedData {
     /// Handle for saving this reference back; valid until the next page load.
     pub key: u64,
     pub source: String,
+    /// The blocks above it on its page, outermost first. Shown, not edited.
+    pub above: Vec<String>,
     pub text: String,
 }
 
@@ -183,6 +205,8 @@ pub enum Reply {
         lists: Lists,
         removed: Option<PageInfo>,
         notice: Option<String>,
+        /// The old and the new name, when a rename opened it.
+        renamed: Option<(String, String)>,
     },
     Saved {
         created: Vec<String>,
@@ -215,8 +239,23 @@ pub enum Reply {
         question: String,
         alone: bool,
     },
+    /// A box could not be saved: the linked reference `key`, or the open
+    /// page's own text. Also the answer to every effect that would leave the
+    /// page, until the box is saved.
+    NotSaved {
+        key: Option<u64>,
+        message: String,
+    },
     Error(String),
     Bye,
+}
+
+/// The blocks a linked reference on screen stands for.
+struct Bound {
+    /// The source blocks it edits.
+    roots: Vec<Id>,
+    /// The blocks above them, outermost first.
+    above: Vec<Id>,
 }
 
 pub struct Backend {
@@ -225,8 +264,11 @@ pub struct Backend {
     graph: Id,
     /// The page open in the editor. It is never removed while open.
     open: String,
-    /// For each linked reference on screen: the source blocks it edits.
-    bindings: HashMap<u64, Vec<Id>>,
+    /// The linked references on screen, by their key.
+    bindings: HashMap<u64, Bound>,
+    /// The boxes whose last save failed, and why. The page is not left
+    /// while there are any: their text is only on the screen.
+    unsaved: HashMap<Option<u64>, String>,
     next_key: u64,
     view: View,
     pages_top: usize,
@@ -243,6 +285,7 @@ impl Backend {
             db: None,
             graph: 0,
             bindings: HashMap::new(),
+            unsaved: HashMap::new(),
             next_key: 0,
             view: View::default(),
             pages_top: 0,
@@ -255,7 +298,39 @@ impl Backend {
             effect,
             Effect::OpenDb { .. } | Effect::CreateDb { .. } | Effect::CreateGraph { .. }
         );
-        match self.run(effect) {
+        let leaving = matches!(
+            effect,
+            Effect::OpenPage { .. }
+                | Effect::OpenBlock { .. }
+                | Effect::StepPage { .. }
+                | Effect::OpenGraph { .. }
+                | Effect::CreateGraph { .. }
+                | Effect::Rename { .. }
+        );
+        if let Some((key, message)) = self.unsaved.iter().next().filter(|_| leaving) {
+            return Reply::NotSaved {
+                key: *key,
+                message: message.clone(),
+            };
+        }
+        let saving = match &effect {
+            Effect::SavePage { .. } => Some(None),
+            Effect::SaveLinked { key, .. } => Some(Some(*key)),
+            _ => None,
+        };
+        let result = self.run(effect);
+        if let Some(key) = saving {
+            self.unsaved.remove(&key);
+            // Not for a block that is gone: there is nowhere to save it.
+            if let Err(error) = &result
+                && !matches!(error, Error::NotFound)
+            {
+                let message = error.to_string();
+                self.unsaved.insert(key, message.clone());
+                return Reply::NotSaved { key, message };
+            }
+        }
+        match result {
             Ok(reply) => reply,
             Err(error) if opening => Reply::Session(Err(error.to_string())),
             Err(error) => Reply::Error(error.to_string()),
@@ -284,28 +359,26 @@ impl Backend {
             }
             Effect::SaveLinked { key, text } => {
                 let (graph, open) = (self.graph, self.open.clone());
-                let roots = self.bindings.get(&key).cloned().ok_or(Error::NotFound)?;
+                let roots = self.bound(key)?.roots.clone();
                 let (out, roots) =
                     self.db()?
                         .save_subtree(graph, &roots, &parse(&text), Some(&open))?;
-                self.bindings.insert(key, roots);
+                if let Some(bound) = self.bindings.get_mut(&key) {
+                    bound.roots = roots;
+                }
                 self.saved(out)
             }
             Effect::OpenPage { name, leave } => {
-                let graph = self.graph;
-                self.open.clone_from(&name);
-                let removed = if name_key(&leave) == name_key(&name) {
-                    None
-                } else {
-                    self.db()?.leave_page(graph, &leave)?
-                };
+                let removed = self.leave(&leave, &name)?;
                 Ok(Reply::Page {
                     page: self.page(&name)?,
                     lists: self.lists(true)?,
                     removed,
                     notice: None,
+                    renamed: None,
                 })
             }
+            Effect::OpenBlock { target, leave } => self.open_block(&target, &leave),
             Effect::StepPage { by, leave } => self.step_page(by, leave),
             Effect::View { view, pages_top } => {
                 self.view = view;
@@ -480,6 +553,7 @@ impl Backend {
             lists: self.lists(true)?,
             removed: None,
             notice: (renamed > 1).then(|| format!("Renamed {renamed} pages")),
+            renamed: Some((old, new)),
         })
     }
 
@@ -496,6 +570,21 @@ impl Backend {
             Some(name) if name != open => self.run(Effect::OpenPage { name, leave }),
             _ => Ok(Reply::Stay),
         }
+    }
+
+    /// Leaves the page `from`, unless `to` is the same page. Returns it if
+    /// it was empty and is removed.
+    fn leave(&mut self, from: &str, to: &str) -> lv_store::Result<Option<PageInfo>> {
+        if name_key(from) == name_key(to) {
+            return Ok(None);
+        }
+        let graph = self.graph;
+        self.db()?.leave_page(graph, from)
+    }
+
+    /// The blocks the linked reference `key` stands for.
+    fn bound(&self, key: u64) -> lv_store::Result<&Bound> {
+        self.bindings.get(&key).ok_or(Error::NotFound)
     }
 
     fn db(&mut self) -> lv_store::Result<&mut Db> {
@@ -611,19 +700,72 @@ impl Backend {
             children,
             own: render(&own),
             linked: Vec::new(),
+            block: false,
         };
         for group in linked {
             for reference in group.refs {
-                self.next_key += 1;
-                self.bindings.insert(self.next_key, vec![reference.root]);
-                data.linked.push(LinkedData {
-                    key: self.next_key,
-                    source: group.source.name.clone(),
-                    text: render(&reference.blocks),
-                });
+                let bound = self.bind(&group.source.name, reference);
+                data.linked.push(bound);
             }
         }
         Ok(data)
+    }
+
+    /// Hands out a fresh key for a linked reference, and remembers which
+    /// blocks the key stands for.
+    fn bind(&mut self, source: &str, reference: LinkedRef) -> LinkedData {
+        self.next_key += 1;
+        let (ids, above) = reference.above.into_iter().unzip();
+        let bound = Bound {
+            roots: vec![reference.root],
+            above: ids,
+        };
+        self.bindings.insert(self.next_key, bound);
+        LinkedData {
+            key: self.next_key,
+            source: source.to_string(),
+            above,
+            text: render(&reference.blocks),
+        }
+    }
+
+    /// Opens one block alone: the page it is on becomes the open page.
+    fn open_block(&mut self, target: &Target, leave: &str) -> lv_store::Result<Reply> {
+        let graph = self.graph;
+        let (start, skip) = match *target {
+            Target::Above { key, level } => {
+                let id = self.bound(key)?.above.get(level);
+                (Start::Block(*id.ok_or(Error::NotFound)?), 0)
+            }
+            Target::Row {
+                key: Some(key),
+                row,
+            } => {
+                let id = self.bound(key)?.roots.first();
+                (Start::Block(*id.ok_or(Error::NotFound)?), row)
+            }
+            Target::Row { key: None, row } => (Start::Page(&self.open), row),
+        };
+        let db = self.db.as_ref().ok_or(Error::NotFound)?;
+        let mut group = db.load_block(graph, start, skip)?;
+        let name = group.source.name;
+        let removed = self.leave(leave, &name)?;
+        self.open.clone_from(&name);
+        self.bindings.clear();
+        let linked = vec![self.bind(&name, group.refs.remove(0))];
+        Ok(Reply::Page {
+            page: PageData {
+                name,
+                children: Vec::new(),
+                own: String::new(),
+                linked,
+                block: true,
+            },
+            lists: self.lists(true)?,
+            removed,
+            notice: None,
+            renamed: None,
+        })
     }
 }
 

@@ -316,6 +316,18 @@ impl App {
 
     fn reply(&mut self, reply: Reply) {
         self.busy.pop_front();
+        let reply = match (reply, &mut self.screen) {
+            (Reply::NotSaved { key, message }, Screen::Editor(editor)) => {
+                editor.not_saved(key);
+                // Quitting says so itself, below.
+                Reply::Error(if self.quitting {
+                    message
+                } else {
+                    couldnt_save(&message)
+                })
+            }
+            (reply, _) => reply,
+        };
         match (reply, &mut self.screen) {
             // Only quit if nothing went wrong on the way (see the error arm below).
             (Reply::Bye, _) => self.quit = self.quitting,
@@ -342,12 +354,15 @@ impl App {
             (Reply::Error(message), Screen::Editor(editor)) if self.quitting => {
                 self.quitting = false;
                 self.quit_unsaved = true;
-                editor.set_alert(format!(
-                    "Couldn't save: {message}. Ctrl-Q again quits without saving"
-                ));
+                let problem = couldnt_save(&message);
+                editor.set_alert(format!("{problem}. Ctrl-Q again quits without saving"));
             }
             (reply, Screen::Editor(editor)) => editor.reply(reply, self.size),
             (_, Screen::Database(_)) => {}
         }
     }
+}
+
+fn couldnt_save(why: &str) -> String {
+    format!("Couldn't save: {why}")
 }

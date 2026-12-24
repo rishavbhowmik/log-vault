@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
 use lv_core::{
-    LinkForm, STATES, is_journal_name, is_valid_name, journal_date, name_key, next_state, parent,
-    ref_spans, state_index, state_of, tree, typed_link,
+    LinkForm, STATES, is_journal_name, is_valid_name, journal_date, moved, name_key, next_state,
+    parent, ref_spans, state_index, state_of, tree, typed_link,
 };
 use lv_store::{Error, GraphInfo, Id};
 use ratatui::crossterm::event::{
@@ -14,7 +14,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 
-use crate::backend::{Effect, Lists, PageData, Reply, Session, View};
+use crate::backend::{Effect, LinkedData, Lists, PageData, Reply, Session, Target, View};
 use crate::config::{Config, KeyBind, Wrap};
 use crate::history::{History, Kind, Place};
 use crate::input::LineInput;
@@ -95,24 +95,46 @@ pub enum SectionKind {
 /// One editable part of the page area: a box of blocks.
 pub struct Section {
     pub kind: SectionKind,
+    /// The blocks above a linked reference on its page, outermost first.
+    /// Shown dim over its rows; never edited here.
+    pub above: Vec<String>,
     /// Its blocks. Never empty: an empty section has one empty block.
     pub rows: Vec<Row>,
     pub dirty: bool,
 }
 
 impl Section {
-    fn new(kind: SectionKind, text: &str) -> Self {
+    fn new(kind: SectionKind, above: Vec<String>, text: &str) -> Self {
         Self {
             kind,
+            above,
             rows: outline::rows_from_text(text),
             dirty: false,
         }
+    }
+
+    fn linked(linked: LinkedData) -> Self {
+        let LinkedData {
+            key,
+            source,
+            above,
+            text,
+        } = linked;
+        Self::new(SectionKind::Linked { key, source }, above, &text)
     }
 
     /// The text that is stored for this section.
     #[must_use]
     pub fn content(&self) -> String {
         outline::text_from_rows(&self.rows)
+    }
+
+    /// The handle of a linked reference. `None` for the page's own blocks.
+    fn key(&self) -> Option<u64> {
+        match self.kind {
+            SectionKind::Own => None,
+            SectionKind::Linked { key, .. } => Some(key),
+        }
     }
 
     fn is_blank(&self) -> bool {
@@ -141,6 +163,11 @@ pub enum DocLine {
     Top(usize, Range<usize>),
     /// More of a long title, when titles wrap.
     TitleRest(usize, Range<usize>),
+    /// Block number `level` of the blocks above a linked reference.
+    Above {
+        section: usize,
+        level: usize,
+    },
     Bottom(usize),
     /// The "Hierarchy" title.
     Hierarchy,
@@ -206,7 +233,13 @@ pub struct Editor {
     /// The row of the hierarchy list that is selected, when moving around.
     pub child: Option<usize>,
     /// `sections[0]` is the page's own blocks; the rest are linked references.
+    /// In a block view there is one section only: the block, as a linked
+    /// reference of the page it is on.
     pub sections: Vec<Section>,
+    /// The page area shows one block of the page `page` alone.
+    pub block_view: bool,
+    /// The block of the block view was deleted: the whole page opens instead.
+    gone: bool,
     /// The block being edited and the position in its text.
     pub cursor: Place,
     /// Where the selection started, in the cursor's block.
@@ -275,6 +308,8 @@ impl Editor {
             children: Vec::new(),
             child: None,
             sections: Vec::new(),
+            block_view: false,
+            gone: false,
             cursor: Place::default(),
             anchor: None,
             goal: None,
@@ -345,7 +380,8 @@ impl Editor {
     /// come back to it. Call after its last save.
     pub fn remember(&mut self) {
         self.settle();
-        if self.sections.is_empty() {
+        // A block view is not a place to come back to: its block may move.
+        if self.sections.is_empty() || self.block_view {
             return;
         }
         let key = (self.graph.id, self.page.clone());
@@ -382,19 +418,22 @@ impl Editor {
         };
         self.children = tree(&self.page, &page.children);
         self.child = None;
-        self.sections = vec![Section::new(SectionKind::Own, &page.own)];
-        self.sections.extend(page.linked.into_iter().map(|l| {
-            Section::new(
-                SectionKind::Linked {
-                    key: l.key,
-                    source: l.source,
-                },
-                &l.text,
-            )
-        }));
+        (self.block_view, self.gone) = (page.block, false);
+        self.sections = if page.block {
+            Vec::new()
+        } else {
+            vec![Section::new(SectionKind::Own, Vec::new(), &page.own)]
+        };
+        self.sections
+            .extend(page.linked.into_iter().map(Section::linked));
         (self.hscroll, self.anchor, self.goal) = (0, None, None);
         self.created.clear();
         self.loading = false;
+        if self.block_view {
+            self.history = History::default();
+            (self.stale, self.top, self.cursor) = (false, 0, Place::default());
+            return;
+        }
 
         let before = self
             .memory
@@ -446,11 +485,38 @@ impl Editor {
             return;
         }
         self.settle();
+        if self.block_view {
+            // Nothing is left to show: the whole page opens at the next chance.
+            self.gone = true;
+            self.history = History::default();
+            return;
+        }
         self.sections.retain(|s| !gone(s));
         // The undo steps name boxes by their number, which has changed.
         self.history = History::default();
         self.cursor = Place::default();
         (self.anchor, self.goal) = (None, None);
+    }
+
+    /// The box of the linked reference `key`, or of the page's own text,
+    /// could not be saved: it is unsaved again, so the next save tries again.
+    pub fn not_saved(&mut self, key: Option<u64>) {
+        let failed = self.sections.iter_mut().find(|s| s.key() == key);
+        if let Some(section) = failed {
+            section.dirty = true;
+        }
+    }
+
+    /// The pages to go back to and the recent pages follow a rename.
+    fn follow_rename(&mut self, old: &str, new: &str) {
+        for name in self.back.iter_mut().chain(&mut self.recent) {
+            if let Some(to) = moved(name, old, new) {
+                *name = to;
+            }
+        }
+        // Two of them may have become one page, or the open one.
+        let mut seen = HashSet::from([self.page.clone()]);
+        self.recent.retain(|name| seen.insert(name.clone()));
     }
 
     pub fn set_alert(&mut self, text: String) {
@@ -560,6 +626,22 @@ impl Editor {
         (indent, inner.saturating_sub(indent + MARKER).max(1))
     }
 
+    /// How deep a block is drawn: its depth, under the blocks above its box.
+    #[must_use]
+    pub fn drawn_depth(&self, section: usize, row: usize) -> usize {
+        let section = &self.sections[section];
+        section.above.len() + section.rows[row].depth
+    }
+
+    /// The first line of a block above a linked reference, and whether the
+    /// block has more lines.
+    #[must_use]
+    pub fn above_line(&self, section: usize, level: usize) -> (&str, bool) {
+        let text = &self.sections[section].above[level];
+        let first = text.split('\n').next().unwrap_or_default();
+        (first, first.len() < text.len())
+    }
+
     /// Whether a block's long lines continue on the next row.
     #[must_use]
     pub fn wraps(&self, section: usize, row: usize) -> bool {
@@ -580,7 +662,7 @@ impl Editor {
         page_width: u16,
     ) -> Vec<Range<usize>> {
         let block = &self.sections[section].rows[row];
-        let (_, room) = Self::text_room(page_width, block.depth);
+        let (_, room) = Self::text_room(page_width, self.drawn_depth(section, row));
         let wrap = if focused {
             self.wrap.focused_block
         } else {
@@ -595,13 +677,14 @@ impl Editor {
         let title_room = usize::from(page_width.saturating_sub(4));
         let mut doc = Vec::new();
         for (section, s) in self.sections.iter().enumerate() {
-            if section == 1 {
+            if section == 1 && !self.block_view {
                 doc.push(DocLine::Title);
             }
             let title = screen_lines(self.section_title(section), title_room, self.wrap.titles);
             let mut title = title.into_iter();
             doc.push(DocLine::Top(section, title.next().unwrap_or(0..0)));
             doc.extend(title.map(|part| DocLine::TitleRest(section, part)));
+            doc.extend((0..s.above.len()).map(|level| DocLine::Above { section, level }));
             for row in 0..s.rows.len() {
                 let focused = (section, row) == (self.cursor.section, self.cursor.row);
                 let lines = self.lines(section, row, focused, page_width).into_iter();
@@ -618,7 +701,7 @@ impl Editor {
                 doc.extend((0..self.children.len()).map(DocLine::Child));
             }
         }
-        if self.sections.len() == 1 {
+        if self.sections.len() == 1 && !self.block_view {
             doc.extend([DocLine::Title, DocLine::Empty]);
         }
         doc
@@ -741,6 +824,9 @@ impl Editor {
     }
 
     pub fn tick(&mut self, size: (u16, u16), fx: &mut Vec<Effect>) {
+        if self.leave_deleted_block(fx) {
+            return;
+        }
         self.leave_hidden_tasks(size);
         self.sync_view(size, fx);
         if self.alert.is_some() {
@@ -760,7 +846,7 @@ impl Editor {
 
     /// Opens another page: saves, then asks the backend. Input waits for the reply.
     fn go(&mut self, name: String, remember: bool, fx: &mut Vec<Effect>) {
-        if name_key(&name) == name_key(&self.page) {
+        if self.shows(&name) {
             return;
         }
         self.flush(fx);
@@ -779,6 +865,86 @@ impl Editor {
             Some(name) => self.go(name, true, fx),
             None => self.set_alert("No reference under the cursor".into()),
         }
+    }
+
+    /// Whether the page area shows the whole page `name`. A block view of
+    /// one of its blocks does not.
+    fn shows(&self, name: &str) -> bool {
+        !self.block_view && name_key(name) == name_key(&self.page)
+    }
+
+    /// Opens a block view. Input waits for the reply.
+    fn open_block(&mut self, target: Target, fx: &mut Vec<Effect>) {
+        self.flush(fx);
+        // From one block view to the next, back still leads out of them.
+        if !self.block_view {
+            self.back.push(self.page.clone());
+        }
+        fx.push(Effect::OpenBlock {
+            target,
+            leave: self.page.clone(),
+        });
+        self.loading = true;
+    }
+
+    /// Opens the block view of a block on screen. The block is found by
+    /// its number in the stored text, so the rows up to it must be stored
+    /// one block each.
+    fn open_row(&mut self, section: usize, row: usize, fx: &mut Vec<Effect>) {
+        let rows = &self.sections[section].rows[..=row];
+        if rows[row].text.trim().is_empty() {
+            self.set_alert("An empty block can't be opened".into());
+            return;
+        }
+        // The block of a block view is open already.
+        if self.block_view && row == 0 {
+            return;
+        }
+        let stored = outline::rows_from_text(&outline::text_from_rows(rows));
+        if stored.len() == rows.len() {
+            let key = self.sections[section].key();
+            self.open_block(Target::Row { key, row }, fx);
+        } else {
+            self.set_alert(Error::NotFound.to_string());
+        }
+    }
+
+    /// Opens the whole page a linked reference is on, with the cursor in
+    /// its block.
+    fn open_source(&mut self, section: usize, remember: bool, fx: &mut Vec<Effect>) {
+        let SectionKind::Linked { source, .. } = &self.sections[section].kind else {
+            return;
+        };
+        let source = source.clone();
+        self.jump = Some((self.sections[section].rows[0].text.clone(), String::new()));
+        self.go(source, remember, fx);
+    }
+
+    /// One level out of a block view: the parent's block view, or the
+    /// whole page from the top block.
+    fn zoom_out(&mut self, fx: &mut Vec<Effect>) {
+        match (&self.sections[0].kind, self.sections[0].above.len()) {
+            (SectionKind::Linked { .. }, 0) => self.open_source(0, false, fx),
+            (SectionKind::Linked { key, .. }, levels) => {
+                let target = Target::Above {
+                    key: *key,
+                    level: levels - 1,
+                };
+                self.open_block(target, fx);
+            }
+            (SectionKind::Own, _) => {}
+        }
+    }
+
+    /// The block of a block view may have been deleted while the view
+    /// stayed (see `stayed`): the whole page opens then. `true` if it did.
+    fn leave_deleted_block(&mut self, fx: &mut Vec<Effect>) -> bool {
+        if !std::mem::take(&mut self.gone) {
+            return false;
+        }
+        let page = self.page.clone();
+        self.go(page, false, fx);
+        true
     }
 
     /// The box with the task states may go away while it has the focus: the
@@ -880,7 +1046,7 @@ impl Editor {
     // ---- Keys ----------------------------------------------------------
 
     pub fn key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
-        if self.loading {
+        if self.loading || self.leave_deleted_block(fx) {
             return;
         }
         self.leave_hidden_tasks(size);
@@ -1039,7 +1205,7 @@ impl Editor {
             Action::Jump { page, content } => {
                 let query = self.search.take().map(|s| s.query().to_string());
                 self.jump = Some((content, query.unwrap_or_default()));
-                if name_key(&page) == name_key(&self.page) {
+                if self.shows(&page) {
                     self.land();
                 } else {
                     self.go(page, true, fx);
@@ -1053,6 +1219,9 @@ impl Editor {
         let Some((content, query)) = self.jump.take() else {
             return;
         };
+        if self.block_view {
+            return;
+        }
         self.settle();
         let Some(row) = self.sections[0].rows.iter().position(|r| r.text == content) else {
             return;
@@ -1093,9 +1262,16 @@ impl Editor {
             // Terminals send Ctrl-] as Ctrl-5.
             KeyCode::Char(']' | '5') if ctrl => self.follow_reference(fx),
             KeyCode::Char('o') if ctrl => {
-                if let Some(previous) = self.back.pop() {
+                // `go` stays when that page is the open one: on to the next.
+                while !self.loading
+                    && let Some(previous) = self.back.pop()
+                {
                     self.go(previous, false, fx);
                 }
+            }
+            KeyCode::Char('b') if ctrl => {
+                let Place { section, row, .. } = self.cursor;
+                self.open_row(section, row, fx);
             }
             KeyCode::Char('c' | 'x') if ctrl => {
                 if let Some(selected) = self.selection() {
@@ -1235,7 +1411,7 @@ impl Editor {
     /// Text pasted into the terminal: into the name field that is open, or
     /// into the block being edited. Moving around, a paste does nothing.
     pub fn paste(&mut self, text: &str, size: (u16, u16), fx: &mut Vec<Effect>) {
-        if self.loading {
+        if self.loading || self.leave_deleted_block(fx) {
             return;
         }
         self.suggest = None;
@@ -1416,6 +1592,7 @@ impl Editor {
                 }
             }
             KeyCode::Esc | KeyCode::Enter => self.mode = Mode::Edit,
+            KeyCode::Char('u') if self.block_view => self.zoom_out(fx),
             KeyCode::Char('u') => match parent(&self.page) {
                 Some(up) => self.go(up.to_string(), true, fx),
                 None => self.set_alert("This page is not under another".into()),
@@ -1578,6 +1755,9 @@ impl Editor {
         if self.loading || self.popup.is_some() || self.search.is_some() {
             return;
         }
+        if self.leave_deleted_block(fx) {
+            return;
+        }
         if matches!(mouse.kind, MouseEventKind::Down(_)) {
             self.suggest = None;
             // A click leaves the hierarchy list, wherever it lands.
@@ -1679,11 +1859,35 @@ impl Editor {
                 }
                 return;
             }
-            // The open page's title: a part of it opens that parent.
-            Some(DocLine::Top(0, part) | DocLine::TitleRest(0, part)) => {
-                let at = part.start + byte_at(&self.title[part], column.saturating_sub(2));
-                if let Some(name) = crumb_at(&self.page, at) {
-                    self.go(name, true, fx);
+            Some(DocLine::Top(section, part) | DocLine::TitleRest(section, part)) => {
+                match self.sections[section].kind {
+                    // The open page's title: a part of it opens that parent.
+                    SectionKind::Own => {
+                        let at = byte_at(&self.title[part.clone()], column.saturating_sub(2));
+                        if let Some(name) = crumb_at(&self.page, part.start + at) {
+                            self.go(name, true, fx);
+                        }
+                    }
+                    // A linked reference's title: the page it is on.
+                    SectionKind::Linked { .. } => self.open_source(section, true, fx),
+                }
+                return;
+            }
+            // A block above a linked reference: a link in it opens that
+            // page, the rest of it opens the block alone.
+            Some(DocLine::Above { section, level }) => {
+                let (indent, _) = Self::text_room(width, level);
+                let (line, _) = self.above_line(section, level);
+                let opens = column
+                    .checked_sub(usize::from(TEXT_INDENT) + indent)
+                    .filter(|x| *x < self::width(line))
+                    .and_then(|x| reference_at(line, byte_at(line, x)));
+                match (opens, &self.sections[section].kind) {
+                    (Some(name), _) => self.go(name, true, fx),
+                    (None, SectionKind::Linked { key, .. }) => {
+                        self.open_block(Target::Above { key: *key, level }, fx);
+                    }
+                    (None, SectionKind::Own) => {}
                 }
                 return;
             }
@@ -1692,9 +1896,15 @@ impl Editor {
         let focused = (section, row) == (self.cursor.section, self.cursor.row);
         let lines = self.lines(section, row, focused, width);
         let block = &self.sections[section].rows[row];
-        let (indent, _) = Self::text_room(width, block.depth);
+        let (indent, _) = Self::text_room(width, self.drawn_depth(section, row));
+        let text_x = usize::from(TEXT_INDENT) + indent + MARKER;
+        // The `- ` of a block opens the block alone.
+        if line == 0 && (text_x - MARKER..text_x).contains(&column) {
+            self.open_row(section, row, fx);
+            return;
+        }
         let scrolled = if focused { self.hscroll } else { 0 };
-        let x = column.saturating_sub(usize::from(TEXT_INDENT) + indent + MARKER) + scrolled;
+        let x = column.saturating_sub(text_x) + scrolled;
         let at = position_at(&block.text, &lines, line, x);
         if let Some(name) = reference_at(&block.text, at) {
             self.go(name, true, fx);
@@ -1740,7 +1950,7 @@ impl Editor {
 
         // Only a block that doesn't wrap scrolls sideways.
         let block = &self.sections[section].rows[row];
-        let (_, room) = Self::text_room(regions.page.width, block.depth);
+        let (_, room) = Self::text_room(regions.page.width, self.drawn_depth(section, row));
         let x = width(&block.text[lines[line].start..at]);
         if self.wrap.focused_block {
             self.hscroll = 0;
@@ -1761,27 +1971,30 @@ impl Editor {
 
     // ---- Replies -------------------------------------------------------
 
+    /// All graphs, after one of them was renamed.
+    fn set_graphs(&mut self, graphs: Vec<GraphInfo>) {
+        self.loading = false;
+        // The list is A→Z, so the renamed graph may have moved.
+        if let Mode::Graphs {
+            selected,
+            input,
+            error,
+        } = &mut self.mode
+        {
+            let id = self.graphs.get(*selected).map(|g| g.id);
+            *selected = graphs.iter().position(|g| Some(g.id) == id).unwrap_or(0);
+            (*input, *error) = (None, None);
+        }
+        if let Some(current) = graphs.iter().find(|g| g.id == self.graph.id) {
+            self.graph = current.clone();
+        }
+        self.graphs = graphs;
+    }
+
     pub fn reply(&mut self, reply: Reply, size: (u16, u16)) {
         match reply {
             Reply::Lists(lists) => self.lists = lists,
-            Reply::Graphs(graphs) => {
-                self.loading = false;
-                // The list is A→Z, so the renamed graph may have moved.
-                if let Mode::Graphs {
-                    selected,
-                    input,
-                    error,
-                } = &mut self.mode
-                {
-                    let id = self.graphs.get(*selected).map(|g| g.id);
-                    *selected = graphs.iter().position(|g| Some(g.id) == id).unwrap_or(0);
-                    (*input, *error) = (None, None);
-                }
-                if let Some(current) = graphs.iter().find(|g| g.id == self.graph.id) {
-                    self.graph = current.clone();
-                }
-                self.graphs = graphs;
-            }
+            Reply::Graphs(graphs) => self.set_graphs(graphs),
             Reply::Found { id, found } => {
                 if let Some(search) = &mut self.search {
                     search.receive(id, found);
@@ -1803,9 +2016,13 @@ impl Editor {
                 lists,
                 removed,
                 notice,
+                renamed,
             } => {
                 self.lists = lists;
                 self.set_page(page);
+                if let Some((old, new)) = renamed {
+                    self.follow_rename(&old, &new);
+                }
                 self.popup = None;
                 self.land();
                 if let Some(page) = removed.filter(|p| !p.is_journal) {
@@ -1861,7 +2078,8 @@ impl Editor {
                     _ => self.set_alert(message),
                 }
             }
-            Reply::Session(Ok(_)) | Reply::Bye | Reply::Done => {} // handled by `App`, or nothing to do
+            // Handled by `App`, or nothing to do.
+            Reply::Session(Ok(_)) | Reply::NotSaved { .. } | Reply::Bye | Reply::Done => {}
         }
         self.keep_cursor_visible(size);
     }

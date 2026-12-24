@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use log_vault::app::{App, Event, Screen};
-use log_vault::backend::Backend;
+use log_vault::backend::{Backend, Effect, Reply};
 use log_vault::config::Config;
 use log_vault::editor::{Column, Editor, Mode, Popup, SAVE_AFTER_TICKS};
 use log_vault::history::Place;
@@ -200,6 +200,35 @@ impl Harness {
                 + "\n"
         })
         .collect()
+    }
+}
+
+impl Harness {
+    /// Where `text` starts on the screen (column, row), and its colour there.
+    fn find(&self, text: &str) -> (u16, u16, ratatui::style::Color) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|frame| ui::render(&self.app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let found = buffer
+            .content()
+            .chunks(80)
+            .enumerate()
+            .find_map(|(y, row)| {
+                let line: String = row.iter().map(ratatui::buffer::Cell::symbol).collect();
+                let x = line[..line.find(text)?].chars().count();
+                Some((
+                    u16::try_from(x).unwrap(),
+                    u16::try_from(y).unwrap(),
+                    row[x].fg,
+                ))
+            });
+        found.unwrap_or_else(|| panic!("no {text:?} in:\n{}", self.screen()))
+    }
+
+    /// Clicks `into` characters into `text` on the screen.
+    fn click_on(&mut self, text: &str, into: u16) {
+        let (x, y, _) = self.find(text);
+        self.click(x + into, y);
     }
 }
 
@@ -720,6 +749,181 @@ fn layout_mouse_and_spinner() {
     assert!(h.sections()[0].ends_with("!?"));
 }
 
+/// A journal with a link three levels deep, and what is above that block.
+const INDIA: &str = "India has many [[National Park]]s";
+const MP: &str = "MP has a few.\nsecond line";
+
+fn nested() -> Harness {
+    let mut h = Harness::in_editor();
+    h.type_text(&format!("visit the [[Zoo]]\n{INDIA}\n\tMP has a few."));
+    h.with(KeyModifiers::ALT, KeyCode::Enter);
+    h.type_text("second line\n\tPeople spot a [[Tiger]] there.\nKanha is known.");
+    h
+}
+
+/// Whether a block view is open, and of which page.
+fn view(h: &Harness) -> (bool, String) {
+    (h.editor().block_view, h.editor().page.clone())
+}
+
+fn above(h: &Harness) -> Vec<String> {
+    h.editor().sections.last().unwrap().above.clone()
+}
+
+#[test]
+fn a_nested_block_shows_the_blocks_above_it() {
+    let mut h = nested();
+    let journal = "- visit the [[Zoo]]\n- India has many [[National Park]]s\n  - MP has a few.\n    second line\n    \
+                   - People spot a [[Tiger]] there.\n    - Kanha is known.";
+    let (india, mp) = (INDIA, MP);
+
+    // On the Tiger page the linked block comes with the blocks above it:
+    // dim, one row each, indented as on their page.
+    h.open("Tiger");
+    assert_eq!(h.sections(), ["", "- People spot a [[Tiger]] there."]);
+    assert_eq!(above(&h), [india, mp]);
+    let (dim, left) = (h.app.config.border, 14 + 2);
+    assert_eq!(h.find("India has many [[National Park]]s "), (left, 5, dim));
+    assert_eq!(
+        h.find("MP has a few.… "),
+        (left + 2, 6, dim),
+        "more lines: cut"
+    );
+    let (x, y, color) = h.find("- People spot a [[Tiger]]");
+    assert_eq!((x, y, color == dim), (left + 4, 7, false));
+    // They can't be edited: the cursor steps over them.
+    h.key(KeyCode::Down);
+    assert_eq!((h.editor().cursor.section, h.editor().cursor.row), (1, 0));
+    h.key(KeyCode::Up);
+    assert_eq!(h.editor().cursor.section, 0);
+
+    // A click on a link in one of them opens that page.
+    h.click_on("National Park", 2);
+    assert_eq!(view(&h), (false, "National Park".to_string()));
+    h.ctrl('o');
+    assert_eq!(h.editor().page, "Tiger");
+
+    // A click anywhere else on it opens that block alone: itself and what
+    // is under it to edit, and what is above it, dim.
+    h.click_on("MP has a few", 3);
+    assert_eq!(view(&h), (true, TODAY.to_string()));
+    let under_mp = "second line\n  - People spot a [[Tiger]] there.\n  - Kanha is known.";
+    assert_eq!(h.sections(), [format!("- MP has a few.\n  {under_mp}")]);
+    assert_eq!(above(&h), [india]);
+    let screen = h.screen();
+    assert!(screen.contains(&format!("▶ {TODAY}")), "{screen}");
+    assert!(!screen.contains("Linked references") && !screen.contains("visit the"));
+    assert_eq!(h.find("- MP has a few.").0, left + 2);
+    // An edit there goes into the journal.
+    h.type_text("Oh, ");
+    h.wait_for_save();
+
+    // `u` goes one level out, and from the top block to the whole page,
+    // with the cursor in that block.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('u'));
+    assert_eq!((view(&h).0, above(&h)), (true, vec![]));
+    assert_eq!(
+        h.sections(),
+        [format!(
+            "- {india}\n  - Oh, MP has a few.\n    {}",
+            under_mp.replace('\n', "\n  ")
+        )]
+    );
+    h.key(KeyCode::Char('u'));
+    let journal = journal.replace("MP has", "Oh, MP has");
+    assert_eq!(
+        (view(&h), &h.sections()[0]),
+        ((false, TODAY.to_string()), &journal)
+    );
+    assert_eq!(h.editor().cursor.row, 1);
+    assert!(matches!(h.editor().mode, Mode::Edit));
+    // Back leads to where the block views were entered.
+    h.ctrl('o');
+    assert_eq!(view(&h), (false, "Tiger".to_string()));
+}
+
+#[test]
+fn a_block_opens_alone() {
+    let mut h = nested();
+    h.open("Tiger");
+
+    // Ctrl-B opens the block with the cursor, in a linked reference too.
+    h.key(KeyCode::Down);
+    h.ctrl('b');
+    assert_eq!(view(&h), (true, TODAY.to_string()));
+    assert_eq!(above(&h), [INDIA, MP]);
+    assert_eq!(h.sections(), ["- People spot a [[Tiger]] there."]);
+    // On the open block itself it does nothing.
+    h.ctrl('b');
+    assert_eq!(
+        (h.editor().loading, h.editor().alert.as_deref()),
+        (false, None)
+    );
+    // A click on the title opens the whole page, at that block.
+    h.click_on(&format!("┌ {TODAY}"), 3);
+    assert_eq!(
+        (view(&h), h.editor().cursor.row),
+        ((false, TODAY.to_string()), 3)
+    );
+
+    // A click on a block's `- ` opens it too. Emptied there, the block is
+    // deleted on leaving, as in a linked reference.
+    h.click_on("- Kanha", 0);
+    assert_eq!(
+        (view(&h).0, h.sections()),
+        (true, vec!["- Kanha is known.".to_string()])
+    );
+    h.ctrl('a');
+    h.ctrl('k');
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('u'));
+    assert_eq!(
+        h.sections(),
+        ["- MP has a few.\n  second line\n  - People spot a [[Tiger]] there."]
+    );
+    h.key(KeyCode::Esc);
+    h.ctrl('o');
+    assert_eq!(view(&h), (false, TODAY.to_string()));
+
+    // An empty block has nothing to open.
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Enter);
+    h.ctrl('b');
+    assert_eq!(
+        h.editor().alert.as_deref(),
+        Some("An empty block can't be opened")
+    );
+    assert!(!h.editor().block_view);
+
+    // A leave that doesn't happen (no page below Zoo) still deleted an
+    // emptied block: with nothing left to show, the whole page opens.
+    h.open("Zoo");
+    h.type_text("see a [[Tiger]]");
+    h.ctrl('b');
+    assert_eq!(
+        (view(&h), h.sections()),
+        (
+            (true, "Zoo".to_string()),
+            vec!["- see a [[Tiger]]".to_string()]
+        )
+    );
+    h.ctrl('a');
+    h.ctrl('k');
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    assert!(h.editor().block_view);
+    h.send(Event::Tick);
+    assert_eq!(
+        (view(&h), h.sections()),
+        (
+            (false, "Zoo".to_string()),
+            vec![String::new(), "- visit the [[Zoo]]".to_string()]
+        )
+    );
+}
+
 #[test]
 fn tasks_move_through_their_states() {
     let mut h = Harness::in_editor();
@@ -1060,6 +1264,125 @@ fn quit_works_even_when_saving_fails() {
         "the user must be told how to get out: {alert:?}"
     );
     assert!(quit, "the second Ctrl-Q must quit");
+}
+
+#[test]
+fn a_failed_save_keeps_you_on_the_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Harness::new_path().with_extension("dir");
+    std::fs::create_dir(&folder).unwrap();
+    let writable = |on: bool| {
+        let mode = if on { 0o755 } else { 0o555 };
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mut h = Harness::start(folder.join("journal.db"));
+    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\tPersonal\n"));
+    h.type_text("see [[Zoo]]");
+    h.wait_for_save();
+
+    // The database can't be written: following a link stays here, with the
+    // text, and says why. Every way out of the page does.
+    writable(false);
+    h.ctrl('a');
+    h.type_text("more, ");
+    h.key(KeyCode::End);
+    h.ctrl(']');
+    let after_link = (h.editor().page.clone(), h.sections(), h.editor().loading);
+    let alert = h.editor().alert.clone();
+    h.ctrl('b');
+    let after_block = h.editor().block_view;
+    // Ctrl-Q warns each time, not only the first: the text is still unsaved.
+    let mut warned = Vec::new();
+    for _ in 0..2 {
+        h.ctrl('q');
+        warned.push((h.app.quit, h.editor().alert.clone().unwrap_or_default()));
+        h.key(KeyCode::End);
+    }
+
+    // It can be written again: the text is saved, and the page opens.
+    writable(true);
+    h.ctrl(']');
+    let opened = (h.editor().page.clone(), h.sections());
+    h.ctrl('o');
+    let back = h.sections();
+
+    // A linked reference that was emptied, but could not be deleted: its box
+    // stays, and undo brings the text back.
+    h.key(KeyCode::End);
+    h.ctrl(']');
+    h.key(KeyCode::Down);
+    h.ctrl('a');
+    h.ctrl('k');
+    writable(false);
+    for code in [KeyCode::Esc, KeyCode::Left, KeyCode::Up] {
+        h.key(code);
+    }
+    let emptied = (h.editor().page.clone(), h.sections());
+    writable(true);
+    h.key(KeyCode::Esc);
+    h.ctrl('z');
+    for code in [KeyCode::Esc, KeyCode::Left, KeyCode::Up] {
+        h.key(code);
+    }
+    let undone = (h.editor().page.clone(), h.sections());
+
+    // A block that is gone can't be saved anywhere: it holds nobody back.
+    let (key, text) = (0, "- x".to_string());
+    let gone = h.backend.handle(Effect::SaveLinked { key, text });
+    let (name, leave) = ("Zoo".to_string(), TODAY.to_string());
+    let left = h.backend.handle(Effect::OpenPage { name, leave });
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let text = vec!["- more, see [[Zoo]]".to_string()];
+    assert_eq!(after_link, (TODAY.to_string(), text.clone(), false));
+    assert!(alert.is_some());
+    assert!(!after_block);
+    for (quit, alert) in warned {
+        assert!(!quit && alert.contains("Ctrl-Q again"), "{alert:?}");
+    }
+    let linked = vec![String::new(), text[0].clone()];
+    assert_eq!(opened, ("Zoo".to_string(), linked));
+    assert_eq!(back, text);
+    let blank = vec![String::new(), String::new()];
+    assert_eq!(emptied, ("Zoo".to_string(), blank));
+    assert_eq!(undone, (TODAY.to_string(), text));
+    assert!(matches!(gone, Reply::Error(_)) && matches!(left, Reply::Page { .. }));
+}
+
+#[test]
+fn the_way_back_skips_the_open_page_and_follows_a_rename() {
+    let mut h = Harness::in_editor();
+    h.type_text("[[Tiger]]");
+    h.ctrl(']');
+    // Into a block and out again: the way back holds the open page too.
+    h.type_text("[[Zoo]]");
+    h.ctrl('b');
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('u'));
+    assert_eq!(view(&h), (false, "Tiger".to_string()));
+    h.ctrl('o');
+    assert_eq!(h.editor().page, TODAY);
+
+    // Tiger, Zoo, and Tiger again, which gets another name.
+    h.key(KeyCode::Up);
+    h.ctrl(']');
+    h.ctrl(']');
+    assert_eq!(h.editor().page, "Zoo");
+    h.type_text("[[Tiger]]");
+    h.ctrl(']');
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('r'));
+    h.type_text("\x08\x08\x08\x08\x08Lion\n");
+    assert_eq!(h.editor().page, "Lion");
+    h.key(KeyCode::Esc);
+    h.ctrl('o');
+    assert_eq!(h.editor().page, "Zoo");
+    h.type_text(" [[");
+    let offered = &h.editor().suggest.as_ref().unwrap().names;
+    assert_eq!(offered, &["Lion", TODAY]);
+    h.type_text("\x08\x08");
+    h.ctrl('o');
+    assert_eq!(h.editor().page, "Lion");
 }
 
 /// A fixture export, as given to `--import`.

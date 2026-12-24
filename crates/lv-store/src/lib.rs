@@ -7,7 +7,7 @@ mod integrity;
 mod search;
 mod write;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use lv_core::{Block, is_under, name_key};
@@ -91,8 +91,19 @@ pub struct StoredBlock {
 pub struct LinkedRef {
     /// The referencing block.
     pub root: Id,
+    /// The blocks above it, outermost first: its parent last. Each with its id.
+    pub above: Vec<(Id, String)>,
     /// That block and its children, depths relative to the root.
     pub blocks: Vec<Block>,
+}
+
+/// Where [`Db::load_block`] starts counting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start<'a> {
+    /// The first block of the page with this name.
+    Page(&'a str),
+    /// This block.
+    Block(Id),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,6 +466,49 @@ impl Db {
         })
     }
 
+    /// One block alone, as a linked reference shows it: the blocks above it,
+    /// and it with everything under it. The block is the one `skip` blocks
+    /// after `start`, in the order of its page.
+    ///
+    /// # Errors
+    /// `NotFound` if there is no such block in `graph`.
+    pub fn load_block(&self, graph: Id, start: Start, skip: usize) -> Result<LinkedGroup> {
+        let (page, first) = match start {
+            Start::Page(name) => {
+                let found = page_named(&self.conn, graph, name)?;
+                (found.ok_or(Error::NotFound)?.0, None)
+            }
+            Start::Block(id) => (block_page(&self.conn, graph, id)?, Some(id)),
+        };
+        let source = self.conn.query_row(
+            "SELECT name, is_journal FROM page WHERE id = ?1",
+            [page],
+            |r| {
+                Ok(PageInfo {
+                    name: r.get(0)?,
+                    is_journal: r.get(1)?,
+                })
+            },
+        )?;
+        let blocks = load_blocks(&self.conn, page)?;
+        let from = match first {
+            Some(id) => blocks.iter().position(|b| b.id == id),
+            None => Some(0),
+        };
+        let at = from.ok_or(Error::NotFound)? + skip;
+        if at >= blocks.len() {
+            return Err(Error::NotFound);
+        }
+        let mut path = Vec::new();
+        for (i, block) in blocks[..at].iter().enumerate() {
+            path.truncate(block.depth);
+            path.push(i);
+        }
+        path.truncate(blocks[at].depth);
+        let refs = vec![reference(&blocks, at, &path)];
+        Ok(LinkedGroup { source, refs })
+    }
+
     /// Blocks on other pages that reference `page`, top-most only, grouped by
     /// source page: journals newest first, then pages A→Z.
     fn linked_refs(&self, page: Id) -> Result<Vec<LinkedGroup>> {
@@ -465,7 +519,7 @@ impl Db {
              JOIN page p ON p.id = b.page_id
              WHERE r.page_id = ?1 AND b.page_id != ?1",
         )?;
-        let mut sources: HashMap<Id, (PageInfo, Vec<Id>)> = HashMap::new();
+        let mut sources: HashMap<Id, (PageInfo, HashSet<Id>)> = HashMap::new();
         let rows = stmt.query_map([page], |r| {
             Ok((
                 r.get::<_, Id>(0)?,
@@ -480,33 +534,26 @@ impl Db {
             let (block, source, info) = row?;
             sources
                 .entry(source)
-                .or_insert_with(|| (info, Vec::new()))
+                .or_insert_with(|| (info, HashSet::new()))
                 .1
-                .push(block);
+                .insert(block);
         }
 
         let mut groups = Vec::new();
         for (source, (info, referencing)) in sources {
             let blocks = load_blocks(&self.conn, source)?;
             let mut refs = Vec::new();
+            // The blocks above block `i`, outermost first.
+            let mut path = Vec::new();
             let mut i = 0;
             while i < blocks.len() {
+                path.truncate(blocks[i].depth);
                 if referencing.contains(&blocks[i].id) {
                     // Take the whole subtree; referencing descendants stay inside it.
-                    let end = subtree_end(&blocks, i);
-                    let base = blocks[i].depth;
-                    refs.push(LinkedRef {
-                        root: blocks[i].id,
-                        blocks: blocks[i..end]
-                            .iter()
-                            .map(|b| Block {
-                                depth: b.depth - base,
-                                content: b.content.clone(),
-                            })
-                            .collect(),
-                    });
-                    i = end;
+                    refs.push(reference(&blocks, i, &path));
+                    i = subtree_end(&blocks, i);
                 } else {
+                    path.push(i);
                     i += 1;
                 }
             }
@@ -572,6 +619,21 @@ fn page_id(conn: &Connection, graph: Id, name: &str) -> Result<Option<Id>> {
     Ok(page_named(conn, graph, name)?.map(|(id, _)| id))
 }
 
+/// The page a block of `graph` is on.
+///
+/// # Errors
+/// `NotFound` if `graph` has no such block.
+fn block_page(conn: &Connection, graph: Id, block: Id) -> Result<Id> {
+    conn.query_row(
+        "SELECT b.page_id FROM block b JOIN page p ON p.id = b.page_id
+         WHERE b.id = ?1 AND p.graph_id = ?2",
+        params![block, graph],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or(Error::NotFound)
+}
+
 /// The stored pages under `name` in the hierarchy, at any depth, A→Z. One
 /// range of the name index holds every key that starts with the name's key
 /// and a `/` (`0` is the character after `/`). `is_under` then decides, so
@@ -624,6 +686,26 @@ fn load_blocks(conn: &Connection, page: Id) -> Result<Vec<StoredBlock>> {
         out.push(block);
     }
     Ok(out)
+}
+
+/// The block `blocks[at]` of a page as a linked reference shows it: the
+/// blocks above it, whose places are `path`, and it with everything under it.
+fn reference(blocks: &[StoredBlock], at: usize, path: &[usize]) -> LinkedRef {
+    let base = blocks[at].depth;
+    LinkedRef {
+        root: blocks[at].id,
+        above: path
+            .iter()
+            .map(|i| (blocks[*i].id, blocks[*i].content.clone()))
+            .collect(),
+        blocks: blocks[at..subtree_end(blocks, at)]
+            .iter()
+            .map(|b| Block {
+                depth: b.depth - base,
+                content: b.content.clone(),
+            })
+            .collect(),
+    }
 }
 
 /// Index just past the subtree that starts at `start`.

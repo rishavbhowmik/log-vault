@@ -11,6 +11,9 @@ How log-vault works and why it is built this way. This is the lasting reference.
 | **Page** | A named document made of blocks. Names ignore case: `[[Rust]]` and `[[rust]]` are one page. A `/` in a name puts the page under another. See *Names ignore case* and *Hierarchy*. |
 | **Journal** | A page whose name is a date, `YYYY-MM-DD`. One per day. Can't be renamed. |
 | **Block** | One entry of a page: a `- ` bullet, its extra lines, and its child blocks. |
+| **Parent**, **children** | The block one level above a block, and the blocks one level under it. For page names, *parent* means the page a page is under (see *Hierarchy*). |
+| **The blocks above it**, **the blocks under it** | The parent, its parent, and so on to the top level. The children, their children, and so on. |
+| **Block view** | The page area showing one block alone, with the blocks under it. See *Block view*. |
 | **Reference** | `[[Page name]]` or `#name` inside a block. It links that block to the page. |
 | **Tag** | A reference written as `#name`. Nothing else is different about it. |
 | **Task** | A block that links to one of the pages *LATER*, *TODO*, *DOING* and *DONE*, its state. See *Tasks*. |
@@ -87,7 +90,7 @@ The `- ` and the indentation are **not** stored. A block row holds only its own 
 log-vault has its own small text editor. A ready-made one (`tui-textarea`) was used before, but it can't wrap lines, and it keeps one undo list per text box, while here a page is many blocks with one undo for all of them. Everything below is how the editor behaves, rule by rule. The code is in `outline.rs` (edits on blocks, no state), `history.rs` (undo) and `editor.rs` (keys, cursor, screen).
 
 ### What the editor holds
-- **Sections.** The page area is a stack of boxes: first the page's own blocks, then one box per linked reference. Each box is a *section*: a list of blocks.
+- **Sections.** The page area is a stack of boxes: first the page's own blocks, then one box per linked reference. Each box is a *section*: a list of blocks. A block view has one section only.
 - **Rows.** Each block is a row: its depth (0 = top level) and its text. The text may have several lines, split by line breaks. It never holds the `- `.
 - **Never empty.** A section always has at least one block. An empty page is one empty block, ready to type into.
 - **The cursor** is a place: which section, which block, and where in the block's text. There is one cursor for the whole page.
@@ -316,7 +319,22 @@ There is no "delete page" command: a page goes away when it is no longer used.
 
 Below a page's own text, the page shows every block elsewhere in the graph that references it.
 
-- Each one is shown with its child blocks, under the name of the page it lives in.
+- Each one is shown with the blocks under it, under the name of the page it lives in.
+- **The blocks above it are shown too,** so you see what it was written under: one dim row each, outermost first, between the title and the block.
+  ```
+  ┌ 2026-12-24 ──────────────────────────────┐
+  │ India has many [[National Park]]s        │ dim
+  │   MP has a few of them too.              │ dim
+  │     - People can spot [[Tiger]] in those │ the linked block
+  └──────────────────────────────────────────┘
+  ```
+  - A row above has no `- ` and is indented as on its page. It shows the first line of its block, cut with `…` when the line is too long or the block has more lines.
+  - It can't be edited here, and the cursor never enters it: the arrows step over it.
+  - The linked block is drawn one level deeper for each row above it.
+  - A click on a link in it opens that page. A click anywhere else on it opens that block alone (see *Block view*).
+  - They come from the blocks of the source page, which are loaded anyway to show the linked block.
+- Two linked blocks of one page are two boxes. A block above both is drawn in both.
+- A click on a box's title opens the page it lives in, with the cursor in the linked block.
 - Journals come first, newest first; then other pages, A→Z.
 - If a block and one of its children both reference the page, only the outer one is listed. The child is already inside it.
 - Blocks of the page itself are not listed.
@@ -329,6 +347,38 @@ How the app knows which block to write: when the page loads, the database worker
 - A linked reference stays on screen while you are on the page, even if you edit the `[[reference]]` out of it.
 - Emptying a linked reference deletes the block from its source page, but only when you leave the page. Until then the empty box stays, so you can retype it or undo.
 - The delete happens in the save just before leaving. If the leaving then doesn't happen (there was no page to go to, a rename was refused, the quit save failed), the block is already deleted, so its empty box is taken off the page. The page's undo steps are dropped with it.
+
+---
+
+## Block view
+
+Any block can be opened alone: the page area then shows that block and the blocks under it, and nothing else of its page. This is Logseq's zoom.
+
+```
+┌ 2026-12-24 ──────────────────────────────┐
+│ India has many [[National Park]]s        │ dim: the block above
+│   - MP has a few of them too.            │ the open block
+│     - People can spot [[Tiger]] in those │
+│     - Kanha is the best known.           │
+└──────────────────────────────────────────┘
+```
+
+- **It is a linked reference shown alone.** The box has the page's name as its title, the blocks above as dim rows, and the block with everything under it to edit. It is drawn, edited and saved as a linked reference is: a save rewrites that block and the blocks under it, on its page. There is no second way to show or store a block.
+- **The open page is the page the block is on.** The lists mark that page, and rename works on it. There is no *Hierarchy* list and there are no linked references.
+- **Ways in:** `Ctrl-B` in EDIT, for the block with the cursor (in the page's own text or in a linked reference); a click on a block's `- `; a click on a row above a linked reference.
+- **Ways out:**
+  - `u` in NAV goes one level out: the block view of the parent. From a top-level block it opens the whole page, with the cursor in that block.
+  - A click on a row above opens that block. A click on the title opens the whole page.
+  - `Ctrl-O` goes back to where the first block view was opened from. Going from one block view to another adds nothing to the way back. If you are on that page already (after `u`, or a click on the title), it goes to the page before it.
+- **An empty block can't be opened.**
+- **Emptying the open block** deletes it from its page when you leave, as for a linked reference. If the leaving then doesn't happen, the whole page opens instead: there is nothing left to show.
+- **Nothing is remembered** about a block view after leaving it: no cursor, no undo steps.
+
+How the block is found: the editor holds no block ids. It names the block by its place (row *n* above a linked reference, or block *n* of a box) and saves first, so block *n* on screen is block *n* in the database. The worker holds the ids of what is on screen and asks the store for that block. If the rows up to the block would not be stored one block each, nothing opens.
+
+Limits:
+- After leaving a block view by a link, `Ctrl-O` leads back to the whole page, not to the block view. The way back holds page names only.
+- From a block view to the whole page, the cursor goes to the first block with that text.
 
 ---
 
@@ -390,6 +440,7 @@ Above the pages list: the four states, always all four, each with the number of 
 - **Refused: a name its pages could not sit under.** Renaming *a* to `x/` would make *a/b* into `x//b`, which is under nothing (`Pages under it can't keep that name`). A page with nothing under it can take such a name.
 - **If *Alicia* already exists, the pages are merged** after you confirm: *Alice*'s blocks move to the end of *Alicia*, keeping their identity, all references point to *Alicia*, and *Alice* is deleted. *Alicia* keeps its spelling. When pages under it land on existing pages too, you are asked once for all of them (`"z/b" and 2 more already exist`), and each pair is merged.
 - **Refused: a task state** (see *Tasks*).
+- **The way back and the recent pages follow the rename:** `Ctrl-O` opens the page under its new name.
 - All of it is one transaction: you never see half a rename.
 
 ---
@@ -404,6 +455,7 @@ Above the pages list: the four states, always all four, each with the number of 
   3. Unchanged blocks are not touched at all. Changed ones are updated; new ones inserted; missing ones deleted.
   4. The reference index is updated only for blocks whose text changed.
   5. Only pages that lost a reference are checked for removal.
+- **If a save fails** (the disk is full, say), the status bar says `Couldn't save: …` and the text counts as unsaved again: the next save tries it again. Until it is saved you stay on the page: links, lists, `Ctrl-O`, graphs and renames don't leave it, since the text is only on the screen. The one exception is a linked reference whose block no longer exists: there is nowhere to save it, so it holds nothing back.
 - **Quit saves first.** If that save fails, the app stays open and says why; `Ctrl-Q` again quits without saving.
 - **Empty blocks at the end of a page are not stored.** They are only a place to type.
 
@@ -637,6 +689,6 @@ If there is one, the name so far is sent to the database worker (numbered, like 
 ## EDIT and NAV
 
 - **EDIT:** typing goes into the block with the cursor.
-- **NAV:** `Esc` from EDIT. The screen is three columns: journals, the page, pages. `←` `→` choose a column, `↑` `↓` move in it: day to day, box to box, page to page, and above the first page the task states. `Enter` or `Esc` goes back to writing. `f` opens search, `o` the options.
+- **NAV:** `Esc` from EDIT. The screen is three columns: journals, the page, pages. `←` `→` choose a column, `↑` `↓` move in it: day to day, box to box, page to page, and above the first page the task states. `Enter` or `Esc` goes back to writing. `f` opens search, `o` the options. `u` goes up: to the parent page, or in a block view one level out.
 
 `Esc` is the only mode key. Key details are in `docs/manual.md`.

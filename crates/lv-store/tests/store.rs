@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lv_core::{Block, parse};
-use lv_store::{Db, Error, Id, Outcome, StoredBlock};
+use lv_store::{Db, Error, Id, Outcome, Start, StoredBlock};
 use proptest::prelude::*;
 
 const PASSWORD: &str = "correct horse";
@@ -238,6 +238,34 @@ fn pages_live_while_they_have_content_or_references() {
 }
 
 #[test]
+fn each_linked_block_has_its_own_blocks_above() {
+    let mut t = TempDb::new();
+    let g = t.graph;
+    t.save(
+        "Tree",
+        "- a\n  - b\n    - [[Oak]] 1\n      - under\n    - [[Oak]] 2\n  - [[Oak]] 3\n- [[Oak]] 4\n- c\n  - [[Oak]] 5",
+    );
+    let oaks = t.db.load_page(g, "Oak").unwrap().linked.remove(0).refs;
+    let paths: Vec<String> = oaks
+        .iter()
+        .map(|oak| {
+            let above: Vec<&str> = oak.above.iter().map(|(_, text)| &**text).collect();
+            format!("{} > {}", above.join(" "), oak.blocks[0].content)
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "a b > [[Oak]] 1",
+            "a b > [[Oak]] 2",
+            "a > [[Oak]] 3",
+            " > [[Oak]] 4",
+            "c > [[Oak]] 5"
+        ]
+    );
+}
+
+#[test]
 fn linked_references_edit_the_source_block() {
     let mut t = TempDb::new();
     let g = t.graph;
@@ -265,6 +293,38 @@ fn linked_references_edit_the_source_block() {
         lv_core::render(&coffee[0].blocks),
         "- coffee with [[Alice]]\n  - at [[Alice]]'s place"
     );
+    // It comes with the blocks above it. A top-level block has none.
+    let morning = t.blocks("2026-12-06")[0].id;
+    assert_eq!(coffee[0].above, [(morning, "Morning".to_string())]);
+    assert_eq!(view.linked[1].refs[0].above, []);
+
+    // A block alone is shown the same way, wherever the count starts.
+    let alone = t.db.load_block(g, Start::Page("2026-12-06"), 1).unwrap();
+    assert_eq!(
+        (alone.source.name.as_str(), &alone.refs),
+        ("2026-12-06", coffee)
+    );
+    let place = t.db.load_block(g, Start::Block(coffee[0].root), 1).unwrap();
+    let above: Vec<&str> = place.refs[0]
+        .above
+        .iter()
+        .map(|(_, text)| &**text)
+        .collect();
+    assert_eq!(above, ["Morning", "coffee with [[Alice]]"]);
+    assert_eq!(
+        lv_core::render(&place.refs[0].blocks),
+        "- at [[Alice]]'s place"
+    );
+    for (start, skip) in [
+        (Start::Page("2026-12-06"), 4),
+        (Start::Page("Nobody"), 0),
+        (Start::Block(0), 0),
+    ] {
+        assert!(matches!(
+            t.db.load_block(g, start, skip),
+            Err(Error::NotFound)
+        ));
+    }
 
     // Editing it writes only that block; the journal's other ids are unchanged.
     let journal_before = t.ids("2026-12-06");
@@ -733,6 +793,16 @@ proptest! {
                         let start = pick % before.len();
                         let base = before[start].depth;
                         let end = before[start + 1..].iter().position(|b| b.depth <= base).map_or(before.len(), |n| start + 1 + n);
+                        // The block alone: itself with what is under it, and its parents, outermost first.
+                        let alone = t.db.load_block(g, Start::Page(NAMES[page]), start).unwrap().refs.remove(0);
+                        let under: Vec<Block> = plain(&before[start..end]).into_iter().map(|b| Block { depth: b.depth - base, ..b }).collect();
+                        let mut parents = Vec::new();
+                        let mut next = before[start].parent;
+                        while let Some(block) = next.and_then(|id| before.iter().find(|b| b.id == id)) {
+                            parents.insert(0, (block.id, block.content.clone()));
+                            next = block.parent;
+                        }
+                        prop_assert_eq!((alone.root, &alone.blocks, &alone.above), (before[start].id, &under, &parents));
                         t.db.save_subtree(g, &[before[start].id], &blocks, Some(&open)).unwrap();
 
                         // Everything outside the subtree is untouched, ids included.

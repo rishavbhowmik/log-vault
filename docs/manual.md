@@ -62,6 +62,7 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 | `Shift` + arrows | select, inside one block; `Ctrl-C` copy, `Ctrl-X` cut, `Ctrl-Y` paste |
 | `Ctrl-]` (also `Ctrl-5`) | open the link under the cursor, `[[x]]` or `#x` |
 | `Ctrl-O` | back to the previous page |
+| `Ctrl-B` | open the block with the cursor alone (see *Block view*) |
 | `Esc` | NAV mode |
 | `Ctrl-F` | full screen on / off |
 | `Ctrl-Q` | save and quit |
@@ -103,9 +104,25 @@ Type `[[` or `#` and a small list of page names opens under the cursor. It narro
 
 ### Linked references
 A page is a stack of boxes: first the page's own blocks, then one box for every block elsewhere that references it, titled with its source page.
+- A linked block that is nested under other blocks shows those blocks above it, dim, one row each. They are there to read: the cursor skips them.
 - `↓` on the last line of a box moves into the next box. `↑` on the first line moves back.
 - Edit one, and the source page (e.g. the journal) changes.
 - Empty one and leave the page: the block is deleted from its source page. Until then the empty box stays, and undo brings the text back.
+
+### Block view
+One block alone: the block and the blocks under it, to edit, with the blocks above it dim on top. The rest of its page is not shown.
+
+| You do | What happens |
+|---|---|
+| `Ctrl-B` in EDIT, or a click on a block's `- ` | that block opens alone |
+| a click on a dim row above a block | the block of that row opens alone |
+| `u` in NAV | one level out: the parent block. From a top-level block: the whole page |
+| a click on the box's title | the whole page, with the cursor in that block |
+| `Ctrl-O` in EDIT | back to where you opened the first block view |
+
+- What you change is saved into the block's page, as in a linked reference.
+- Empty the block and leave: it is deleted from its page.
+- An empty block can't be opened.
 
 ### Hierarchy
 A `/` in a page name puts the page under another: `[[Projects/log-vault]]` is under *Projects*. Each part must have something in it and no spaces at its ends, so `a / b` is one plain name.
@@ -130,7 +147,7 @@ The screen has three columns: journals, the page, pages. `Esc` starts you in the
 | `Enter` or `Esc` | write, in the selected page and box |
 | `f` | search (the key can be changed) |
 | `r` | rename the open page (not journals) |
-| `u` | the page this one is under (`a/b` → `a`). If there is none, the status bar says so |
+| `u` | the page this one is under (`a/b` → `a`). If there is none, the status bar says so. In a block view: one level out |
 | `g` | graphs list |
 | `o` | options |
 | `Ctrl-F` | full screen on / off |
@@ -183,6 +200,7 @@ A page with no text of its own and no references left is removed. The status bar
 - Click a field to type in it.
 - Click a journal, a page or a task state to open it. In the graphs list, click a graph to open it, or *+ New graph* to name a new one.
 - Click in the text to put the cursor there. Click a link (`[[x]]` or `#x`) to open its page.
+- Click a block's `- `, or a dim row above a linked block, to open that block alone. Click the title of a linked reference to open the page it is on.
 - Click a row of the hierarchy list, or a part of a title like `a / b / c`, to open that page.
 - The wheel scrolls what is under the pointer.
 
@@ -261,9 +279,11 @@ Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, n
 | `Enter a name` | A page or graph name was left empty. |
 | `Names can't hold [[ or ]], or start with [ or end with ]` | A page name that could not be written as a link. `a]b` is fine; `a]` is not. |
 | `This database was made by an older log-vault. Create a new one and import again.` | The file was made for older rules. It is not changed. Move it aside, create a new database, and import your Logseq export again. |
+| `An empty block can't be opened` | `Ctrl-B` or a click on `- `, on a block with no text. |
 | `Task tracking is off` | You pressed the task key while *Task tracking* is off. Turn it on in the options (`o` in NAV). |
 | `A task state can't be renamed` | *LATER*, *TODO*, *DOING* and *DONE* keep their names. |
 | `That folder doesn't exist` | Only with `log-vault <path>`: create the folder first. |
+| `Couldn't save: …` | A save failed, e.g. because the disk is full. Your text is still on the screen, and the app stays on this page until it is saved. Each time you pause after typing, or try to leave, it tries again. |
 | `Couldn't save: … Ctrl-Q again quits without saving` | Saving failed while quitting. Press `Ctrl-Q` again to leave anyway (the unsaved text is lost), or any other key to stay. |
 | `Import failed: …` | The import file was read, but its pages could not be stored. None of them are kept. |
 | `Can't read <file>: …` | The import file is missing or can't be opened. On macOS, terminal apps may be blocked from Downloads, Desktop and Documents: move the file, or allow your terminal in System Settings → Privacy & Security → Files and Folders. |
