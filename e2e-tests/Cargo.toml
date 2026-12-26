@@ -1,0 +1,32 @@
+[package]
+name = "lv-e2e"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+publish = false
+description = "End-to-end tests: the built log-vault in a terminal session"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+lv-core = { version = "0.1.0", path = "../crates/lv-core" }
+lv-store = { version = "0.1.0", path = "../crates/lv-store" }
+tui-test-rs = { version = "=0.1.2", features = ["recording-raster", "recording-font-jetbrains-mono"] }
+
+# A workspace of its own: `tui-test-rs` needs a newer `unicode-width` than
+# ratatui allows, and this way the `Cargo.lock` at the top holds only what the
+# program uses. Run with `cargo test --manifest-path e2e-tests/Cargo.toml`.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# A scenario follows a whole section of the manual, step by step.
+too_many_lines = "allow"
+
+# As at the top: the bundled SQLCipher is slow to unlock when not optimised.
+[profile.dev.package."*"]
+opt-level = 2

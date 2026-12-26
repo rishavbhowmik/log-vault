@@ -786,7 +786,15 @@ fn popup(popup: &Popup, frame: &mut Frame, accent: Color, error_color: Color) ->
         // Drawn by `links_popup`.
         Popup::Links { .. } => return None,
     };
-    let width = 46.min(screen.width);
+    // Wide enough for the longest message it has to show.
+    let message = match popup {
+        Popup::Rename { error, .. } => error.as_deref().map_or(0, |error| error.width() + 6),
+        _ => 0,
+    };
+    let width = u16::try_from(message)
+        .unwrap_or(u16::MAX)
+        .max(46)
+        .min(screen.width);
     let area = Rect::new(
         (screen.width - width) / 2,
         screen.height.saturating_sub(height) / 2,
@@ -798,7 +806,7 @@ fn popup(popup: &Popup, frame: &mut Frame, accent: Color, error_color: Color) ->
     let (x, y) = (area.x + 2, area.y + 1);
     match popup {
         Popup::Rename { input, error } => {
-            let cursor = field(frame, area, x, y, width.saturating_sub(8), input);
+            let cursor = field(frame, area, x, y, 38.min(width.saturating_sub(8)), input);
             match error {
                 Some(error) => put(
                     frame,

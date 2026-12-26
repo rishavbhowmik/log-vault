@@ -8,8 +8,8 @@
 use std::ffi::OsString;
 use std::io::stdout;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, eyre};
@@ -87,13 +87,22 @@ fn main() -> Result<()> {
         hook(info);
     }));
 
+    let (events_tx, events) = mpsc::channel::<Event>();
+    let (effects, effects_rx) = mpsc::channel::<Effect>();
+    let worker = start_worker(today, events_tx.clone(), effects_rx);
+
     // Whatever fails, the terminal is given back below.
     let result = ready
         .map_err(Into::into)
-        .and_then(|()| run(terminal, app, today));
+        .and_then(|()| run(terminal, app, events_tx, &events, &effects, &worker));
 
     give_back();
     ratatui::restore();
+    // Let the worker finish what it is doing and close the database before
+    // the process ends. Ending under it crashes inside SQLCipher: the exit
+    // tears down OpenSSL while a query still uses it.
+    drop(effects);
+    let _ = worker.join();
     result
 }
 
@@ -152,20 +161,32 @@ fn arguments(
     Some((import, database))
 }
 
-fn run(mut terminal: ratatui::DefaultTerminal, mut app: App, today: String) -> Result<()> {
-    let (events_tx, events) = mpsc::channel::<Event>();
-    let (effects, effects_rx) = mpsc::channel::<Effect>();
-
-    let replies = events_tx.clone();
-    let worker = thread::spawn(move || {
+/// The thread that does the database work, one effect at a time, until the
+/// sender of the effects is gone.
+fn start_worker(
+    today: String,
+    replies: Sender<Event>,
+    effects: Receiver<Effect>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
         let mut backend = Backend::new(today);
         backend.config_path = Config::path();
-        for effect in effects_rx {
+        for effect in effects {
             if replies.send(Event::Reply(backend.handle(effect))).is_err() {
                 break;
             }
         }
-    });
+    })
+}
+
+fn run(
+    mut terminal: ratatui::DefaultTerminal,
+    mut app: App,
+    events_tx: Sender<Event>,
+    events: &Receiver<Event>,
+    effects: &Sender<Effect>,
+    worker: &JoinHandle<()>,
+) -> Result<()> {
     thread::spawn(move || {
         while let Ok(input) = event::read() {
             let event = match input {
@@ -199,6 +220,15 @@ fn run(mut terminal: ratatui::DefaultTerminal, mut app: App, today: String) -> R
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + TICK;
             pending.push(Event::Tick);
+        }
+        // After a resize everything is drawn again, not only what changed.
+        // The size may be back to what it was, and then nothing looks
+        // changed, but the terminal has thrown rows away in between.
+        if pending
+            .iter()
+            .any(|event| matches!(event, Event::Resize(..)))
+        {
+            terminal.clear()?;
         }
         for event in pending {
             for effect in app.update(event) {

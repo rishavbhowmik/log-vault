@@ -4,8 +4,8 @@
 `log-vault` uses one file: `~/.local/share/log-vault/log-vault.db` (or `$XDG_DATA_HOME/log-vault/log-vault.db`). The screen always shows it.
 
 **First time** (no file yet): Create database.
-1. Type a password (8+ characters), the same again, and a name for your first graph. `Enter` after each takes you to the next.
-2. `Enter` once more. The file is created and the editor opens on today's journal.
+1. Type a password (8+ characters), `Enter`, the same again, `Enter`, and a name for your first graph.
+2. `Enter`. The file is created and the editor opens on today's journal.
 
 There is no way to recover a forgotten password.
 
@@ -32,7 +32,8 @@ A different file: `log-vault <path>`. Its folder must exist.
 - **A database exists:** the form asks for the password and the graph name. The import always goes into a **new graph**; your other graphs are not touched. A name another graph has is refused (`That name is already used`): type another one and the password again.
 - Logseq journals (`Dec 6th, 2026`) become log-vault journals (`2026-12-06`), and references to them follow.
 - Logseq tasks stay tasks: `TODO buy milk` comes in as it is. `NOW` becomes `DOING`.
-- A file that can't be read or converted: nothing is written, and the message says why. A new database is not created; an existing one opens as it was.
+- A file that can't be read: the program says why and ends, before it asks for the password.
+- A file that can't be converted: nothing is written, and the message says why. A new database is not created; an existing one opens as it was.
 - If storing the pages fails after that, none of them are kept and the status bar says `Import failed: …`. A database that was just being created stays, with its first graph empty.
 - The `.edn` file is not encrypted. Delete it when you are done.
 - A database at another place: `log-vault --import <file.edn> <path>`.
@@ -215,7 +216,7 @@ The lists only load the rows you can see, however many journals and pages there 
 Not allowed: renaming a journal or a task state (*LATER*, *TODO*, *DOING*, *DONE*), renaming to a date, an empty name, a name that holds `[[` or `]]` or starts with `[` or ends with `]`, the name the page already has (`That is the current name`), and a name the pages under it could not keep, such as one ending in `/` (`Pages under it can't keep that name`). A single `[` or `]` inside a name is fine. Spaces at the ends of the name are dropped.
 
 ### When pages disappear
-A page with no text of its own and no references left is removed. The status bar says so: `Removed page "Alice": no content, no references`. The page you are on is only checked when you leave it.
+A page with no text of its own and no references left is removed. The status bar says so: `Removed page "Alice": no content, no references`. The page you are on is only checked when you leave it. A page you made and emptied again in the same visit goes without a message; so does an empty journal.
 
 ### Mouse
 - Click a field to type in it.
@@ -269,7 +270,7 @@ error  = "red"
 ```
 - Text that is not wrapped is cut with `…`. The block you are typing in scrolls sideways instead.
 - Every action in `[keys]` needs its own key. With Ctrl, letters that do something else (like `q`, `f`, `k`) can't be used.
-- A mistake in the file: defaults are used and a one-line warning is shown. The options screen will not write to a file with a mistake in it: fix the file first.
+- A mistake in the file: defaults are used and a one-line warning is shown. The options screen writes to such a file only if the change corrects the mistake: a new value in place of the wrong one. Any other change applies until you quit, and the file has to be fixed first.
 
 ### Cmd+Z on a Mac
 `Cmd+Z` undoes and `Cmd+Shift+Z` redoes, on top of the keys set in `[keys]`. Nothing to set up in log-vault.

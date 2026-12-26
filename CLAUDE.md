@@ -9,6 +9,7 @@
 - No plaintext journal data outside the database. No custom crypto.
 - Use `ratatui::crossterm`, never a separate `crossterm` dependency.
 - No `unsafe`. Clippy must be clean.
+- Never open a GIF (`e2e-tests/report/`, `docs/demo/`), or turn one into images to look at, unless I ask for it. They are for people and cost many tokens. When a test fails, read the text in `e2e-tests/report/report.md`: it has the message, the line and the last screen.
 
 # One rule, one place
 

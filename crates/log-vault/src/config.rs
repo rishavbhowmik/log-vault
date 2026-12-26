@@ -652,10 +652,19 @@ mod tests {
             (50, "Alt-U".into())
         );
 
-        // A file with a mistake is never written over.
+        // A file with a mistake is written only if the change corrects it.
         assert!(Config::edit("[wrap\nblocks = true", &wrap).is_err());
         assert!(Config::edit("wrap = 3", &wrap).is_err());
         assert!(Config::edit("[theme]\nunknown = 1", &wrap).is_err());
+        let narrow = "[layout]\neditor_width_percent = 5\n";
+        assert!(Config::edit(narrow, &wrap).is_err());
+        assert_eq!(
+            Config::edit(
+                narrow,
+                &change("layout", "editor_width_percent", Setting::Number(50)),
+            ),
+            Ok("[layout]\neditor_width_percent = 50\n".into())
+        );
     }
 
     #[cfg(unix)]

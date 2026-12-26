@@ -2,3 +2,5 @@
 .DS_Store
 .clj-kondo/
 .lsp/
+/e2e-tests/target
+/e2e-tests/report
