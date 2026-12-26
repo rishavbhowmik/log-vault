@@ -60,7 +60,8 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 | `PageUp` / `PageDown` | the cursor a screenful up / down |
 | `Ctrl-K` | delete to the end of the line |
 | `Shift` + arrows | select, inside one block; `Ctrl-C` copy, `Ctrl-X` cut, `Ctrl-Y` paste |
-| `Ctrl-]` (also `Ctrl-5`) | open the link under the cursor, `[[x]]` or `#x` |
+| `Ctrl-C` with nothing selected | copy a reference to this block, `((id))`. `Ctrl-Y` pastes it |
+| `Ctrl-]` (also `Ctrl-5`) | choose one of the block's links to open (see *Links to pages and blocks*) |
 | `Ctrl-O` | back to the previous page |
 | `Ctrl-B` | open the block with the cursor alone (see *Block view*) |
 | `Esc` | NAV mode |
@@ -83,7 +84,7 @@ A block is a task when it starts with `LATER`, `TODO`, `DOING` or `DONE`, or lin
 - **`Ctrl-T`** moves the block on: nothing → `TODO` → `DOING` → `DONE` → nothing. `LATER` you type yourself; from there the key goes to `DOING`.
 - The plain word counts only as the first word of a block, in capitals. With `#` or `[[ ]]` it can be anywhere, in any case.
 - The **Tasks** box above the pages shows how many blocks each state has. Open a state to see them all, each in its own box: change them right there.
-- A `DONE` block is dim, except while the cursor is in it.
+- A `DONE` block is dim, except while you write in it.
 - The four pages can't be renamed. On a short screen the box is not shown.
 - Turn it off on the options screen, *Task tracking*. The words and pages stay.
 
@@ -101,6 +102,26 @@ Type `[[` or `#` and a small list of page names opens under the cursor. It narro
 - **`+ New page`** is always last: it keeps exactly what you typed (and closes `[[name` with `]]`).
 - With no name typed yet, the list shows the pages you opened last.
 - While the list is open, `Enter` chooses. It does not start a new block.
+
+### Links to pages and blocks
+`[[Name]]` and `#Name` link to a page. `((id))` links to one block, on any page of the graph.
+
+- **To link to a block,** type `((`. A list opens with up to 6 blocks, each with its page: those that are linked most or were edited last. Type words of the block to narrow it. From 3 letters on, all blocks are searched. `↑` `↓` choose, `Enter` or `Tab` writes the link, `Esc` closes the list.
+- **Or copy it from the block:** put the cursor in it, `Ctrl-C` with nothing selected, then `Ctrl-Y` where you want the link.
+- It is shown as the first line of that block, underlined, in the space `((id))` takes. While you write in the block you see `((id))`; `Esc` turns it back into text.
+- If that block is deleted, `((id))` is shown dim.
+
+A web address, `https://…`, is a link too.
+
+**To open a link,** right-click it, or press `Ctrl-]` anywhere in the block. A box shows the links of the block, with up to 3 rows of a linked block:
+
+| Key | Action |
+|---|---|
+| `↑` / `↓`, or the wheel | choose. The link you clicked, or the one under the cursor, is chosen at the start |
+| `Enter`, or a click on it | open it: a page, a block alone (see *Block view*), or your browser |
+| `Esc`, or a click outside | stay |
+
+`Ctrl-O` goes back.
 
 ### Linked references
 A page is a stack of boxes: first the page's own blocks, then one box for every block elsewhere that references it, titled with its source page.
@@ -199,13 +220,15 @@ A page with no text of its own and no references left is removed. The status bar
 ### Mouse
 - Click a field to type in it.
 - Click a journal, a page or a task state to open it. In the graphs list, click a graph to open it, or *+ New graph* to name a new one.
-- Click in the text to put the cursor there. Click a link (`[[x]]` or `#x`) to open its page.
+- Click in the text to put the cursor there, on a link too. Right-click a link to open it (see *Links to pages and blocks*).
+- If your terminal keeps the right click for itself, turn on *Left click asks to open* on the options screen.
 - Click a block's `- `, or a dim row above a linked block, to open that block alone. Click the title of a linked reference to open the page it is on.
 - Click a row of the hierarchy list, or a part of a title like `a / b / c`, to open that page.
 - The wheel scrolls what is under the pointer.
+- Dragging selects nothing, so no text gets to the system clipboard by accident. Select with `Shift` + arrows.
 
 ### Options
-`o` in NAV mode. `↑` `↓` select a setting, `←` `→`, `Enter` or `Space` change it, `Esc` closes. For the undo, redo and task keys: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter. Cmd can have Shift too. For the search key: `Enter`, then one plain letter.
+`o` in NAV mode. `↑` `↓` select a setting, `←` `→`, `Enter` or `Space` change it, `Esc` closes. For all keys but search: `Enter`, then press the new key: Ctrl, Alt or Cmd with a letter or `]`. Cmd can have Shift too. For the search key: `Enter`, then one plain letter.
 
 A change works at once and is written to the config file at once. Your comments and layout in that file are kept.
 
@@ -224,10 +247,19 @@ pages_list = false            # long names in the pages list
 [tasks]
 enabled = true                # the Tasks box and the task key
 
+[mouse]
+left_click_asks = false       # true: a left click on a link asks to open it, like a right click
+
 [keys]
 undo = "ctrl-z"               # "ctrl-<letter>", "alt-<letter>", "cmd-<letter>" or "cmd-shift-<letter>"
 redo = "ctrl-r"
+copy = "ctrl-c"               # the selection, or a reference to the block
+cut = "ctrl-x"
+paste = "ctrl-y"
 task = "ctrl-t"               # the block's next task state
+open_link = "ctrl-]"          # the link in the block, or a list of its links
+open_block = "ctrl-b"         # the block alone
+back = "ctrl-o"               # the previous page
 search = "f"                  # one letter, pressed in NAV mode. Not r, g, o or u
 
 [theme]
@@ -236,7 +268,7 @@ border = "darkgray"
 error  = "red"
 ```
 - Text that is not wrapped is cut with `…`. The block you are typing in scrolls sideways instead.
-- Letters that already do something (like `q`, `c`, `x`, `y`) can't be used for undo, redo or task. The three must be different.
+- Every action in `[keys]` needs its own key. With Ctrl, letters that do something else (like `q`, `f`, `k`) can't be used.
 - A mistake in the file: defaults are used and a one-line warning is shown. The options screen will not write to a file with a mistake in it: fix the file first.
 
 ### Cmd+Z on a Mac
@@ -279,6 +311,7 @@ Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, n
 | `Enter a name` | A page or graph name was left empty. |
 | `Names can't hold [[ or ]], or start with [ or end with ]` | A page name that could not be written as a link. `a]b` is fine; `a]` is not. |
 | `This database was made by an older log-vault. Create a new one and import again.` | The file was made for older rules. It is not changed. Move it aside, create a new database, and import your Logseq export again. |
+| `Can't open the browser: …` | The system's command for it failed: `open` on a Mac, `xdg-open` on Linux. |
 | `An empty block can't be opened` | `Ctrl-B` or a click on `- `, on a block with no text. |
 | `Task tracking is off` | You pressed the task key while *Task tracking* is off. Turn it on in the options (`o` in NAV). |
 | `A task state can't be renamed` | *LATER*, *TODO*, *DOING* and *DONE* keep their names. |

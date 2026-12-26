@@ -16,6 +16,8 @@ How log-vault works and why it is built this way. This is the lasting reference.
 | **Block view** | The page area showing one block alone, with the blocks under it. See *Block view*. |
 | **Reference** | `[[Page name]]` or `#name` inside a block. It links that block to the page. |
 | **Tag** | A reference written as `#name`. Nothing else is different about it. |
+| **Block id** | A UUID that belongs to one block for as long as the block exists. See *Block identity*. |
+| **Block reference** | `((block id))` inside a block. It points at that block, its *target*. See *Block references*. |
 | **Task** | A block that links to one of the pages *LATER*, *TODO*, *DOING* and *DONE*, its state. See *Tasks*. |
 
 ---
@@ -39,7 +41,7 @@ A page is a tree of blocks, one database row each. Each block is a row on screen
 ### `- ` still means "a block"
 A line starting with `- ` can't exist inside a block. That one rule covers typing, pasting and importing:
 
-- **A line that is only `-`** counts as an empty block too. If you leave a lone `-` on a line of a block, it is saved as an empty block below, and the `-` is gone when the page is opened again.
+- **A line that is only `-`** (blank space after it doesn't matter) counts as an empty block too. If you leave a lone `-` on a line of a block, it is saved as an empty block below, and the `-` is gone when the page is opened again.
 - **Typing `- ` at the start of a line** (after `Shift+Enter`) turns that line, and the lines after it, into a new block below. On a block's first line the `- ` simply disappears: it is already a block. The space is what counts: `-eggs` is plain text.
 - **Pasting:** the pasted lines go into the block you are in, as lines. From the first pasted line that starts with `- `, the rest is read as blocks (rules below) and placed after the block and its children.
 - **Importing** reads text the same way.
@@ -96,6 +98,21 @@ log-vault has its own small text editor. A ready-made one (`tui-textarea`) was u
 - **The cursor** is a place: which section, which block, and where in the block's text. There is one cursor for the whole page.
 - **The selection** is a second point in the same block, set when you start selecting. What lies between it and the cursor is selected.
 
+### Writing and reading
+**A block is being edited only in EDIT mode, with the cursor in it.** That one block is drawn for writing. Every other block, and every block in NAV mode, is drawn for reading.
+
+| | Being edited | Every other block |
+|---|---|---|
+| Block reference | as written, `((id))` | the text of its target, in the same 40 columns |
+| `DONE` block | normal | dim |
+| Long lines | the `focused_block` setting | the `blocks` setting |
+| A line that is not wrapped | scrolls sideways with the cursor | from its start, cut with `…` |
+| Selected text | marked | not marked |
+
+A page keeps its cursor in NAV mode, so `Enter` goes on where you were, with the same selection. But the place of the cursor alone changes nothing on screen: nothing is being written there.
+
+If the two wrap settings differ, a block can take more or fewer rows when it starts or stops being edited. The rows below it then move.
+
 ### How a block is drawn
 ```
 │ - first block of the page, long enough that it   │
@@ -113,7 +130,7 @@ Four settings, in `[wrap]` or on the options screen:
 | Setting | Default | What it does |
 |---|---|---|
 | `blocks` | on | Blocks you are not typing in |
-| `focused_block` | on | The block with the cursor |
+| `focused_block` | on | The block being edited (see *Writing and reading*) |
 | `titles` | off | Page names in the box titles |
 | `pages_list` | off | Page names in the pages list (right) |
 
@@ -155,7 +172,7 @@ Why joining keeps the children: deleting a line of text should never delete a wh
 | `↑` / `↓` | One row on screen. In a wrapped block, that is the next row of the same block. On a block's first / last row, it goes to the nearest row of the block above / below. |
 | `Home` / `End` (`Ctrl-A` / `Ctrl-E`) | Start / end of the row on screen. In a wrapped line, that is the wrapped row, not the whole line. |
 | `PageUp` / `PageDown` | As many rows as the page area is high. |
-| Mouse click | Puts the cursor where you clicked. Clicking a link (`[[x]]` or `#x`) opens its page instead. |
+| Mouse click | Left: puts the cursor where you clicked, on a link too. Right, on a link: asks to open it (see *Opening a link*). |
 
 - **`↑` and `↓` keep their column.** Moving through a short row and on to a long one, the cursor comes back to the column it started in. Any other key forgets that column.
 - **Blocks and boxes read as one document.** The arrows cross from one block to the next, and from the last block of a box into the first block of the next box. Moving into another box saves the box you leave.
@@ -164,9 +181,12 @@ Why joining keeps the children: deleting a line of text should never delete a wh
 ### Selecting, copying, pasting
 - **`Shift` + any arrow, `Home` or `End`** selects from where the cursor was. The selection stays inside one block: at the block's first or last row, `Shift+↑` / `Shift+↓` goes to the block's start or end, and `Shift+←` / `Shift+→` stop at the block's edges.
 - Any move without `Shift` ends the selection.
-- **`Ctrl-C`** copies the selection, **`Ctrl-X`** cuts it, **`Ctrl-Y`** pastes. With nothing selected, `Ctrl-C` and `Ctrl-X` do nothing.
+- **`Ctrl-C`** copies the selection, **`Ctrl-X`** cuts it, **`Ctrl-Y`** pastes.
+- **With nothing selected, `Ctrl-C` copies a reference to the block with the cursor:** `((its id))`, to paste into another block (see *Block references*). An empty block has none to copy, because it may not be stored. `Ctrl-X` does nothing then.
+- **The three keys can be changed,** in `[keys]` or on the options screen, by the same rules as the undo key (see *Ctrl-Z and Cmd+Z*). A key an action gives up is free for another one.
 - **Typing, `Backspace` or `Delete`** with a selection removes the selected text first. `Backspace` and `Delete` then stop: they only remove the selection.
-- **This clipboard is the app's own,** kept in memory and gone when you quit. It never goes to the system clipboard, because journal text must not leave the database without you choosing to.
+- **This clipboard is the app's own,** kept in memory and gone when you quit or open another graph. It never goes to the system clipboard, because journal text must not leave the database without you choosing to. The one thing you can send out is a web address (see *Web links*).
+- **Dragging with the mouse selects nothing.** The app takes the mouse for clicks and the wheel, so the terminal can't select text and put it on the system clipboard. Most terminals have a key that turns their own selection back on while you hold it (`Shift`, `Option` or `Fn`). The app can't prevent that.
 - **The terminal's paste** (`Cmd+V` on a Mac, right-click in many terminals) also works, in EDIT mode. In a one-line field (password, rename, graph name) the first pasted line goes into the field. In NAV mode a paste does nothing, so pasted letters can't act as keys. The text arrives in one piece, so it is pasted, not typed key by key. Then `- ` lines become blocks and the line breaks stay, which typing it in could not do.
 
 ### Pasting: the rules
@@ -237,7 +257,7 @@ Block after:    - top x
 - Graph names are not page names: *work* and *Work* are two graphs.
 
 ### Tags: `#name`
-`#Alice` is the same reference as `[[Alice]]`: it creates the page, is in the reference index, shows under linked references, opens with `Ctrl-]` or a click, and follows a rename. The rules for reading one:
+`#Alice` is the same reference as `[[Alice]]`: it creates the page, is in the reference index, shows under linked references, opens like any link, and follows a rename. The rules for reading one:
 
 - **It starts** with a `#` at the start of a line or after white space (a space, a tab). So `a#b` is plain text, and so is the `#` in `https://x.org/#top`.
 - **It ends** at white space, at the next `#`, or at the end of the line. Punctuation at its end is not part of it: `#tag,` and `#tag.` are the tag *tag* (the characters `, . ; : ! ? ) ] }`). A dot inside stays: `#v1.2`.
@@ -248,8 +268,52 @@ Block after:    - top x
 
 This rule is our own. Logseq's may differ at the edges (which punctuation ends a tag), so an imported graph can link a few tags differently than Logseq did.
 
+### Opening a link
+A page link (`[[x]]`, `#x`, or a task word such as `TODO`) opens its page. A block reference opens its block alone, in a block view. A web link opens in your browser.
+
+**There is one way to open a link: a box asks which one, and `Enter` goes there.** `Esc` stays. It is so for every kind of link, and also when there is only one. So a slip of the finger never takes you away from what you are writing.
+
+| You do | What happens |
+|---|---|
+| Right click on a link | the box, with that link chosen |
+| `Ctrl-]`, anywhere in the block | the box, with the link under the cursor chosen, otherwise the first |
+| Left click on a link | places the cursor, as anywhere in the text |
+
+- **Every link of the block is in the box,** in the order of the text, each target once.
+- **A linked block shows up to 3 rows of its text,** so you can read more of it without leaving. A long web address gets up to 3 rows too.
+- **When the links don't fit, the box scrolls.** The chosen one is always whole.
+- **With the mouse:** a click on a row opens it, a click outside closes the box, the wheel moves the choice.
+- **When there is nothing to open, the status bar says why:** the block has no link, the page or block is open already, or the block no longer exists.
+- **`Ctrl-O`** goes back.
+
+**Not every terminal passes a right click on.** Some keep it for their own menu. For those, the setting `left_click_asks` makes a left click on a link open the box as well.
+
+### Web links
+- **What counts:** `http://` or `https://`, up to a space or another link. Punctuation at the end belongs to the sentence, and so does a closing bracket that was not opened in the address. So `[label](https://x.org).` works, and so does `https://x.org/a_(b)`.
+- **Not in code,** and not inside `[[ ]]`.
+- **On screen** it stays as written.
+- **It is not in the reference index.** It doesn't point at anything in the graph.
+- **The address leaves log-vault** when you open it: the browser gets it, and may keep it in its history. Nothing else is sent, and nothing before you choose it in the box. The system's own command opens it: `open` on a Mac, `xdg-open` on Linux.
+
+### Block references
+`((6b15846e-7042-4fae-a3b3-ab01d6725f89))` in a block points at the block with that id, as in Logseq.
+
+- **What counts:** `((`, the id's 36 characters (upper or lower case), `))`, and nothing else inside. Anything else in `(( ))` is plain text.
+- **Not in code,** as for page links. `[[((…))]]` is a link to a page with that name.
+- **On screen** it is shown as the first line of its target, underlined. Your text isn't changed: only the drawing differs.
+  - It always takes the 40 columns of `((id))`. A shorter line is centred in them, a longer one is cut with `…`. So the rows of a block are the same when you write in it and when you read it, and nothing moves. To read more, open the box of links.
+  - In the block being edited it is shown as written (see *Writing and reading*).
+  - Only one level is filled in. A reference inside the shown text stays as written, so two blocks that point at each other can't loop.
+  - An edited target shows its new text after the save.
+  - In the dim rows above a linked reference it is filled in too.
+- **To open the target,** see *Opening a link*. All 40 columns are the link, also where the text shown has a page link in it.
+- **To write one,** type `((` and a few words of the block (see *Suggestions while typing a link*). Or copy it from its target: `Ctrl-C` with nothing selected, then `Ctrl-Y` where you want it.
+- **The target may not exist:** it was deleted, or it was never in the export. The reference is then shown as written, dim, and works again if the block comes back. The same for a target with no text.
+- **A reference doesn't keep its target alive,** and doesn't keep any page alive.
+- **A page rename never touches it.** It holds an id, not a name.
+
 ### The reference index
-Every block's references are also stored in a separate table: one row per (block, page it references). It is updated in the same write as the block itself, only for blocks whose text changed.
+Every block's references are also stored in a separate table: one row per (block, page it references). Block references have a table of the same kind: one row per (block, id it points at). Both are updated in the same write as the block itself, only for blocks whose text changed.
 
 This is what makes everything else fast. "Which blocks mention *Alice*?" is one lookup in the index, not a scan of every block in the graph. Linked references, rename and page clean-up all use it.
 
@@ -331,7 +395,7 @@ Below a page's own text, the page shows every block elsewhere in the graph that 
   - A row above has no `- ` and is indented as on its page. It shows the first line of its block, cut with `…` when the line is too long or the block has more lines.
   - It can't be edited here, and the cursor never enters it: the arrows step over it.
   - The linked block is drawn one level deeper for each row above it.
-  - A click on a link in it opens that page. A click anywhere else on it opens that block alone (see *Block view*).
+  - A click on it opens that block alone (see *Block view*). A right click on a link in it asks to open the link.
   - They come from the blocks of the source page, which are loaded anyway to show the linked block.
 - Two linked blocks of one page are two boxes. A block above both is drawn in both.
 - A click on a box's title opens the page it lives in, with the cursor in the linked block.
@@ -342,7 +406,7 @@ Below a page's own text, the page shows every block elsewhere in the graph that 
 ### Each one is its own editor
 The page area is a stack of separate editors, each in its own box: the page's own text first, then one box per linked reference. When you edit a linked reference, **the change goes into the original block**, e.g. in the journal where you wrote it. Nothing is copied into this page.
 
-How the app knows which block to write: when the page loads, the database worker gives each linked reference a key and remembers which block that key stands for. Saving the box sends the key and the new text; the worker replaces just that block and its children. The other blocks of that journal are not rewritten.
+How the app knows which block to write: when the page loads, the database worker gives each linked reference a key and remembers which block that key stands for. Saving the box sends the key and its blocks, each with its id; the worker replaces just that block and its children. The other blocks of that journal are not rewritten.
 
 - A linked reference stays on screen while you are on the page, even if you edit the `[[reference]]` out of it.
 - Emptying a linked reference deletes the block from its source page, but only when you leave the page. Until then the empty box stays, so you can retype it or undo.
@@ -365,7 +429,7 @@ Any block can be opened alone: the page area then shows that block and the block
 
 - **It is a linked reference shown alone.** The box has the page's name as its title, the blocks above as dim rows, and the block with everything under it to edit. It is drawn, edited and saved as a linked reference is: a save rewrites that block and the blocks under it, on its page. There is no second way to show or store a block.
 - **The open page is the page the block is on.** The lists mark that page, and rename works on it. There is no *Hierarchy* list and there are no linked references.
-- **Ways in:** `Ctrl-B` in EDIT, for the block with the cursor (in the page's own text or in a linked reference); a click on a block's `- `; a click on a row above a linked reference.
+- **Ways in:** `Ctrl-B` in EDIT, for the block with the cursor (in the page's own text or in a linked reference); a click on a block's `- `; a click on a row above a linked reference; opening a block reference.
 - **Ways out:**
   - `u` in NAV goes one level out: the block view of the parent. From a top-level block it opens the whole page, with the cursor in that block.
   - A click on a row above opens that block. A click on the title opens the whole page.
@@ -374,11 +438,10 @@ Any block can be opened alone: the page area then shows that block and the block
 - **Emptying the open block** deletes it from its page when you leave, as for a linked reference. If the leaving then doesn't happen, the whole page opens instead: there is nothing left to show.
 - **Nothing is remembered** about a block view after leaving it: no cursor, no undo steps.
 
-How the block is found: the editor holds no block ids. It names the block by its place (row *n* above a linked reference, or block *n* of a box) and saves first, so block *n* on screen is block *n* in the database. The worker holds the ids of what is on screen and asks the store for that block. If the rows up to the block would not be stored one block each, nothing opens.
+How the block is found: by its id, which its row carries (see *Block identity*). The page is saved first, so what you see is what opens.
 
 Limits:
 - After leaving a block view by a link, `Ctrl-O` leads back to the whole page, not to the block view. The way back holds page names only.
-- From a block view to the whole page, the cursor goes to the first block with that text.
 
 ---
 
@@ -404,7 +467,7 @@ A block is a task when it links to a state: one of the pages *LATER*, *TODO*, *D
 
 - **Written as in Logseq,** a state is the first word of the block: `TODO buy milk`. It must be at the very start, in capitals, and followed by white space or nothing. So `Todo buy milk`, `TODO: buy milk` and `buy milk TODO` are plain text, and so is `## TODO x`.
 - **Written as a link,** it can be anywhere in the block and in any case: `buy milk #todo`, `[[TODO]]`, `#[[TODO]]`.
-- **All forms are the same link.** The plain word is found by the same function as every other link, so it is in the reference index, creates the page, shows under its linked references, and opens with `Ctrl-]` or a click.
+- **All forms are the same link.** The plain word is found by the same function as every other link, so it is in the reference index, creates the page, shows under its linked references, and opens like any link.
 - **A block with two states** is on both pages and in both counts. Its own state is the first one in the text.
 - Not everything you write is meant as a task: a block that begins `DONE deal` is one too. Logseq does the same.
 
@@ -421,8 +484,9 @@ A block is a task when it links to a state: one of the pages *LATER*, *TODO*, *D
 Above the pages list: the four states, always all four, each with the number of blocks in the graph that link to it. Each number is one count in the reference index, and they are refreshed together with the lists. Nothing is ever taken off the DONE count by itself.
 
 - In NAV, `↑` from the first page of the list goes into the box, and `↓` from DONE goes to the first page. As in the pages list, a row opens as you move to it.
+- A state with tasks is also in the pages list. Only one of the two lists has the pointer `▶`: the Tasks box while it has the focus, otherwise the pages list.
 - The box needs 6 rows and leaves the pages list at least 5. On a shorter screen it is not shown.
-- A DONE block is drawn dim, except while the cursor is in it.
+- A DONE block is drawn dim, except while it is being edited (see *Writing and reading*).
 
 **A state's page can't be renamed** (`A task state can't be renamed`), not even its case: the plain word `TODO` is always the page *TODO*, so no other name would fit it. Another page can be renamed to *TODO*: it merges, and its links become tasks. If the first link ever written was `#todo`, the page is named *todo*. The box still says TODO.
 
@@ -450,8 +514,8 @@ Above the pages list: the four states, always all four, each with the number of 
 - **Automatic.** About 0.8 seconds after you stop typing, and also when you change page, enter NAV, follow a link, or quit.
 - **In the background.** Saves run on a separate worker thread, one after another, in order. You can keep typing while a save runs; the next save compares against the finished one.
 - **Only what changed is written:**
-  1. The page's blocks are sent to the database worker.
-  2. These are compared with the blocks stored last time (see *Block identity*).
+  1. The page's blocks are sent to the database worker, each with its id.
+  2. Each is compared with the stored block that has the same id (see *Block identity*).
   3. Unchanged blocks are not touched at all. Changed ones are updated; new ones inserted; missing ones deleted.
   4. The reference index is updated only for blocks whose text changed.
   5. Only pages that lost a reference are checked for removal.
@@ -462,14 +526,23 @@ Above the pages list: the four states, always all four, each with the number of 
 Known gap: if you type without ever pausing, nothing is saved until you pause, press `Esc`, change box or page, or quit.
 
 ### Block identity
-Every block has a permanent id. Ids matter: linked references point at them, and later features (`((block references))`) will too.
+Every block has an id: a UUID, such as `6b15846e-7042-4fae-a3b3-ab01d6725f89`. It never changes. Block references point at it, and it is how a save knows which block is which.
 
-A save sends the page's blocks as text, and the database works out which new block is which old block:
-- **Unchanged blocks** are found by matching equal text in order, and keep their id.
-- **An edited block** keeps its id when it sits between two matched blocks with one-for-one changes around it. Editing one block keeps its id.
-- **Anything else** (a block moved, joined, or brought back by undo after its deletion was saved) gets a new id.
+- **A block has its id from the moment its row is on screen.** New ones are random. Imported blocks keep the one Logseq gave them.
+- **A save sends every block with its id.** The database finds the stored block with that id. Nothing is guessed from the text, so a block can be edited, moved and have new blocks around it, all in one save, and it is still the same block.
 
-No text is ever lost by this; at worst a block gets a new id. Linked references are exact: each box is tied to one block id, with no guessing.
+| You do | The id |
+|---|---|
+| Type, `Tab`, `Shift+Tab` | stays |
+| `Enter`, a typed `- ` on a later line | the old block keeps its own, the new block gets a new one |
+| Join two blocks | the upper one keeps its own, the lower one's is gone |
+| Undo, redo | every block has the id it had, even if its deletion was already saved |
+| Paste | new ids. Pasted into an empty block, the first pasted block keeps the id of that empty block |
+| Rename or merge pages | stays |
+
+- **No two blocks of a graph have one id.** Two graphs may: one export can be imported twice.
+- **Known edge:** a line starting with `- ` can come to be inside a block without being typed as such (you delete the characters before it). It is stored as a block of its own, and that block gets a new id at each save until the page is opened again.
+- **Copying a block's text makes a new block.** There is no way to move a block to another page with its id.
 
 ---
 
@@ -491,7 +564,7 @@ Undo steps, cursor positions and scroll positions are forgotten when you quit. T
 ### Ctrl-Z and Cmd+Z
 A terminal app only gets a Cmd key if the terminal passes it on. So there are two sets of keys:
 
-- **`Ctrl-Z` / `Ctrl-R`: the keys that are set.** Ctrl keys reach the app in every terminal. They can be changed, in `[keys]` or on the options screen, to Ctrl, Alt or Cmd with a letter. `Ctrl-Shift-Z` is not offered for redo, because most terminals send the same thing for it as for `Ctrl-Z`. Shift is allowed with Cmd only: a terminal that sends Cmd keys also says whether Shift was down.
+- **`Ctrl-Z` / `Ctrl-R`: the keys that are set.** Ctrl keys reach the app in every terminal. They can be changed, in `[keys]` or on the options screen, to Ctrl, Alt or Cmd with a letter or `]`. `Ctrl-Shift-Z` is not offered for redo, because most terminals send the same thing for it as for `Ctrl-Z`. Shift is allowed with Cmd only: a terminal that sends Cmd keys also says whether Shift was down.
 - **`Cmd+Z` / `Cmd+Shift+Z`: always on.** They are checked after the keys that are set, so they never get in the way, and on a Mac they are what your hands expect.
 
 **When Cmd reaches the app.** At start the app asks the terminal for the newer key reports (the same ones that tell `Shift+Enter` from `Enter`). A terminal that has them can report Cmd like any other modifier, but many keep Cmd keys for themselves: tried on a Mac, neither Alacritty nor macOS Terminal passed `Cmd+Z` on. There, use the Ctrl keys, or tell the terminal to send Ctrl-Z for `Cmd+Z` (see the manual). Cmd keys stay available, as built-in keys and as keys you can set, for terminals that do send them. That is also why the set keys stay Ctrl by default: with Cmd as the default, undo would not work at all in those terminals.
@@ -530,15 +603,22 @@ log-vault keeps **everything in one SQLCipher file**. SQLCipher encrypts the who
 ```
 graph      id, name (unique)
 page       id, graph, name, name_key, is_journal  name_key unique per graph
-block      id, page, parent, position, content
-block_ref  block, page                          the reference index
+block      id, uuid, page, parent, position, content, edited
+block_ref  block, page                          the reference index: links to pages
+block_link block, target uuid                   the reference index: links to blocks
 meta       key, value                           "this is log-vault", schema version, last graph
 block_text the search index over block.content  (FTS5)
 ```
 
 `name` is the page's name as shown. `name_key` is the same name in lower case (see *Names ignore case*); it is what makes two spellings one page, and what the lists are sorted by. It is made in Rust, not in SQL: SQLite's own `lower()` and `NOCASE` know only English letters.
 
-The schema version is 3. It changes when the tables do, and when what counts as a link does: the reference index of an older file would not match its text. There is no upgrade from another version: such a database is refused when it opens (`This database was made by an older log-vault…`) and is not changed.
+A block has two numbers. `id` is the number of its row and is used inside the database only: the other tables and the search index point at it. `uuid` is the block's id everywhere else (see *Block identity*). It is stored as 16 bytes and has an index, so a block is found by it in one lookup.
+
+`edited` is when the text of the block was last written in log-vault, in seconds. It is empty for an imported block until you edit it. It is used for one thing: *Heat*. It has an index that holds only the blocks with a time.
+
+`block_link` holds the id as written in the text, not a row number. So a reference to a block that doesn't exist can be stored too, and is right again when undo brings the block back.
+
+The schema version is 5. It changes when the tables do, and when what counts as a link does: the reference index of an older file would not match its text. There is no upgrade from another version: such a database is refused when it opens (`This database was made by an older log-vault…`) and is not changed.
 
 ### The search index
 `block_text` is an SQLite FTS5 table over the text of every block. It is what makes text search fast (see *Search*).
@@ -563,7 +643,7 @@ The tree is stored directly: each block points at its parent and has a position 
 - the text form (`- `, indentation) is generated, so it can never disagree with the data.
 
 ### Why ids are never reused
-Ids count up and are never handed out again. A stale reference to a deleted block can never land on a different, newer block.
+Row numbers count up and are never handed out again, so an old one can never land on a newer row. A block's UUID is random, and only ever comes back with the block itself: undoing its deletion gives it a new row number and its old UUID.
 
 ### Why the reference index is a table
 Without it, every linked-reference view, rename and page clean-up would re-read every block of the graph. With it, each is a lookup. The cost is keeping it exact, which the integrity check guards.
@@ -578,29 +658,31 @@ Current limit: a page's linked references are all loaded when the page opens. A 
 ## Integrity: the rules that must always hold
 
 1. A page exists only while it has non-empty text or a reference (the open page waits until you leave it).
-2. The reference index equals what re-reading every block's text gives.
+2. The reference index, to pages and to blocks, equals what re-reading every block's text gives.
 3. No orphans: every block is in an existing page, its parent is in the same page, every reference points at an existing block and page, and nothing crosses graphs.
 4. Trees are sound: no cycles, and sibling positions are unique.
 5. Every write is one transaction. A crash leaves the old state or the new state, never half.
 6. Every stored page name is valid (see *References: how pages come to exist*), its key is the key of that name, and the journal flag follows the name: set for a date name, and only for one.
 7. Every name a block references has a page, found by key.
+8. No two blocks of a graph have the same UUID.
 
 How this is checked:
-- An integrity check re-reads the whole graph from scratch and verifies rules 1–4, 6 and 7.
+- An integrity check re-reads the whole graph from scratch and verifies rules 1–4 and 6–8.
 - Debug builds run it after **every** write and stop at once if a rule is broken.
 - Tests run hundreds of random sequences of edits, renames, merges and reference changes, checking after each step.
+- Another test types, joins, pastes and undoes at random in the real app, and compares every block and its id on screen with the database after each save.
 
 ---
 
 ## Import: bringing a Logseq graph in
 
-`log-vault --import <file.edn>` reads a Logseq export into a **new graph**. Only Logseq's file-graph *Export graph → EDN* is read for now (a file that starts `{:version 1 :blocks …}`). More formats can be added later: each one only needs a reader.
+`log-vault --import <file.edn>` reads a Logseq export into a **new graph**. Only Logseq's file-graph *Export graph → EDN* is read (a file that starts `{:version 1 :blocks …}`). More formats can be added later: each one only needs a reader.
 
 ### Three steps, three crates
 ```
 file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name + blocks) ──lv-store──▶ new graph
 ```
-- **`lv-edn`** reads EDN, the data format Logseq exports. It is our own reader with no dependencies. It keeps `#uuid "…"` and `#inst "…"` as written without checking them: an import never uses them, so checking could only make an import fail for nothing. Nesting is limited to 1,024 levels, and the reader is a loop, not recursion, so a hostile file gives an error, not a crash.
+- **`lv-edn`** reads EDN, the data format Logseq exports. It is our own reader with no dependencies. It keeps `#uuid "…"` and `#inst "…"` as written without checking them, so a broken one can't make an import fail. Nesting is limited to 1,024 levels, and the reader is a loop, not recursion, so a hostile file gives an error, not a crash.
 - **`lv-import`** turns Logseq's shape into the *common shape*: a list of pages, each a name and blocks, exactly as the editor would store them. It is pure: text in, pages out.
 - **`lv-store`** writes the common shape. It knows nothing about Logseq.
 
@@ -616,7 +698,9 @@ file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name +
 | `#tag`, `#[[multi word]]` | The same text, and a link | Tags are links here too, so they follow the renames above: `#RUST` becomes `#rust` when `rust` was written first, and `#[[Dec 4th, 2026]]` becomes `#[[2026-12-04]]`. Each keeps its form. |
 | `TODO`, `LATER`, `DOING`, `DONE` at the start of a block | The same text, and a task | Both apps write a state this way (see *Tasks*). |
 | `NOW` at the start of a block | `DOING` | It is Logseq's other word for the same state. |
-| `WAITING`, `CANCELED`, `SCHEDULED:`, `((block ref))` | The same text | log-vault doesn't understand these yet. Kept as text, nothing is lost. |
+| A block's id, `:block/id` | The same id | Block references point at it. If a file has one id twice, the first block keeps it. A block whose id is missing or broken gets a new one. |
+| `((block id))` | The same text, and a block reference | See *Block references*. A reference to an empty block that was dropped points at nothing. |
+| `WAITING`, `CANCELED`, `SCHEDULED:` | The same text | log-vault doesn't understand these yet. Kept as text, nothing is lost. |
 | Empty blocks without children | Dropped | Logseq leaves many behind. |
 | Page name that is not allowed here (`[[`, `]]`, `[` first, `]` last), also inside a property value | Its `[` `]` become `(` `)`; a line break becomes a space | A name that is allowed, such as `a]b`, is kept as written. |
 | A page referenced but never written | Exists while something references it | The normal page rule. |
@@ -654,6 +738,7 @@ DB-graph exports (the newer, database-based Logseq) have another shape and are r
 - **Page names** are matched without an index: there are far fewer names than blocks. A name matches if it contains every word you typed, anywhere in it and in any order, whatever the case: `amazon orders` finds *Orders from amazon*. Order: the name itself, names that start with what you typed, names that hold it as typed, the rest; shorter first.
 - **Journals** have no words in their name, so their date is turned into words when searching: `2026-11-03` also answers to `november`, `nov`, `tuesday`, `3`, `3rd` and `2026-11`. Every word typed must fit one of these (a word fits if the date, month or weekday starts with it, or it is the day's number). Nothing is stored for this. Only journals with text are found.
 - **Block text** goes through the search index. Every word of 3 or more characters is looked up there; shorter words then narrow what was found, by plain comparison. A query with no word that long can't use the index, so it searches page names only.
+- **The index is always read first,** then only the blocks it found. The query fixes that order, because SQLite on its own went through every block of the graph and asked the index about each one: 18 seconds instead of 1 ms in a graph of 55,000 blocks.
 - What you type is never read as search syntax: each word is quoted before it reaches the index.
 - **Order of text results:** blocks holding the words as typed, side by side, first; then by the index's own ranking; a tie goes to journals, newest first.
 
@@ -670,18 +755,50 @@ The page name on one row (cut with `…`, never wrapped), then up to 3 rows of t
 Every result starts 6 columns in. That margin is empty except beside the chosen result, where a narrow box as tall as the result holds a `▶`. The box is drawn in the margin, not around the text, so nothing moves when the choice moves.
 
 ### Opening a text result
-The page opens and the cursor goes to the block with that exact text, at the first match, in EDIT mode. If the block was changed in between and can't be found, the page opens as usual.
+The page opens and the cursor goes to that block, at the first match, in EDIT mode. If the block was deleted in between, the page opens as usual.
 
 ## Suggestions while typing a link
 
 After each key that changes text, the editor asks for the link being typed at the cursor. The answer comes from the same code that finds links (`typed_link` beside `ref_spans` in `lv-core`), so suggestions open exactly where a link can be:
 - a `[[` with no `]]` between it and the cursor is a link being typed (`#[[` is a tag in that form); of two, the inner one;
 - otherwise a `#` that starts a tag, with the cursor right at the end of its name, is a tag being typed. After `#tag.` or `#tag ` the tag has ended and nothing is suggested. After `#a#` the second tag is;
+- a `((` with no `))` between it and the cursor is a block reference being typed; of two, the inner one. In an open `[[` it is part of the page name, and right after a `#name` part of the tag. A `[[` in it is typed first, and a `#` in it is one of the words;
 - inside a fenced code block or closed inline code, nothing is. After a single `` ` `` links work, so suggestions do too.
 
-If there is one, the name so far is sent to the database worker (numbered, like search queries) and up to 6 matching page names come back, pages first, then journals. With no name yet, the list is the pages opened last in this session, which needs no lookup.
+**Pages.** For `[[` and `#`, the name so far is sent to the database worker (numbered, like search queries) and up to 6 matching page names come back, pages first, then journals. With no name yet, the list is the pages opened last in this session, which needs no lookup.
 
-- `Enter` or `Tab` replaces what was typed of the link, from its `[[` or `#` to the cursor, with the whole link. This is one undo step.
+**Blocks.** For `((`, up to 6 blocks that have every word typed after it, in any order. Each row is the first line of the block and, dim, its page.
+
+| Typed after `((` | Searched | Order |
+|---|---|---|
+| a word of 3 or more characters | every block, through the search index (see *What is searched, and how*) | best match first |
+| nothing, or only shorter words | only hot blocks | hottest first |
+
+- In the second case a dim last row says `Type 3 letters to search all blocks`. If no hot block fits, that row is all there is: `Enter` makes a new block as always, and `Esc` closes the box.
+- The block you are typing in is not offered.
+- When every block was searched and none fits, there is no list, so `Enter` makes a new block as always. `((` is also plain text, and must not get in the way.
+- The chosen block shows its text at once. It doesn't wait for the save.
+
+### Heat: which blocks come first
+The search index can't look up 1 or 2 characters, and reading every block at every key would be slow in a large graph. So without a longer word only **hot** blocks are offered.
+
+**Heat = links + freshness.** Links: how many blocks point at the block, from the reference index. A block that points at it twice counts once. If the same export was imported into two graphs, the links in both count; the blocks offered are always from the open graph. Freshness: how long ago its text was last edited:
+
+| Last edited | Freshness |
+|---|---|
+| within 1 day | 3 |
+| within 7 days | 2 |
+| within 30 days | 1 |
+| longer ago, or never | 0 |
+
+- **They are added, not multiplied.** So a block you link to all the time stays hot, however old it is, and freshness lifts what you work on now.
+- **The same heat:** the block edited last comes first, then the one made last.
+- **No heat, no offer.** The text of an import was not edited here, so in a graph that was just imported only blocks that others point at are hot.
+- **An edit** is new text in log-vault. Moving a block and renaming a page are not.
+- **It limits the search.** Only the 500 most linked blocks and the 500 edited last are compared with what you typed, each found through an index. In a graph of 55,000 blocks with 10,000 references that takes about 7 ms.
+
+### Choosing a suggestion
+- `Enter` or `Tab` replaces what was typed of the link, from its `[[`, `#` or `((` to the cursor, with the whole link. A `]]` or `))` right after the cursor is replaced too. This is one undo step.
 - A tag is written `#name` only if that reads back as the same name; otherwise `#[[name]]`.
 - `+ New page` keeps what you typed. A link written this way creates its page on save, as any typed link does, unless a page with that name in another case exists; then it links to that page.
 - Any key that is not typing or deleting (a cursor move, a click, `Esc`) closes the list.

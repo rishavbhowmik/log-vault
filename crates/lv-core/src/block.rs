@@ -1,9 +1,14 @@
 //! The block text format (see docs/concepts.md, "How text is read as blocks").
 
+use uuid::Uuid;
+
 /// One block, in document order. `depth` 0 is top level; a block's parent is
 /// the nearest earlier block with a smaller depth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
+    /// The block's id, for as long as it exists (docs/concepts.md, "Block
+    /// identity"). `None` for a block that has none yet: the store gives it one.
+    pub id: Option<Uuid>,
     pub depth: usize,
     /// Text without the `- ` prefix and without structural indentation.
     pub content: String,
@@ -27,6 +32,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                 .last()
                 .map_or(0, |prev| (indent / 2).min(prev.depth + 1));
             blocks.push(Block {
+                id: None,
                 depth,
                 content: content.to_string(),
             });
@@ -36,6 +42,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                 .push_str(strip_spaces(line, last.depth * 2 + 2));
         } else if !rest.is_empty() {
             blocks.push(Block {
+                id: None,
                 depth: 0,
                 content: rest.to_string(),
             });
@@ -64,9 +71,31 @@ pub fn render(blocks: &[Block]) -> String {
     lines.join("\n")
 }
 
+/// The blocks as they are stored: what reading their printed text gives, but
+/// with their ids. A line in a block that starts a block (see [`bullet`])
+/// splits it: the first part keeps the id, the other parts have none yet.
+#[must_use]
+pub fn stored_form(blocks: &[Block]) -> Vec<Block> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let alone = Block {
+            depth: 0,
+            ..block.clone()
+        };
+        let mut id = block.id;
+        out.extend(parse(&render(&[alone])).into_iter().map(|part| Block {
+            id: id.take(),
+            depth: block.depth + part.depth,
+            content: part.content,
+        }));
+    }
+    out
+}
+
 /// The content of a bullet line, if `rest` (a line without its indentation) is one.
 fn bullet(rest: &str) -> Option<&str> {
-    if rest == "-" {
+    // Blank space at the end of a block is not stored, so it can't count here.
+    if rest.trim_end() == "-" {
         Some("")
     } else {
         rest.strip_prefix("- ")
@@ -86,6 +115,7 @@ mod tests {
 
     fn block(depth: usize, content: &str) -> Block {
         Block {
+            id: None,
             depth,
             content: content.to_string(),
         }
@@ -116,6 +146,8 @@ mod tests {
         );
         assert_eq!(parse("-"), vec![block(0, "")]);
         assert_eq!(parse("\n  \n"), vec![]);
+        // Only a dash, whatever blank space follows it.
+        assert_eq!(parse("- a\n  -\t"), vec![block(0, "a"), block(1, "")]);
     }
 
     /// The "you type → next time you open the page" examples in docs/concepts.md.
@@ -178,7 +210,11 @@ mod tests {
             let mut out: Vec<Block> = Vec::new();
             for (depth, content) in raw {
                 let depth = out.last().map_or(0, |p| depth.min(p.depth + 1));
-                out.push(Block { depth, content });
+                out.push(Block {
+                    id: None,
+                    depth,
+                    content,
+                });
             }
             out
         })
@@ -188,6 +224,25 @@ mod tests {
         #[test]
         fn render_then_parse_is_identity(blocks in blocks()) {
             prop_assert_eq!(parse(&render(&blocks)), blocks);
+        }
+
+        /// Any text in any block, block markers and blank lines included.
+        #[test]
+        fn stored_form_is_what_the_text_reads_as(
+            raw in prop::collection::vec((0..4usize, "[a \\-\n\t]{0,12}"), 0..8)
+        ) {
+            let mut blocks: Vec<Block> = Vec::new();
+            for (n, (depth, content)) in (1..).zip(raw) {
+                let depth = blocks.last().map_or(0, |p| depth.min(p.depth + 1));
+                blocks.push(Block { id: Some(Uuid::from_u128(n)), depth, content });
+            }
+            let stored = stored_form(&blocks);
+            let plain: Vec<Block> = stored.iter().map(|b| Block { id: None, ..b.clone() }).collect();
+            prop_assert_eq!(plain, parse(&render(&blocks)));
+            // No id is lost, doubled or moved to another place.
+            let ids = |all: &[Block]| all.iter().filter_map(|b| b.id).collect::<Vec<_>>();
+            prop_assert_eq!(ids(&stored), ids(&blocks));
+            prop_assert_eq!(&stored_form(&stored), &stored);
         }
 
         #[test]

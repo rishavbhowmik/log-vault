@@ -1,5 +1,6 @@
 //! The optional `config.toml`. See docs/manual.md, "Config file".
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -28,8 +29,8 @@ pub const COLORS: [&str; 16] = [
 ];
 
 /// Ctrl + these letters already do something (or are how a terminal sends
-/// Tab, Enter and Backspace), so they can't be given to undo, redo or task.
-const TAKEN: &str = "qfocxyaekjimhb";
+/// Tab, Enter and Backspace), so they can't be given to an action of [`KeySet`].
+const TAKEN: &str = "qfaekjimh";
 
 /// Letters NAV mode already uses, so the search key can't be one of them.
 const NAV_LETTERS: &str = "rgou";
@@ -73,7 +74,8 @@ pub enum Modifier {
     Cmd,
 }
 
-/// A key for an action: Ctrl, Alt or Cmd plus a letter. Cmd may have Shift.
+/// A key for an action: Ctrl, Alt or Cmd plus a letter or `]`. Cmd may have
+/// Shift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBind {
     pub modifier: Modifier,
@@ -119,14 +121,14 @@ impl KeyBind {
         };
         let mut letters = letter.chars();
         match (letters.next(), letters.next()) {
-            (Some(letter), None) if letter.is_ascii_lowercase() => {
+            (Some(letter), None) if letter.is_ascii_lowercase() || letter == ']' => {
                 Self::new(modifier, shift, letter).allowed()
             }
             _ => Err(format!("\"{text}\" must end in one letter")),
         }
     }
 
-    /// The modifier, Shift and letter of a key press, if it is a letter
+    /// The modifier, Shift and letter of a key press, if it is a letter or `]`
     /// with exactly one of Ctrl, Alt and Cmd.
     fn read(key: KeyEvent) -> Option<Self> {
         let KeyCode::Char(c) = key.code else {
@@ -138,9 +140,15 @@ impl KeyBind {
             KeyModifiers::SUPER => Modifier::Cmd,
             _ => return None,
         };
+        // Terminals send Ctrl-] as Ctrl-5.
+        let c = if (c, modifier) == ('5', Modifier::Ctrl) {
+            ']'
+        } else {
+            c
+        };
         // Shift comes as a modifier or as a capital letter, by terminal.
         let shift = key.modifiers.contains(KeyModifiers::SHIFT) || c.is_ascii_uppercase();
-        c.is_ascii_alphabetic()
+        (c.is_ascii_alphabetic() || c == ']')
             .then(|| Self::new(modifier, shift, c.to_ascii_lowercase()))
     }
 
@@ -161,7 +169,7 @@ impl KeyBind {
 
     fn allowed(self) -> Result<Self, String> {
         if self.modifier == Modifier::Ctrl && TAKEN.contains(self.letter) {
-            return Err(format!("{} is already used", self.label()));
+            return Err(already_used(self));
         }
         Ok(self)
     }
@@ -191,6 +199,58 @@ impl fmt::Display for KeyBind {
     }
 }
 
+/// The keys that can be changed, one per action. No two are the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySet {
+    pub undo: KeyBind,
+    pub redo: KeyBind,
+    pub copy: KeyBind,
+    pub cut: KeyBind,
+    pub paste: KeyBind,
+    /// Moves a block to its next task state.
+    pub task: KeyBind,
+    /// Opens the link in the block, or a list of its links.
+    pub open_link: KeyBind,
+    /// Opens the block alone, in a block view.
+    pub open_block: KeyBind,
+    /// Back to the previous page.
+    pub back: KeyBind,
+}
+
+impl KeySet {
+    /// Every key with its name in `[keys]`, in the order of the options screen.
+    pub fn slots(&mut self) -> [(&'static str, &mut KeyBind); 9] {
+        [
+            ("undo", &mut self.undo),
+            ("redo", &mut self.redo),
+            ("copy", &mut self.copy),
+            ("cut", &mut self.cut),
+            ("paste", &mut self.paste),
+            ("task", &mut self.task),
+            ("open_link", &mut self.open_link),
+            ("open_block", &mut self.open_block),
+            ("back", &mut self.back),
+        ]
+    }
+
+    /// The same keys, if no two actions share one.
+    ///
+    /// # Errors
+    /// Says which key is used twice.
+    pub fn checked(mut self) -> Result<Self, String> {
+        let keys = self.slots().map(|(_, key)| *key);
+        let twice = (1..keys.len()).find(|&i| keys[..i].contains(&keys[i]));
+        match twice {
+            Some(i) => Err(already_used(keys[i])),
+            None => Ok(self),
+        }
+    }
+}
+
+fn already_used(key: KeyBind) -> String {
+    format!("{} is already used", key.label())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub editor_width_percent: u16,
@@ -198,12 +258,12 @@ pub struct Config {
     pub border: Color,
     pub error: Color,
     pub wrap: Wrap,
-    pub undo: KeyBind,
-    pub redo: KeyBind,
-    /// Moves a block to its next task state.
-    pub task: KeyBind,
+    pub keys: KeySet,
     /// Task tracking: the task key and the box with the states.
     pub tasks: bool,
+    /// A left click on a link asks to open it. If not, it only places the
+    /// cursor.
+    pub left_click_asks: bool,
     /// The letter that opens search in NAV mode.
     pub search: char,
 }
@@ -221,10 +281,19 @@ impl Default for Config {
                 titles: false,
                 pages_list: false,
             },
-            undo: KeyBind::ctrl('z'),
-            redo: KeyBind::ctrl('r'),
-            task: KeyBind::ctrl('t'),
+            keys: KeySet {
+                undo: KeyBind::ctrl('z'),
+                redo: KeyBind::ctrl('r'),
+                copy: KeyBind::ctrl('c'),
+                cut: KeyBind::ctrl('x'),
+                paste: KeyBind::ctrl('y'),
+                task: KeyBind::ctrl('t'),
+                open_link: KeyBind::ctrl(']'),
+                open_block: KeyBind::ctrl('b'),
+                back: KeyBind::ctrl('o'),
+            },
             tasks: true,
+            left_click_asks: false,
             search: 'f',
         }
     }
@@ -258,7 +327,10 @@ struct File {
     #[serde(default)]
     tasks: Tasks,
     #[serde(default)]
-    keys: Keys,
+    mouse: Mouse,
+    /// The names of [`KeySet::slots`], and `search`.
+    #[serde(default)]
+    keys: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -269,20 +341,17 @@ struct Tasks {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+struct Mouse {
+    left_click_asks: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct WrapFile {
     blocks: Option<bool>,
     focused_block: Option<bool>,
     titles: Option<bool>,
     pages_list: Option<bool>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct Keys {
-    undo: Option<String>,
-    redo: Option<String>,
-    task: Option<String>,
-    search: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -330,26 +399,24 @@ impl Config {
         wrap.focused_block = file.wrap.focused_block.unwrap_or(wrap.focused_block);
         wrap.titles = file.wrap.titles.unwrap_or(wrap.titles);
         wrap.pages_list = file.wrap.pages_list.unwrap_or(wrap.pages_list);
-        if let Some(key) = file.keys.undo {
-            config.undo = KeyBind::parse(&key)?;
-        }
-        if let Some(key) = file.keys.redo {
-            config.redo = KeyBind::parse(&key)?;
-        }
-        if let Some(key) = file.keys.task {
-            config.task = KeyBind::parse(&key)?;
-        }
         config.tasks = file.tasks.enabled.unwrap_or(config.tasks);
-        if let Some(key) = file.keys.search {
-            let mut letters = key.chars();
-            config.search = match (letters.next(), letters.next()) {
-                (Some(letter), None) => search_key(letter)?,
-                _ => return Err("The search key must be one letter, a to z".into()),
+        config.left_click_asks = file.mouse.left_click_asks.unwrap_or(false);
+        for (name, key) in file.keys {
+            if name == "search" {
+                let mut letters = key.chars();
+                config.search = match (letters.next(), letters.next()) {
+                    (Some(letter), None) => search_key(letter)?,
+                    _ => return Err("The search key must be one letter, a to z".into()),
+                };
+                continue;
+            }
+            let mut slots = config.keys.slots().into_iter();
+            let Some((_, slot)) = slots.find(|(action, _)| *action == name) else {
+                return Err(format!("unknown key \"{name}\" in [keys]"));
             };
+            *slot = KeyBind::parse(&key)?;
         }
-        if config.undo == config.redo || config.task == config.undo || config.task == config.redo {
-            return Err("undo, redo and task must be three different keys".into());
-        }
+        config.keys = config.keys.checked()?;
         Ok(config)
     }
 
@@ -491,17 +558,26 @@ mod tests {
         let config = Config::parse("[wrap]\ntitles = true\n[keys]\nundo = \"alt-u\"").unwrap();
         assert!(config.wrap.titles && config.wrap.blocks);
         assert_eq!(
-            (config.undo.label(), config.redo.label()),
+            (config.keys.undo.label(), config.keys.redo.label()),
             ("Alt-U".into(), "Ctrl-R".into())
         );
         let config = Config::parse("[keys]\nundo = \"cmd-z\"\nredo = \"Cmd-Shift-Z\"").unwrap();
         assert_eq!(
-            (config.undo, config.redo),
+            (config.keys.undo, config.keys.redo),
             (KeyBind::CMD_UNDO, KeyBind::CMD_REDO)
         );
-        assert_eq!(config.redo.to_string(), "cmd-shift-z");
+        assert_eq!(config.keys.redo.to_string(), "cmd-shift-z");
         let config = Config::parse("[tasks]\nenabled = false\n[keys]\ntask = \"alt-t\"").unwrap();
-        assert_eq!((config.tasks, config.task.label()), (false, "Alt-T".into()));
+        assert_eq!(
+            (config.tasks, config.keys.task.label()),
+            (false, "Alt-T".into())
+        );
+        // A key that another action gave up is free, in any order.
+        let config = Config::parse("[keys]\ncopy = \"ctrl-x\"\ncut = \"ctrl-c\"").unwrap();
+        assert_eq!(
+            (config.keys.copy.label(), config.keys.cut.label()),
+            ("Ctrl-X".into(), "Ctrl-C".into())
+        );
         assert_eq!(Config::parse("[keys]\nsearch = \"s\"").unwrap().search, 's');
         for bad in [
             "undo = \"ctrl-q\"",
@@ -512,6 +588,12 @@ mod tests {
             "undo = \"ctrl-t\"",
             "task = \"ctrl-z\"",
             "task = \"ctrl-r\"",
+            "undo = \"ctrl-c\"",
+            "copy = \"ctrl-y\"",
+            "cut = \"ctrl-b\"",
+            "back = \"ctrl-]\"",
+            "back = \"ctrl-5\"",
+            "copi = \"alt-c\"",
             "search = \"g\"",
             "search = \"u\"",
             "search = \"ff\"",
@@ -566,7 +648,7 @@ mod tests {
         );
         let config = Config::parse(&text.unwrap()).unwrap();
         assert_eq!(
-            (config.editor_width_percent, config.undo.label()),
+            (config.editor_width_percent, config.keys.undo.label()),
             (50, "Alt-U".into())
         );
 

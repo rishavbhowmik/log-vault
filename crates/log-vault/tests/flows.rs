@@ -11,7 +11,11 @@ use log_vault::backend::{Backend, Effect, Reply};
 use log_vault::config::Config;
 use log_vault::editor::{Column, Editor, Mode, Popup, SAVE_AFTER_TICKS};
 use log_vault::history::Place;
+use log_vault::suggest::Offers;
 use log_vault::ui;
+use lv_core::{Block, Uuid};
+use lv_store::Db;
+use proptest::prelude::*;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
@@ -25,6 +29,8 @@ struct Harness {
     app: App,
     backend: Backend,
     path: PathBuf,
+    /// The web addresses that were sent to the browser. Tests open none.
+    web: Vec<String>,
 }
 
 impl Harness {
@@ -39,7 +45,12 @@ impl Harness {
         let app = App::new(Config::default(), None, TODAY.into(), text, exists, import);
         let mut backend = Backend::new(TODAY.into());
         backend.config_path = Some(path.with_extension("toml"));
-        Self { app, backend, path }
+        Self {
+            app,
+            backend,
+            path,
+            web: Vec::new(),
+        }
     }
 
     /// Where the options screen writes its settings.
@@ -50,7 +61,7 @@ impl Harness {
     fn new_path() -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let name = format!(
-            "lv-flow-{}-{}.db",
+            "lv-{}-{}.db",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         );
@@ -66,10 +77,23 @@ impl Harness {
         h
     }
 
+    /// The app closed and started again on the same database.
+    fn restarted(mut self) -> Self {
+        let path = std::mem::take(&mut self.path);
+        drop(self);
+        let mut h = Self::start(path);
+        h.type_text(&format!("{PASSWORD}\n"));
+        h
+    }
+
     fn send(&mut self, event: Event) {
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
             for effect in self.app.update(event) {
+                if let Effect::OpenWeb { address } = effect {
+                    self.web.push(address);
+                    continue;
+                }
                 queue.push_back(Event::Reply(self.backend.handle(effect)));
             }
         }
@@ -110,7 +134,17 @@ impl Harness {
     }
 
     fn click(&mut self, column: u16, row: u16) {
-        let kind = MouseEventKind::Down(MouseButton::Left);
+        self.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+    }
+
+    /// The link key, and the link it has chosen.
+    fn follow(&mut self) {
+        self.ctrl(']');
+        assert!(matches!(self.editor().popup, Some(Popup::Links { .. })));
+        self.key(KeyCode::Enter);
+    }
+
+    fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
         self.send(Event::Mouse(MouseEvent {
             kind,
             column,
@@ -139,12 +173,25 @@ impl Harness {
         [lists.journals.clone(), lists.pages.clone()].concat()
     }
 
-    /// The text of every section of the page area.
+    /// The text of every section of the page area, as typed. Empty blocks at
+    /// the end are left out.
     fn sections(&self) -> Vec<String> {
         self.editor()
             .sections
             .iter()
-            .map(log_vault::editor::Section::content)
+            .map(|section| {
+                let mut rows: Vec<Block> = section
+                    .rows
+                    .iter()
+                    .map(|row| Block {
+                        id: Some(row.id),
+                        depth: row.depth,
+                        content: row.text.clone(),
+                    })
+                    .collect();
+                while rows.pop_if(|row| row.content.trim().is_empty()).is_some() {}
+                lv_core::render(&rows)
+            })
             .collect()
     }
 
@@ -229,6 +276,12 @@ impl Harness {
     fn click_on(&mut self, text: &str, into: u16) {
         let (x, y, _) = self.find(text);
         self.click(x + into, y);
+    }
+
+    /// The same with the right button: asks to open a link.
+    fn right_click_on(&mut self, text: &str, into: u16) {
+        let (x, y, _) = self.find(text);
+        self.mouse(MouseEventKind::Down(MouseButton::Right), x + into, y);
     }
 }
 
@@ -335,7 +388,7 @@ fn references_create_and_remove_pages() {
 
     // A page with its own content stays when the reference goes.
     h.type_text("]]");
-    h.ctrl(']'); // follow the reference under the cursor
+    h.follow(); // follow the reference under the cursor
     assert_eq!(h.editor().page, "Alice");
     h.type_text("- met at RustConf");
     h.ctrl('o'); // back
@@ -362,7 +415,8 @@ fn tags_are_links() {
     h.wait_for_save();
     assert_eq!(h.side(), [TODAY, "Alice", "Rust book"]);
     // A tag opens like any reference, and the block is linked from its page.
-    h.ctrl(']');
+    // The one under the cursor is chosen.
+    h.follow();
     assert_eq!(h.editor().page, "Rust book");
     assert_eq!(
         h.sections(),
@@ -482,7 +536,7 @@ fn names_ignore_case_and_slashes_make_a_hierarchy() {
     let mut h = Harness::in_editor();
     h.type_text("- [[Rust]] [[rust/Book]] [[RUST/book/ch1]] [[rUST]]");
     // A link in another case opens the page under its own name.
-    h.ctrl(']');
+    h.follow();
     assert_eq!(h.editor().page, "Rust");
     assert_eq!(
         h.side(),
@@ -712,11 +766,19 @@ fn layout_mouse_and_spinner() {
     h.ctrl('f');
     h.key(KeyCode::Esc);
 
-    // Click in the text: the cursor moves there. Click a reference: it opens.
+    // Click in the text, on a link too: the cursor moves there.
     h.click(14 + 2 + 2 + 3, 2); // second block, 4th character
     let at = |section, row, at| Place { section, row, at };
     assert_eq!(h.editor().cursor, at(0, 1, 3));
     h.click(14 + 2 + 2 + 7, 1); // inside [[Alice]]
+    assert_eq!(
+        (h.editor().page.as_str(), h.editor().cursor),
+        (TODAY, at(0, 0, 7))
+    );
+    // The right button asks to open the link.
+    h.right_click_on("[[Alice]]", 2);
+    assert_eq!(h.editor().page, TODAY);
+    h.key(KeyCode::Enter);
     assert_eq!(h.editor().page, "Alice");
     // Click a row of a list: that page opens. The first journal is today's.
     h.click(3, 1);
@@ -737,6 +799,7 @@ fn layout_mouse_and_spinner() {
 
     // While work is running, the spinner says what it is. Here the effect is
     // produced but not run yet, as when the worker thread is busy.
+    h.key(KeyCode::Down);
     h.key(KeyCode::End);
     h.type_text("!");
     let pending: Vec<_> = (0..SAVE_AFTER_TICKS)
@@ -767,7 +830,8 @@ fn view(h: &Harness) -> (bool, String) {
 }
 
 fn above(h: &Harness) -> Vec<String> {
-    h.editor().sections.last().unwrap().above.clone()
+    let above = &h.editor().sections.last().unwrap().above;
+    above.iter().map(|(_, text)| text.clone()).collect()
 }
 
 #[test]
@@ -797,13 +861,14 @@ fn a_nested_block_shows_the_blocks_above_it() {
     h.key(KeyCode::Up);
     assert_eq!(h.editor().cursor.section, 0);
 
-    // A click on a link in one of them opens that page.
-    h.click_on("National Park", 2);
+    // The right button on a link in one of them asks to open it.
+    h.right_click_on("National Park", 2);
+    h.key(KeyCode::Enter);
     assert_eq!(view(&h), (false, "National Park".to_string()));
     h.ctrl('o');
     assert_eq!(h.editor().page, "Tiger");
 
-    // A click anywhere else on it opens that block alone: itself and what
+    // A click on it opens that block alone: itself and what
     // is under it to edit, and what is above it, dim.
     h.click_on("MP has a few", 3);
     assert_eq!(view(&h), (true, TODAY.to_string()));
@@ -854,11 +919,11 @@ fn a_block_opens_alone() {
     assert_eq!(view(&h), (true, TODAY.to_string()));
     assert_eq!(above(&h), [INDIA, MP]);
     assert_eq!(h.sections(), ["- People spot a [[Tiger]] there."]);
-    // On the open block itself it does nothing.
+    // On the open block itself it only says so.
     h.ctrl('b');
     assert_eq!(
         (h.editor().loading, h.editor().alert.as_deref()),
-        (false, None)
+        (false, Some("This block is already open"))
     );
     // A click on the title opens the whole page, at that block.
     h.click_on(&format!("┌ {TODAY}"), 3);
@@ -991,7 +1056,25 @@ fn tasks_move_through_their_states() {
     // A click on a state opens its page. Its tasks are changed there too.
     h.click(80 - 22 + 3, 3);
     assert_eq!(h.editor().page, "DOING");
-    assert!(h.screen().contains("▶ DOING"));
+    // The pointer is in the tasks box only while that has the focus.
+    let pointers = |h: &Harness| {
+        let screen = h.screen();
+        let has = |text: &str| screen.contains(text);
+        (has("▶ DOING"), has("▶ # DOING"))
+    };
+    assert_eq!(pointers(&h), (false, true));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Right);
+    assert_eq!(pointers(&h), (false, true));
+    while !matches!(h.editor().mode, Mode::Nav(Column::Tasks)) {
+        h.key(KeyCode::Up);
+    }
+    h.key(KeyCode::Up);
+    assert_eq!(h.editor().page, "DOING");
+    assert_eq!(pointers(&h), (true, false));
+    h.key(KeyCode::Left);
+    assert_eq!(pointers(&h), (false, true));
+    h.key(KeyCode::Enter);
     assert_eq!(h.sections(), ["", "- DOING buy milk"]);
     h.key(KeyCode::Down);
     h.ctrl('t');
@@ -999,7 +1082,7 @@ fn tasks_move_through_their_states() {
     assert_eq!(h.editor().lists.tasks, [0, 0, 0, 2]);
 
     // The link index holds the plain word, so it is a link to follow.
-    h.ctrl(']');
+    h.follow();
     assert_eq!(h.editor().page, "DONE");
     // A state's page keeps its name.
     h.key(KeyCode::Esc);
@@ -1168,7 +1251,7 @@ fn the_journals_list_starts_today_at_a_fixed_width() {
     h.type_text("- plan [[2027-01-01]]");
     h.wait_for_save();
     assert_eq!(h.editor().day_at(0).as_deref(), Some(TODAY));
-    h.ctrl(']');
+    h.follow();
     assert_eq!(h.editor().page, "2027-01-01");
 
     // The journals column stays as wide as a date, whatever the page width.
@@ -1286,7 +1369,7 @@ fn a_failed_save_keeps_you_on_the_page() {
     h.ctrl('a');
     h.type_text("more, ");
     h.key(KeyCode::End);
-    h.ctrl(']');
+    h.follow();
     let after_link = (h.editor().page.clone(), h.sections(), h.editor().loading);
     let alert = h.editor().alert.clone();
     h.ctrl('b');
@@ -1301,7 +1384,7 @@ fn a_failed_save_keeps_you_on_the_page() {
 
     // It can be written again: the text is saved, and the page opens.
     writable(true);
-    h.ctrl(']');
+    h.follow();
     let opened = (h.editor().page.clone(), h.sections());
     h.ctrl('o');
     let back = h.sections();
@@ -1309,7 +1392,7 @@ fn a_failed_save_keeps_you_on_the_page() {
     // A linked reference that was emptied, but could not be deleted: its box
     // stays, and undo brings the text back.
     h.key(KeyCode::End);
-    h.ctrl(']');
+    h.follow();
     h.key(KeyCode::Down);
     h.ctrl('a');
     h.ctrl('k');
@@ -1327,8 +1410,8 @@ fn a_failed_save_keeps_you_on_the_page() {
     let undone = (h.editor().page.clone(), h.sections());
 
     // A block that is gone can't be saved anywhere: it holds nobody back.
-    let (key, text) = (0, "- x".to_string());
-    let gone = h.backend.handle(Effect::SaveLinked { key, text });
+    let (key, blocks) = (0, lv_core::parse("- x"));
+    let gone = h.backend.handle(Effect::SaveLinked { key, blocks });
     let (name, leave) = ("Zoo".to_string(), TODAY.to_string());
     let left = h.backend.handle(Effect::OpenPage { name, leave });
     std::fs::remove_dir_all(&folder).unwrap();
@@ -1353,7 +1436,7 @@ fn a_failed_save_keeps_you_on_the_page() {
 fn the_way_back_skips_the_open_page_and_follows_a_rename() {
     let mut h = Harness::in_editor();
     h.type_text("[[Tiger]]");
-    h.ctrl(']');
+    h.follow();
     // Into a block and out again: the way back holds the open page too.
     h.type_text("[[Zoo]]");
     h.ctrl('b');
@@ -1365,11 +1448,11 @@ fn the_way_back_skips_the_open_page_and_follows_a_rename() {
 
     // Tiger, Zoo, and Tiger again, which gets another name.
     h.key(KeyCode::Up);
-    h.ctrl(']');
-    h.ctrl(']');
+    h.follow();
+    h.follow();
     assert_eq!(h.editor().page, "Zoo");
     h.type_text("[[Tiger]]");
-    h.ctrl(']');
+    h.follow();
     h.key(KeyCode::Esc);
     h.key(KeyCode::Char('r'));
     h.type_text("\x08\x08\x08\x08\x08Lion\n");
@@ -1378,7 +1461,7 @@ fn the_way_back_skips_the_open_page_and_follows_a_rename() {
     h.ctrl('o');
     assert_eq!(h.editor().page, "Zoo");
     h.type_text(" [[");
-    let offered = &h.editor().suggest.as_ref().unwrap().names;
+    let offered = names_offered(&h).unwrap();
     assert_eq!(offered, &["Lion", TODAY]);
     h.type_text("\x08\x08");
     h.ctrl('o');
@@ -1582,6 +1665,60 @@ fn blocks_are_typed_without_markers() {
 }
 
 #[test]
+fn ctrl_c_copies_a_reference_to_the_block() {
+    // The ids the references in a block point at.
+    let points_at = |h: &Harness, section: usize, row: usize| -> Vec<Uuid> {
+        let refs = lv_core::block_refs(&h.editor().sections[section].rows[row].text);
+        refs.into_iter().map(|r| r.id).collect()
+    };
+    let mut h = Harness::in_editor();
+    h.type_text("buy milk [[Alice]]\nsee ");
+    h.key(KeyCode::Up);
+    let milk = h.editor().sections[0].rows[0].id;
+    h.ctrl('c');
+    assert!(h.screen().contains("Copied a reference to this block"));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::End);
+    h.ctrl('y');
+    assert_eq!(points_at(&h, 0, 1), [milk]);
+
+    // Neither an empty block nor Ctrl-X replaces what was copied.
+    h.type_text("\n");
+    h.ctrl('c');
+    assert!(h.screen().contains("An empty block can't be referred to"));
+    h.type_text("and ");
+    h.ctrl('x');
+    h.ctrl('y');
+    assert_eq!(points_at(&h, 0, 2), [milk]);
+
+    // It is stored. In a linked reference it is the linked block that is
+    // copied, and it has the same id there.
+    h.open("Alice");
+    h.type_text("from Alice: ");
+    h.key(KeyCode::Down);
+    assert_eq!(h.editor().cursor.section, 1);
+    h.ctrl('c');
+    h.key(KeyCode::Up);
+    h.key(KeyCode::End);
+    h.ctrl('y');
+    h.open(TODAY);
+    assert_eq!(h.editor().sections[0].rows[0].id, milk);
+    assert_eq!(points_at(&h, 0, 1), [milk]);
+    h.open("Alice");
+    assert_eq!(points_at(&h, 0, 0), [milk]);
+
+    // Another graph starts with nothing to paste.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('g'));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    h.type_text("Work\n");
+    assert_eq!(h.editor().graph.name, "Work");
+    h.ctrl('y');
+    assert_eq!(h.sections(), [""]);
+}
+
+#[test]
 fn undo_and_redo_cover_the_page_and_outlive_leaving_it() {
     let mut h = Harness::in_editor();
     h.type_text("one");
@@ -1742,7 +1879,7 @@ fn long_blocks_wrap_or_scroll() {
 
     // A name too long for its box is cut, or continues below when titles wrap.
     h.type_text("\n[[A page with a very long name that does not fit]]");
-    h.ctrl(']');
+    h.follow();
     assert!(
         h.screen_at(60, 12)
             .contains("┌ A page with a very long na… ┐")
@@ -1772,7 +1909,7 @@ fn long_blocks_wrap_or_scroll() {
     // A short list still shows the open page, and starts at a whole name.
     h.key(KeyCode::Enter);
     h.type_text("[[Zz]]");
-    h.ctrl(']');
+    h.follow();
     let screen = h.screen_at(60, 5);
     assert!(screen.contains("│▶ # Zz       │"), "{screen}");
     assert!(!screen.contains("fit"), "{screen}");
@@ -1811,7 +1948,7 @@ fn options_change_settings_and_keep_your_file() {
     assert!(file(&h).contains("accent = \"green\" # loud\n"));
 
     // A key: Enter, then the key. One that is taken is refused.
-    for _ in 0..4 {
+    for _ in 0..5 {
         h.key(KeyCode::Down);
     }
     h.key(KeyCode::Enter);
@@ -1850,6 +1987,453 @@ fn options_change_settings_and_keep_your_file() {
     assert_eq!(file(&h), "[theme\n");
     let alert = h.editor().alert.clone().unwrap_or_default();
     assert!(alert.contains("config.toml has a mistake"), "{alert}");
+}
+
+#[test]
+fn the_editing_keys_can_be_changed() {
+    let mut h = Harness::in_editor();
+    h.type_text("ab");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    let select = |h: &mut Harness, name: &str| {
+        while !h.screen_at(80, 12).contains(&format!("▸ {name}")) {
+            let before = h.screen_at(80, 12);
+            h.key(KeyCode::Down);
+            // On a short screen too, the selected row is on it.
+            assert_ne!(h.screen_at(80, 12), before);
+        }
+    };
+    select(&mut h, "Copy key");
+    h.key(KeyCode::Enter);
+    h.ctrl('y');
+    assert!(h.screen().contains("Ctrl-Y is already used"));
+    h.key(KeyCode::Enter);
+    h.with(KeyModifiers::ALT, KeyCode::Char('c'));
+    // Ctrl-C is free now.
+    select(&mut h, "Cut key");
+    h.key(KeyCode::Enter);
+    h.ctrl('c');
+    // A key that is set comes before the built-in Cmd+Z.
+    select(&mut h, "Paste key");
+    h.key(KeyCode::Enter);
+    h.with(KeyModifiers::SUPER, KeyCode::Char('z'));
+    let file = std::fs::read_to_string(h.config_file()).unwrap();
+    for line in ["copy = \"alt-c\"", "cut = \"ctrl-c\"", "paste = \"cmd-z\""] {
+        assert!(file.contains(line), "{file}");
+    }
+    assert_eq!(Config::parse(&file).unwrap(), h.app.config);
+
+    // The keys that open things too, `]` included.
+    select(&mut h, "Open link key");
+    h.key(KeyCode::Enter);
+    h.with(KeyModifiers::ALT, KeyCode::Char(']'));
+    select(&mut h, "Back key");
+    h.key(KeyCode::Enter);
+    h.ctrl('5');
+    assert!(h.screen().contains("Ctrl-]"));
+    let file = std::fs::read_to_string(h.config_file()).unwrap();
+    assert!(file.contains("open_link = \"alt-]\"") && file.contains("back = \"ctrl-]\""));
+    assert_eq!(Config::parse(&file).unwrap(), h.app.config);
+
+    // They work at once, and the old keys do nothing.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    h.with(KeyModifiers::SHIFT, KeyCode::Left);
+    h.with(KeyModifiers::ALT, KeyCode::Char('c'));
+    h.key(KeyCode::End);
+    h.with(KeyModifiers::SUPER, KeyCode::Char('z'));
+    assert_eq!(own(&h), "- abb");
+    h.ctrl('y');
+    h.with(KeyModifiers::SHIFT, KeyCode::Home);
+    h.ctrl('x');
+    assert_eq!(own(&h), "- abb");
+    h.ctrl('c');
+    assert_eq!(own(&h), "");
+    h.with(KeyModifiers::SUPER, KeyCode::Char('z'));
+    assert_eq!(own(&h), "- abb");
+    h.type_text(" [[Alice]]");
+    h.with(KeyModifiers::ALT, KeyCode::Char(']'));
+    h.key(KeyCode::Enter);
+    assert_eq!(h.editor().page, "Alice");
+    h.ctrl(']');
+    assert_eq!(h.editor().page, TODAY);
+}
+
+/// Whether a block view is open, and the text in the first box.
+fn opened(h: &Harness) -> (bool, String) {
+    (h.editor().block_view, own(h))
+}
+
+/// Whether the character at this place of the screen is underlined.
+fn underlined(h: &Harness, at: (u16, u16)) -> bool {
+    has_style(h, at, ratatui::style::Modifier::UNDERLINED)
+}
+
+fn has_style(h: &Harness, (x, y): (u16, u16), style: ratatui::style::Modifier) -> bool {
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    terminal.draw(|frame| ui::render(&h.app, frame)).unwrap();
+    let cell = &terminal.backend().buffer()[(x, y)];
+    cell.modifier.contains(style)
+}
+
+#[test]
+fn a_block_reference_shows_its_target_and_opens_it() {
+    // A graph exported by Logseq. The 25th has a reference to a block of the 6th.
+    const REF: &str = "((6b15846e-7042-4fae-a3b3-ab01d6725f89))";
+    let mut h = Harness::importing(Harness::new_path(), Some(export("inter-block-links.edn")));
+    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\t\n"));
+    h.type_text("[[2026-12-25");
+    h.key(KeyCode::Esc);
+    h.type_text("]]");
+    h.follow();
+    assert_eq!(h.editor().page, "2026-12-25");
+
+    // Shown and underlined while the cursor is elsewhere; as written with it.
+    h.key(KeyCode::Up);
+    assert!(h.screen().contains("((6b15846e"));
+    h.key(KeyCode::Down);
+    let (x, y, _) = h.find("reference here - ");
+    assert!(!underlined(&h, (x, y)));
+    let (x, y, _) = h.find("[[p2]] page 2");
+    assert!(underlined(&h, (x, y)) && underlined(&h, (x + 12, y)));
+
+    // All 40 columns are one link, the page link in it too, and the space
+    // around the text. Ctrl-O goes back.
+    assert!(underlined(&h, (x - 1, y)) && !underlined(&h, (x - 14, y)));
+    h.right_click_on("[[p2]] page 2", 3);
+    h.key(KeyCode::Esc);
+    h.right_click_on(" [[p2]] page 2", 0);
+    h.key(KeyCode::Enter);
+    assert_eq!(opened(&h), (true, "- [[p2]] page 2".into()));
+    assert_eq!(h.editor().page, TODAY);
+    // An edited target shows its new text.
+    h.key(KeyCode::End);
+    h.type_text("!");
+    h.ctrl('o');
+    assert_eq!(h.editor().page, "2026-12-25");
+    h.key(KeyCode::Down);
+    assert!(h.screen().contains("[[p2]] page 2!"));
+    // Text beside it still takes the cursor.
+    h.click_on("will link", 0);
+    assert_eq!(h.editor().cursor.at, 2);
+    // With the key, from anywhere in the block.
+    h.follow();
+    assert_eq!(opened(&h), (true, "- [[p2]] page 2!".into()));
+
+    // Deleted: dim, as written. It can't be opened, and you stay.
+    h.key(KeyCode::End);
+    h.with(KeyModifiers::SHIFT, KeyCode::Home);
+    h.key(KeyCode::Backspace);
+    h.ctrl('o');
+    h.key(KeyCode::PageDown);
+    let (x, y, color) = h.find("((6b15846e");
+    assert_eq!(color, h.app.config.border);
+    assert!(!underlined(&h, (x, y)));
+    h.mouse(MouseEventKind::Down(MouseButton::Right), x + 3, y);
+    h.key(KeyCode::Enter);
+    assert_eq!(h.editor().page, "2026-12-25");
+    assert!(h.screen().contains("That no longer exists"));
+    assert!(own(&h).contains(REF));
+}
+
+#[test]
+fn only_the_block_being_edited_is_drawn_for_writing() {
+    // A reference is written in today's journal, with the cursor after it.
+    let mut h = Harness::in_editor();
+    h.type_text("milk\nx [[Alice]] ");
+    h.key(KeyCode::PageUp);
+    h.ctrl('c');
+    h.key(KeyCode::Down);
+    h.key(KeyCode::PageDown);
+    h.key(KeyCode::End);
+    h.ctrl('y');
+    h.wait_for_save();
+    let written = |h: &Harness| h.screen().contains("((");
+    let cursor = h.editor().cursor;
+    assert!(written(&h));
+
+    // Moving around, it is text: here, and after another journal and back.
+    h.key(KeyCode::Esc);
+    assert!(!written(&h) && h.screen().contains(" milk "));
+    h.key(KeyCode::Left);
+    h.key(KeyCode::Down);
+    assert_ne!(h.editor().page, TODAY);
+    h.key(KeyCode::Up);
+    assert_eq!(h.editor().page, TODAY);
+    assert!(!written(&h));
+    // A click beside it finds the right character, and starts writing.
+    h.click_on("x [[", 0);
+    assert_eq!((h.editor().cursor.at, written(&h)), (0, true));
+    h.key(KeyCode::PageDown);
+    h.key(KeyCode::End);
+    assert_eq!(h.editor().cursor, cursor);
+    h.key(KeyCode::Esc);
+    h.right_click_on("   milk ", 4);
+    h.key(KeyCode::Enter);
+    assert!(h.editor().block_view);
+    h.key(KeyCode::Enter);
+    h.ctrl('o');
+    // Back in EDIT, the cursor is really there.
+    assert_eq!((h.editor().cursor, written(&h)), (cursor, true));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    assert_eq!((h.editor().cursor, written(&h)), (cursor, true));
+
+    // A finished block is dim as soon as you stop writing in it.
+    h.type_text("\nDONE call");
+    let dim = h.app.config.border;
+    assert_ne!(h.find("DONE call").2, dim);
+    h.key(KeyCode::Esc);
+    assert_eq!(h.find("DONE call").2, dim);
+    h.key(KeyCode::Enter);
+    assert_ne!(h.find("DONE call").2, dim);
+
+    // Selected text is marked only while writing. The selection stays.
+    let marked = |h: &Harness| {
+        let (x, y, _) = h.find("call");
+        has_style(h, (x, y), ratatui::style::Modifier::REVERSED)
+    };
+    for _ in 0..4 {
+        h.with(KeyModifiers::SHIFT, KeyCode::Left);
+    }
+    assert!(marked(&h));
+    h.key(KeyCode::Esc);
+    assert!(!marked(&h));
+    h.key(KeyCode::Enter);
+    assert!(marked(&h));
+}
+
+#[test]
+fn a_block_drawn_for_reading_keeps_its_place_on_screen() {
+    // Not wrapped, a long block follows the cursor sideways only in EDIT.
+    let mut h = Harness::in_editor();
+    let mut config = h.app.config.clone();
+    config.wrap.focused_block = false;
+    config.wrap.blocks = false;
+    if let Screen::Editor(editor) = &mut h.app.screen {
+        editor.apply(&config);
+    }
+    h.type_text(&format!("start {}end", "word ".repeat(20)));
+    assert!(h.screen().contains("end") && !h.screen().contains("start"));
+    h.key(KeyCode::Esc);
+    assert!(h.screen().contains("- start word") && h.screen().contains('…'));
+
+    // The rows below a reference don't move when it is drawn as text.
+    let mut h = Harness::in_editor();
+    h.type_text("milk\n");
+    h.key(KeyCode::Up);
+    h.ctrl('c');
+    h.key(KeyCode::Down);
+    h.type_text("buy ");
+    h.ctrl('y');
+    h.type_text(" and more words after it\nbelow");
+    h.wait_for_save();
+    let below = h.find("below");
+    assert!(h.screen().contains(" milk ") && !h.screen().contains("(("));
+    h.key(KeyCode::Up);
+    assert!(h.screen().contains("(("));
+    assert_eq!(h.find("below"), below);
+    h.key(KeyCode::Esc);
+    assert!(!h.screen().contains("(("));
+    assert_eq!(h.find("below"), below);
+
+    // The cursor is on the last row of a block that takes one row when it is
+    // not edited: the page stays where it is, and doesn't go to its top.
+    let mut h = Harness::in_editor();
+    h.send(Event::Resize(80, 20));
+    config.wrap.focused_block = true;
+    if let Screen::Editor(editor) = &mut h.app.screen {
+        editor.apply(&config);
+    }
+    h.type_text(&"filler\n".repeat(30));
+    h.type_text(&format!("last {}", "word ".repeat(30)));
+    h.key(KeyCode::Esc);
+    let screen = h.screen();
+    assert!(screen.contains("- last word"), "{screen}");
+}
+
+#[test]
+fn an_undone_delete_fills_the_reference_in_again() {
+    let mut h = Harness::in_editor();
+    h.type_text("milk\n");
+    h.key(KeyCode::Up);
+    h.ctrl('c');
+    h.key(KeyCode::Down);
+    h.type_text("see ");
+    h.ctrl('y');
+    h.type_text("\n");
+    h.wait_for_save();
+    assert!(h.screen().contains(" milk "));
+    h.key(KeyCode::PageUp);
+    h.key(KeyCode::End);
+    h.type_text("\x08\x08\x08\x08");
+    h.wait_for_save();
+    assert!(h.screen().contains("((") && !h.screen().contains("milk"));
+    h.ctrl('z');
+    h.wait_for_save();
+    assert!(h.screen().contains(" milk "));
+}
+
+/// The box of links: how many there are, and which is chosen.
+fn link_box(h: &Harness) -> Option<(usize, usize)> {
+    match &h.editor().popup {
+        Some(Popup::Links { links, selected }) => Some((links.len(), *selected)),
+        _ => None,
+    }
+}
+
+#[test]
+fn every_link_of_a_block_is_offered_in_one_box() {
+    let mut h = Harness::in_editor();
+    h.send(Event::Resize(80, 20));
+    h.type_text("milk is long enough to need more than three rows of the box, ");
+    h.type_text("which has room for forty-eight columns, so that the rest of it ");
+    h.type_text("is cut off with three dots at the end of the third row THE END\n");
+    h.ctrl(']');
+    assert!(h.screen().contains("No link in this block"));
+    h.key(KeyCode::PageUp);
+    h.ctrl('c');
+    h.key(KeyCode::PageDown);
+    h.type_text("TODO [[Alice]] https://x.org/a#b, [[alice]] ");
+    h.ctrl('y');
+    h.wait_for_save();
+
+    // The key, with the cursor right after the reference. Every link is in
+    // it once, and the linked block shows three rows.
+    h.ctrl('5');
+    assert_eq!(link_box(&h), Some((4, 3)));
+    let screen = h.screen();
+    for row in [
+        "  TODO ",
+        "  Alice ",
+        "  https://x.org/a#b ",
+        "▸ milk is long",
+        "web │",
+    ] {
+        assert!(screen.contains(row), "missing {row:?} in:\n{screen}");
+    }
+    assert!(screen.contains("is cut off with… "), "{screen}");
+    // Esc closes it, and nothing has changed.
+    let before = own(&h);
+    h.key(KeyCode::Esc);
+    assert_eq!((link_box(&h), own(&h)), (None, before));
+    assert!(matches!(h.editor().mode, Mode::Edit));
+
+    // On a short screen it scrolls: the chosen one is always there, whole.
+    h.send(Event::Resize(80, 6));
+    h.ctrl(']');
+    let screen = h.screen_at(80, 6);
+    assert!(
+        screen.contains("▸ milk") && screen.contains('…'),
+        "{screen}"
+    );
+    for expected in ["▸ https", "▸ Alice", "▸ TODO", "▸ TODO"] {
+        h.key(KeyCode::Up);
+        let screen = h.screen_at(80, 6);
+        assert!(screen.contains(expected), "{screen}");
+    }
+    h.key(KeyCode::Enter);
+    assert_eq!(h.editor().page, "TODO");
+
+    // On the task's own page it says that it is open. The rest still opens.
+    h.send(Event::Resize(80, 20));
+    h.key(KeyCode::Down);
+    assert_eq!(
+        h.editor().cursor,
+        Place {
+            section: 1,
+            row: 0,
+            at: 0
+        }
+    );
+    h.ctrl(']');
+    assert_eq!(link_box(&h), Some((4, 0)));
+    h.key(KeyCode::Enter);
+    assert_eq!((link_box(&h), h.editor().page.as_str()), (None, "TODO"));
+    assert!(h.screen().contains("This page is already open"));
+    h.ctrl(']');
+    for _ in 0..9 {
+        h.key(KeyCode::Down);
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.editor().block_view);
+}
+
+#[test]
+fn links_are_opened_with_the_mouse() {
+    let mut h = Harness::in_editor();
+    h.send(Event::Resize(80, 20));
+    h.type_text("a [[Bob]] https://x.org b");
+    // Beside a link the right button does nothing.
+    for (text, into) in [
+        ("a [[Bob", 0),
+        ("[[Bob]] ", 7),
+        ("x.org b", 9),
+        ("Tasks", 0),
+    ] {
+        h.right_click_on(text, into);
+        assert_eq!(link_box(&h), None, "{text}");
+    }
+    // A web address goes to the browser only after the answer.
+    h.right_click_on("https", 0);
+    assert_eq!((link_box(&h), h.web.len()), (Some((2, 1)), 0));
+    h.key(KeyCode::Enter);
+    assert_eq!(
+        (link_box(&h), &h.web[..]),
+        (None, &["https://x.org".to_string()][..])
+    );
+
+    // The wheel moves the choice. A click outside closes the box, a click on
+    // its hint does nothing, a click on a row opens it.
+    h.right_click_on("https", 0);
+    h.mouse(MouseEventKind::ScrollUp, 1, 1);
+    assert_eq!(link_box(&h), Some((2, 0)));
+    h.click_on("Enter open", 0);
+    assert_eq!(link_box(&h), Some((2, 0)));
+    h.click(1, 1);
+    assert_eq!((link_box(&h), h.editor().page.as_str()), (None, TODAY));
+    h.right_click_on("https", 0);
+    h.click_on("▸ https", 5);
+    assert_eq!(h.web.len(), 2);
+
+    // The left button only places the cursor, until the setting is on.
+    h.click_on("[[Bob]]", 3);
+    assert_eq!((link_box(&h), h.editor().cursor.at), (None, 5));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('o'));
+    while !h.screen().contains("▸ Left click asks to open") {
+        h.key(KeyCode::Down);
+    }
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Esc);
+    let file = std::fs::read_to_string(h.config_file()).unwrap();
+    assert_eq!(file, "[mouse]\nleft_click_asks = true\n");
+    assert_eq!(Config::parse(&file).unwrap(), h.app.config);
+    h.click_on("a [[Bob", 0);
+    assert_eq!((link_box(&h), h.editor().cursor.at), (None, 0));
+    h.click_on("[[Bob]]", 3);
+    assert_eq!(link_box(&h), Some((2, 0)));
+    h.key(KeyCode::Enter);
+    assert_eq!(h.editor().page, "Bob");
+}
+
+#[test]
+fn a_reference_above_a_linked_block_is_filled_in() {
+    let mut h = Harness::in_editor();
+    h.type_text("milk\n");
+    h.key(KeyCode::Up);
+    h.ctrl('c');
+    h.key(KeyCode::Down);
+    h.type_text("list: ");
+    h.ctrl('y');
+    h.type_text("\n\tfor [[Alice]]");
+    h.open("Alice");
+    let (x, y, color) = h.find("list: ");
+    assert_eq!(color, h.app.config.border);
+    assert!(!underlined(&h, (x, y)) && underlined(&h, (x + 6, y)));
+    h.right_click_on("milk", 1);
+    h.key(KeyCode::Enter);
+    assert_eq!(opened(&h), (true, "- milk".into()));
 }
 
 #[test]
@@ -1916,7 +2500,7 @@ fn links_are_suggested_while_typing() {
     h.type_text("- [[Alice]] [[Alicia Keys]]");
     h.wait_for_save();
     h.type_text("\nsee [[Ali");
-    let names = |h: &Harness| h.editor().suggest.as_ref().map(|s| s.names.clone());
+    let names = names_offered;
     assert_eq!(names(&h), Some(vec!["Alice".into(), "Alicia Keys".into()]));
     assert!(h.screen().contains("+ New page"), "{}", h.screen());
 
@@ -1937,4 +2521,304 @@ fn links_are_suggested_while_typing() {
         h.sections()[0],
         "- [[Alice]] [[Alicia Keys]]\n- see [[Alicia Keys]] #Alice #al [[x"
     );
+}
+
+/// The page names in the list of suggestions, if it is open.
+fn names_offered(h: &Harness) -> Option<Vec<String>> {
+    match &h.editor().suggest.as_ref()?.offers {
+        Offers::Pages(names) => Some(names.clone()),
+        Offers::Blocks(_) => None,
+    }
+}
+
+/// The blocks in the list of suggestions.
+fn blocks_offered(h: &Harness) -> Vec<String> {
+    match h.editor().suggest.as_ref().map(|s| &s.offers) {
+        Some(Offers::Blocks(found)) => found.blocks.iter().map(|b| b.content.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn blocks_are_suggested_while_typing_a_reference() {
+    const SHOP: &str = "bread and milk from the shop, before it closes";
+    const HINT: &str = "Type 3 letters to search all blocks";
+    let mut h = Harness::in_editor();
+    h.type_text("[[Food]]");
+    h.wait_for_save();
+    h.open("Food");
+    h.type_text(&format!("{SHOP}\nmilk tea\n"));
+    h.wait_for_save();
+    let ids: Vec<Uuid> = h.editor().sections[0].rows.iter().map(|r| r.id).collect();
+    h.ctrl('o');
+    h.key(KeyCode::End);
+    let marks = |h: &Harness| h.screen().matches('▶').count();
+    let without_box = marks(&h);
+    h.type_text("\nbuy ((");
+    // Nothing typed yet: the hottest blocks. All were edited just now, so
+    // the one made last comes first.
+    let mut hot = blocks_offered(&h);
+    hot.sort();
+    assert_eq!(hot, ["[[Food]]", SHOP, "milk tea"]);
+    h.find(HINT);
+    // One or two letters choose among them.
+    h.type_text("mi");
+    assert_eq!(blocks_offered(&h).len(), 2);
+    assert_eq!(marks(&h), without_box + 1);
+    // None fits: only the hint. Enter makes a block, as always.
+    h.type_text(" q");
+    assert_eq!((blocks_offered(&h).len(), marks(&h)), (0, without_box));
+    h.find(HINT);
+    h.key(KeyCode::Enter);
+    assert_eq!(own(&h), "- [[Food]]\n- buy ((mi q");
+    assert_eq!(h.editor().sections[0].rows.len(), 3);
+    h.type_text("\x08\x08\x08");
+
+    // The block being typed in holds the word too, and is not offered.
+    h.type_text("lk");
+    assert!(!h.screen().contains(HINT));
+    h.wait_for_save();
+    h.type_text(" ");
+    let mut found = blocks_offered(&h);
+    found.sort();
+    assert_eq!(found, [SHOP, "milk tea"]);
+    // Every word must be in it, in any order. Its page is beside it, dim.
+    h.type_text("bre");
+    assert_eq!(blocks_offered(&h), [SHOP]);
+    h.find("▶ bread and");
+    let (_, _, color) = h.find("Food││");
+    assert_eq!(color, h.app.config.border);
+
+    // Enter writes the reference and makes no block. It is one undo step.
+    h.key(KeyCode::Enter);
+    let written = format!("- [[Food]]\n- buy (({}))", ids[0]);
+    assert_eq!(own(&h), written);
+    h.ctrl('z');
+    assert_eq!(own(&h), "- [[Food]]\n- buy ((milk bre");
+    h.ctrl('r');
+    // It shows its target at once, also before the save.
+    h.type_text("\n");
+    assert!(h.screen().contains("bread and milk"), "{}", h.screen());
+
+    // With no match there is no box: Enter makes a block.
+    h.type_text("((milk zzz\n");
+    assert_eq!(own(&h), format!("{written}\n- ((milk zzz"));
+    // Esc closes the box, not EDIT mode. What was typed stays.
+    h.type_text("((milk");
+    assert!(blocks_offered(&h).contains(&"milk tea".to_string()));
+    h.key(KeyCode::Esc);
+    assert!(blocks_offered(&h).is_empty() && matches!(h.editor().mode, Mode::Edit));
+    // Before a `))` that is there already, that is replaced too.
+    h.type_text("))");
+    h.key(KeyCode::Left);
+    h.key(KeyCode::Left);
+    h.type_text(" tea\t");
+    assert_eq!(
+        own(&h),
+        format!("{written}\n- ((milk zzz\n- (({}))", ids[1])
+    );
+    // Now two blocks have a link, so they are the hottest.
+    h.wait_for_save();
+    h.type_text(" ((");
+    let mut hottest = blocks_offered(&h);
+    hottest.truncate(2);
+    hottest.sort();
+    assert_eq!(hottest, [SHOP, "milk tea"]);
+}
+
+/// In a graph that was just imported nothing is hot: the box only says how
+/// to search.
+#[test]
+fn an_imported_graph_has_no_hot_blocks() {
+    let mut h = Harness::importing(Harness::new_path(), Some(export("sample.edn")));
+    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\t\n"));
+    let before = own(&h);
+    h.type_text("((");
+    assert_eq!(blocks_offered(&h), [""; 0]);
+    h.find("Type 3 letters to search all blocks");
+    // Esc closes the box, not EDIT mode.
+    h.key(KeyCode::Esc);
+    assert!(h.editor().suggest.is_none() && matches!(h.editor().mode, Mode::Edit));
+    assert_ne!(own(&h), before);
+}
+
+/// Two blocks with the same text are still two blocks: the cursor lands in
+/// the one that was opened.
+#[test]
+fn the_cursor_lands_in_the_block_that_was_opened() {
+    let mut h = Harness::in_editor();
+    h.type_text("same words\nother\nsame words\nlast");
+    h.wait_for_save();
+    // From a block view to its whole page.
+    h.key(KeyCode::Up);
+    h.ctrl('b');
+    assert!(h.editor().block_view);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('u'));
+    assert_eq!((h.editor().block_view, h.editor().cursor.row), (false, 2));
+    // From the search: the second of two equal results.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('f'));
+    h.type_text("same");
+    let hits = h.editor().search.as_ref().unwrap().found.text.clone();
+    assert_eq!(hits.len(), 2);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    let Place { row, .. } = h.editor().cursor;
+    assert_eq!(h.editor().sections[0].rows[row].id, hits[1].block);
+}
+
+/// One thing a person can do to the open page without leaving it.
+#[derive(Debug, Clone)]
+enum Step {
+    Key(KeyCode),
+    /// A key with Alt: a line break in the block.
+    LineBreak,
+    Ctrl(char),
+    Type(&'static str),
+    Paste(&'static str),
+    /// Pause until everything is saved.
+    Pause,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let key = prop::sample::select(vec![
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::BackTab,
+        KeyCode::Backspace,
+        KeyCode::Delete,
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Home,
+        KeyCode::End,
+    ]);
+    let text = prop::sample::select(vec![
+        "a",
+        "- ",
+        "-",
+        " ",
+        "[[Oak]] ",
+        "#B ",
+        "((ind",
+        "((6b15846e-7042-4fae-a3b3-ab01d6725f89))",
+        "`",
+    ]);
+    let paste = prop::sample::select(vec![
+        "x",
+        "- x\n  - y\nz",
+        "one\n- two",
+        "-",
+        "- ((6b15846e-7042-4fae-a3b3-ab01d6725f89))",
+    ]);
+    prop_oneof![
+        8 => key.prop_map(Step::Key),
+        5 => text.prop_map(Step::Type),
+        1 => Just(Step::LineBreak),
+        1 => paste.prop_map(Step::Paste),
+        3 => prop::sample::select(vec!['z', 'z', 'r', 'k']).prop_map(Step::Ctrl),
+        3 => Just(Step::Pause),
+    ]
+}
+
+/// What the page area shows, as the blocks to store, with their ids.
+fn shown(h: &Harness) -> Vec<Vec<Block>> {
+    let sections = h.editor().sections.iter();
+    sections.map(log_vault::editor::Section::blocks).collect()
+}
+
+/// Every box on screen is in the database: the same blocks, in the same
+/// order, with the same ids.
+fn assert_saved(h: &Harness, db: &Db) -> Result<(), TestCaseError> {
+    let graph = h.editor().graph.id;
+    for (index, blocks) in shown(h).iter().enumerate() {
+        // An emptied linked reference is deleted only when the page is left.
+        if index > 0 && blocks.is_empty() {
+            continue;
+        }
+        let page = db
+            .load_page(graph, h.editor().section_title(index))
+            .unwrap();
+        let stored = page.blocks.iter().map(|b| Block {
+            id: Some(b.uuid),
+            depth: b.depth,
+            content: b.content.clone(),
+        });
+        let mut stored: Vec<Block> = stored.collect();
+        if index > 0 {
+            let start = stored.iter().position(|b| b.id == blocks[0].id);
+            prop_assert!(start.is_some(), "the linked block is gone");
+            stored.drain(..start.unwrap_or(0));
+            stored.truncate(blocks.len());
+            let base = stored[0].depth;
+            for block in &mut stored {
+                block.depth -= base;
+            }
+        }
+        prop_assert!(
+            log_vault::outline::same_blocks(blocks, &stored),
+            "on screen {blocks:?}\nstored {stored:?}"
+        );
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+
+    /// Whatever is typed, joined, pasted and undone, in the page and in its
+    /// linked references: after each save the database holds the blocks on
+    /// screen, each under its own id. Undoing everything gives back every
+    /// block with the id it had, and redoing gives back the rest.
+    /// Debug builds also check every integrity rule after each write.
+    #[test]
+    fn ids_survive_any_editing(steps in prop::collection::vec(step(), 1..60)) {
+        let mut h = Harness::in_editor();
+        h.type_text("india\n\tmp\n\tsee [[Oak]]\nmore\nlast");
+        h.open("Oak");
+        h.type_text("first\nsecond\n\tthird");
+        h.wait_for_save();
+        // Started again, so there is nothing to undo yet.
+        let mut h = h.restarted();
+        h.open("Oak");
+        let db = Db::open(&h.path, PASSWORD).unwrap();
+        assert_saved(&h, &db)?;
+        let start = shown(&h);
+
+        for step in &steps {
+            match step {
+                Step::Key(code) => h.key(*code),
+                Step::LineBreak => h.with(KeyModifiers::ALT, KeyCode::Enter),
+                Step::Ctrl(c) => h.ctrl(*c),
+                Step::Type(text) => h.type_text(text),
+                Step::Paste(text) => h.send(Event::Paste((*text).to_string())),
+                Step::Pause => {
+                    h.wait_for_save();
+                    assert_saved(&h, &db)?;
+                }
+            }
+        }
+        h.wait_for_save();
+        assert_saved(&h, &db)?;
+        let end = shown(&h);
+
+        // More steps than there can be: typing a text may take several.
+        let most = steps.len() * 40;
+        for _ in 0..most {
+            h.ctrl('z');
+        }
+        prop_assert_eq!(shown(&h), start);
+        h.wait_for_save();
+        assert_saved(&h, &db)?;
+        for _ in 0..most {
+            h.ctrl('r');
+        }
+        h.wait_for_save();
+        assert_saved(&h, &db)?;
+        if !steps.iter().any(|s| matches!(s, Step::Ctrl('z' | 'r'))) {
+            prop_assert_eq!(shown(&h), end);
+        }
+    }
 }

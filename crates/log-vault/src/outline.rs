@@ -4,12 +4,15 @@
 
 use std::ops::Range;
 
-use lv_core::{Block, parse, render};
+use lv_core::{Block, Uuid, parse, stored_form};
+use lv_store::new_block_id;
 use unicode_width::UnicodeWidthChar;
 
 /// One block on screen. `depth` 0 is the top level of its section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
+    /// The id of the block, from the moment its row is made.
+    pub id: Uuid,
     pub depth: usize,
     /// The block's text. `\n` separates its lines. Never has the `- ` marker.
     pub text: String,
@@ -27,28 +30,38 @@ pub fn width(text: &str) -> usize {
     text.chars().map(char_width).sum()
 }
 
-/// The rows of a section's stored text. Always at least one row.
+impl Row {
+    /// A new block, with an id of its own.
+    #[must_use]
+    pub fn new(depth: usize, text: String) -> Self {
+        Self {
+            id: new_block_id(),
+            depth,
+            text,
+        }
+    }
+}
+
+/// The rows of a section's stored blocks. Always at least one row.
 #[must_use]
-pub fn rows_from_text(text: &str) -> Vec<Row> {
-    let mut rows: Vec<Row> = parse(text)
+pub fn rows_from_blocks(blocks: Vec<Block>) -> Vec<Row> {
+    let mut rows: Vec<Row> = blocks
         .into_iter()
         .map(|block| Row {
+            id: block.id.unwrap_or_else(new_block_id),
             depth: block.depth,
             text: block.content,
         })
         .collect();
     if rows.is_empty() {
-        rows.push(Row {
-            depth: 0,
-            text: String::new(),
-        });
+        rows.push(Row::new(0, String::new()));
     }
     rows
 }
 
-/// The text to store for these rows. Empty blocks at the end are left out.
+/// The blocks to store for these rows. Empty blocks at the end are left out.
 #[must_use]
-pub fn text_from_rows(rows: &[Row]) -> String {
+pub fn blocks_from_rows(rows: &[Row]) -> Vec<Block> {
     let used = rows
         .iter()
         .rposition(|row| !row.text.trim().is_empty())
@@ -56,11 +69,23 @@ pub fn text_from_rows(rows: &[Row]) -> String {
     let blocks: Vec<Block> = rows[..used]
         .iter()
         .map(|row| Block {
+            id: Some(row.id),
             depth: row.depth,
             content: row.text.clone(),
         })
         .collect();
-    render(&blocks)
+    stored_form(&blocks)
+}
+
+/// Whether two lists of stored blocks are the same. A part that was split
+/// off a block has no id until it is stored, so it fits any id.
+#[must_use]
+pub fn same_blocks(a: &[Block], b: &[Block]) -> bool {
+    let same = |(a, b): (&Block, &Block)| {
+        (a.depth, &a.content) == (b.depth, &b.content)
+            && (a.id == b.id || a.id.is_none() || b.id.is_none())
+    };
+    a.len() == b.len() && a.iter().zip(b).all(same)
 }
 
 /// The screen lines of a block's text, as byte ranges. Every line of the
@@ -175,10 +200,7 @@ fn tidy(rows: &mut [Row]) {
 pub fn open_below(rows: &mut Vec<Row>, row: usize) -> usize {
     let depth = rows[row].depth;
     let has_children = rows.get(row + 1).is_some_and(|next| next.depth > depth);
-    let new = Row {
-        depth: depth + usize::from(has_children),
-        text: String::new(),
-    };
+    let new = Row::new(depth + usize::from(has_children), String::new());
     rows.insert(row + 1, new);
     row + 1
 }
@@ -247,7 +269,7 @@ pub fn paste(rows: &mut Vec<Row>, row: usize, at: usize, text: &str) -> (usize, 
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let is_block = |line: &str| {
         let line = line.trim_start_matches([' ', '\t']);
-        line == "-" || line.starts_with("- ")
+        line.trim_end() == "-" || line.starts_with("- ")
     };
     let mut offset = 0;
     let mut blocks_from = text.len();
@@ -274,16 +296,16 @@ pub fn paste(rows: &mut Vec<Row>, row: usize, at: usize, text: &str) -> (usize, 
     }
     let depth = rows[row].depth;
     let mut to = subtree_end(rows, row);
-    // Pasted into an empty block: the first pasted block takes its place.
+    // Pasted into an empty block: the first pasted block takes its place,
+    // and is that block from then on.
+    let mut taken = None;
     if rows[row].text.is_empty() && to == row + 1 {
-        rows.remove(row);
+        taken = Some(rows.remove(row).id);
         to = row;
     }
     for block in blocks {
-        let new = Row {
-            depth: depth + block.depth,
-            text: block.content,
-        };
+        let mut new = Row::new(depth + block.depth, block.content);
+        new.id = taken.take().unwrap_or(new.id);
         cursor = (to, new.text.len());
         rows.insert(to, new);
         to += 1;
@@ -297,28 +319,67 @@ mod tests {
     use super::*;
 
     fn rows(text: &str) -> Vec<Row> {
-        rows_from_text(text)
+        rows_from_blocks(parse(text))
     }
 
     fn text(rows: &[Row]) -> String {
-        text_from_rows(rows)
+        lv_core::render(&blocks_from_rows(rows))
+    }
+
+    fn ids(rows: &[Row]) -> Vec<Uuid> {
+        rows.iter().map(|row| row.id).collect()
     }
 
     #[test]
     fn stored_text_and_rows() {
-        assert_eq!(
-            rows(""),
-            [Row {
-                depth: 0,
-                text: String::new()
-            }]
-        );
+        let empty = rows("");
+        assert_eq!(empty.len(), 1);
+        assert_eq!((empty[0].depth, empty[0].text.as_str()), (0, ""));
         let page = "- a\n  second line\n  - b\n- c";
         assert_eq!(text(&rows(page)), page);
         // Empty blocks at the end are not stored; one in the middle is.
         let mut with_empty = rows("- a\n- \n- b");
         open_below(&mut with_empty, 2);
         assert_eq!(text(&with_empty), "- a\n- \n- b");
+    }
+
+    /// What happens to a block's id in every edit (docs/concepts.md, "Block
+    /// identity").
+    #[test]
+    fn a_block_keeps_its_id() {
+        let mut page = rows("- a\n- b\n  - c");
+        let [a, b, c] = ids(&page)[..] else { panic!() };
+        // Tab and Shift+Tab.
+        assert!(indent(&mut page, 1) && outdent(&mut page, 1));
+        assert_eq!(ids(&page), [a, b, c]);
+        // Enter: the old block keeps its own.
+        open_below(&mut page, 0);
+        let new = page[1].id;
+        assert!(![a, b, c].contains(&new));
+        assert_eq!(ids(&page), [a, new, b, c]);
+        // A join: the upper one stays.
+        join_up(&mut page, 1);
+        assert_eq!(ids(&page), [a, b, c]);
+        // A typed `- `: the first part keeps it.
+        page[0].text = "a\n-x".into();
+        marker(&mut page, 0, 3);
+        assert_eq!((page[0].id, page[2].id), (a, b));
+        // Pasted blocks are new, except the one that takes the place of an
+        // empty block.
+        let mut page = rows("- a\n- ");
+        let [a, empty] = ids(&page)[..] else { panic!() };
+        paste(&mut page, 1, 0, "- x\n- y");
+        assert_eq!(ids(&page)[..2], [a, empty]);
+        assert!(![a, empty].contains(&page[2].id));
+
+        // A row whose text holds a block marker is stored as two blocks. Only
+        // the first is the row's block.
+        page[0].text = "a\n- z".into();
+        let stored = blocks_from_rows(&page[..1]);
+        assert_eq!((stored[0].id, stored[1].id), (Some(a), None));
+        let reopened = rows_from_blocks(stored.clone());
+        assert!(same_blocks(&stored, &blocks_from_rows(&reopened)));
+        assert!(!same_blocks(&stored, &blocks_from_rows(&page[1..])));
     }
 
     #[test]
@@ -360,13 +421,7 @@ mod tests {
         let mut page = rows("- a\n  - child\n- b");
         // With children: the new block is the first child.
         assert_eq!(open_below(&mut page, 0), 1);
-        assert_eq!(
-            page[1],
-            Row {
-                depth: 1,
-                text: String::new()
-            }
-        );
+        assert_eq!((page[1].depth, page[1].text.as_str()), (1, ""));
         // Without: the next sibling.
         assert_eq!(open_below(&mut page, 3), 4);
         assert_eq!(page[4].depth, 0);

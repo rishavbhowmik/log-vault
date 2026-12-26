@@ -157,7 +157,15 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::outline::{rows_from_text, text_from_rows};
+    use crate::outline::{blocks_from_rows, rows_from_blocks};
+
+    fn rows_from_text(text: &str) -> Vec<Row> {
+        rows_from_blocks(lv_core::parse(text))
+    }
+
+    fn text_from_rows(rows: &[Row]) -> String {
+        lv_core::render(&blocks_from_rows(rows))
+    }
 
     fn place(row: usize, at: usize) -> Place {
         Place {
@@ -179,7 +187,7 @@ mod tests {
         history.commit(&rows, place(1, 3));
 
         history.begin(Kind::Structure, place(1, 3), &rows);
-        rows.remove(2);
+        let removed = rows.remove(2).id;
         history.commit(&rows, place(1, 3));
 
         // A run that changed nothing is not a step.
@@ -188,6 +196,7 @@ mod tests {
 
         assert_eq!(history.step(false, &mut rows), Ok(Some(place(1, 3))));
         assert_eq!(text_from_rows(&rows), "- a\n- bee\n- c");
+        assert_eq!(rows[2].id, removed, "the same block is back");
         assert_eq!(history.step(false, &mut rows), Ok(Some(place(1, 1))));
         assert_eq!(text_from_rows(&rows), "- a\n- b\n- c");
         assert_eq!(history.step(false, &mut rows), Ok(None));

@@ -374,10 +374,11 @@ impl<'a> Reader<'a> {
         if let Some((_, c)) = CHAR_NAMES.iter().find(|(name, _)| *name == whole) {
             return Ok(*c);
         }
-        if first == 'u' && rest.len() == 4 {
-            if let Ok(code) = u32::from_str_radix(rest, 16) {
-                return Ok(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
-            }
+        if first == 'u'
+            && rest.len() == 4
+            && let Ok(code) = u32::from_str_radix(rest, 16)
+        {
+            return Ok(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
         }
         self.error(start, format!("unknown character `\\{whole}`"))
     }

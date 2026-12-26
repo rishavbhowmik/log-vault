@@ -18,5 +18,8 @@ toml_edit = "0.25.21"
 unicode-width = "0.2.0"
 zeroize = "1.9.2"
 
+[dev-dependencies]
+proptest = "1.11.0"
+
 [lints]
 workspace = true

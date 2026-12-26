@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use lv_core::{
-    Block, is_journal_name, is_valid_name, map_refs, name_key, parse, ref_spans, render,
+    Block, Uuid, is_journal_name, is_valid_name, map_refs, name_key, ref_spans, stored_form,
 };
 use lv_edn::Value;
 
@@ -55,6 +55,7 @@ pub fn read(text: &str) -> Result<Imported, ImportError> {
     for page in raw {
         let name = names.of(&page.name).to_string();
         let blocks = page.blocks.into_iter().map(|block| Block {
+            id: block.id,
             depth: block.depth,
             content: map_refs(&block.content, |written| {
                 let name = names.of(written);
@@ -72,11 +73,16 @@ pub fn read(text: &str) -> Result<Imported, ImportError> {
         }
         pages[at].blocks.extend(blocks);
     }
+    let mut ids: HashSet<Uuid> = HashSet::new();
     for page in &mut pages {
         drop_empty_leaves(&mut page.blocks);
         // Store what the editor would store for this text, so that opening
         // and saving an imported page changes nothing.
-        page.blocks = parse(&render(&page.blocks));
+        page.blocks = stored_form(&page.blocks);
+        // One id, one block: the first one with it keeps it.
+        for block in &mut page.blocks {
+            block.id = block.id.filter(|id| ids.insert(*id));
+        }
     }
     Ok(Imported { pages, skipped })
 }
@@ -181,6 +187,7 @@ fn page_blocks(page: &Value) -> Vec<Block> {
     let properties = property_lines(page);
     if !properties.is_empty() {
         blocks.push(Block {
+            id: None,
             depth: 0,
             content: properties.join("\n"),
         });
@@ -197,12 +204,22 @@ fn page_blocks(page: &Value) -> Vec<Block> {
         let mut lines = vec![now_is_doing(content.unwrap_or("").replace("\r\n", "\n"))];
         lines.extend(property_lines(block));
         blocks.push(Block {
+            id: block_id(block),
             depth: levels.len() - 1,
             content: lines.join("\n"),
         });
         levels.push(children(block));
     }
     blocks
+}
+
+/// The id Logseq gave a block: `:block/id #uuid "…"`. Block references point
+/// at it. `None` if there is none that can be read.
+fn block_id(block: &Value) -> Option<Uuid> {
+    match block.get("block/id")? {
+        Value::Tagged(tag, id) if tag.name == "uuid" => Uuid::try_parse(id.as_str()?).ok(),
+        _ => None,
+    }
 }
 
 /// Logseq's NOW is the DOING of its other set of task words. The words both

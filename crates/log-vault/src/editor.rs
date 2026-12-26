@@ -5,22 +5,25 @@ use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
 use lv_core::{
-    LinkForm, STATES, is_journal_name, is_valid_name, journal_date, moved, name_key, next_state,
-    parent, ref_spans, state_index, state_of, tree, typed_link,
+    Block, LinkForm, STATES, Uuid, block_ref_text, is_journal_name, is_valid_name, journal_date,
+    moved, name_key, next_state, parent, state_index, state_of, tree, typed_link,
 };
-use lv_store::{Error, GraphInfo, Id};
+use lv_store::{BlockOffers, Error, GraphInfo, Id};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Position, Rect};
 
-use crate::backend::{Effect, LinkedData, Lists, PageData, Reply, Session, Target, View};
-use crate::config::{Config, KeyBind, Wrap};
+use crate::backend::{Effect, LinkedData, Lists, PageData, Reply, Session, View};
+use crate::config::{Config, KeyBind, KeySet, Wrap};
 use crate::history::{History, Kind, Place};
 use crate::input::LineInput;
+use crate::links::{
+    Link, LinkRow, Shown, Targets, link_at, link_near, link_rows, offered, rows_in_view,
+};
 use crate::outline::{self, Row, line_of, position_at, screen_lines, text_line, width};
 use crate::search::{Action, Search, find_all};
-use crate::suggest::{MAX_NAMES, Suggest};
+use crate::suggest::{MAX_OFFERS, Offers, Suggest};
 
 /// Ticks (100 ms each) without typing before an automatic save.
 pub const SAVE_AFTER_TICKS: usize = 8;
@@ -42,6 +45,10 @@ const LIST_WIDTH: u16 = 14;
 const TASKS_HEIGHT: u16 = 6;
 const MIN_PAGES_ROWS: u16 = 5;
 const WHEEL_LINES: usize = 3;
+/// The width of the box of links where there is room, and the columns beside
+/// the text in it: the borders, the marker, the kind of link and the gaps.
+const LINK_BOX_WIDTH: u16 = 60;
+const LINK_BOX_SIDES: usize = 12;
 const STALE: &str = "Nothing to undo: this page was changed from another page";
 
 /// The three columns of the screen. The right one holds two boxes.
@@ -71,6 +78,8 @@ pub enum Mode {
 }
 
 pub enum Popup {
+    /// The links of a block, to open one.
+    Links { links: Vec<Link>, selected: usize },
     Rename {
         input: LineInput,
         error: Option<String>,
@@ -97,18 +106,18 @@ pub struct Section {
     pub kind: SectionKind,
     /// The blocks above a linked reference on its page, outermost first.
     /// Shown dim over its rows; never edited here.
-    pub above: Vec<String>,
+    pub above: Vec<(Uuid, String)>,
     /// Its blocks. Never empty: an empty section has one empty block.
     pub rows: Vec<Row>,
     pub dirty: bool,
 }
 
 impl Section {
-    fn new(kind: SectionKind, above: Vec<String>, text: &str) -> Self {
+    fn new(kind: SectionKind, above: Vec<(Uuid, String)>, blocks: Vec<Block>) -> Self {
         Self {
             kind,
             above,
-            rows: outline::rows_from_text(text),
+            rows: outline::rows_from_blocks(blocks),
             dirty: false,
         }
     }
@@ -118,15 +127,15 @@ impl Section {
             key,
             source,
             above,
-            text,
+            blocks,
         } = linked;
-        Self::new(SectionKind::Linked { key, source }, above, &text)
+        Self::new(SectionKind::Linked { key, source }, above, blocks)
     }
 
-    /// The text that is stored for this section.
+    /// The blocks that are stored for this section.
     #[must_use]
-    pub fn content(&self) -> String {
-        outline::text_from_rows(&self.rows)
+    pub fn blocks(&self) -> Vec<Block> {
+        outline::blocks_from_rows(&self.rows)
     }
 
     /// The handle of a linked reference. `None` for the page's own blocks.
@@ -183,7 +192,7 @@ pub enum DocLine {
 struct Remembered {
     /// The page as it should come back from the database. If it comes back
     /// different, it was changed from elsewhere and the rest is dropped.
-    expect: Vec<(String, String)>,
+    expect: Vec<(String, Vec<Block>)>,
     rows: Vec<Vec<Row>>,
     cursor: Place,
     top: usize,
@@ -213,6 +222,15 @@ pub struct Regions {
     pub status: Rect,
 }
 
+/// Where the box of links is on screen. Shared by drawing and the mouse.
+#[derive(Debug, Clone)]
+pub struct LinkBox {
+    pub frame: Rect,
+    /// The rows of links. The hint is on the row under it.
+    pub inside: Rect,
+    pub rows: Vec<LinkRow>,
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "independent facts about the screen, not one state"
@@ -236,6 +254,8 @@ pub struct Editor {
     /// In a block view there is one section only: the block, as a linked
     /// reference of the page it is on.
     pub sections: Vec<Section>,
+    /// What the block references on screen show.
+    pub targets: Targets,
     /// The page area shows one block of the page `page` alone.
     pub block_view: bool,
     /// The block of the block view was deleted: the whole page opens instead.
@@ -256,7 +276,7 @@ pub struct Editor {
     asked: u64,
     /// The block to put the cursor in once its page is open, and the words to
     /// put it at: a text result of the search.
-    jump: Option<(String, String)>,
+    jump: Option<(Uuid, String)>,
     /// Pages opened before this one, newest first. Offered for a link with no name yet.
     recent: Vec<String>,
     pub fullscreen: bool,
@@ -278,12 +298,11 @@ pub struct Editor {
     created: HashSet<String>,
     page_percent: u16,
     pub wrap: Wrap,
-    undo_key: KeyBind,
-    redo_key: KeyBind,
-    task_key: KeyBind,
+    keys: KeySet,
     /// Task tracking is on.
     tasks: bool,
     search_key: char,
+    left_click_asks: bool,
     /// Undo steps of the open page.
     history: History,
     /// The open page's undo steps were dropped: it changed while you were away.
@@ -308,6 +327,7 @@ impl Editor {
             children: Vec::new(),
             child: None,
             sections: Vec::new(),
+            targets: Targets::new(),
             block_view: false,
             gone: false,
             cursor: Place::default(),
@@ -332,11 +352,10 @@ impl Editor {
             created: HashSet::new(),
             page_percent: config.editor_width_percent,
             wrap: config.wrap,
-            undo_key: config.undo,
-            redo_key: config.redo,
-            task_key: config.task,
+            keys: config.keys,
             tasks: config.tasks,
             search_key: config.search,
+            left_click_asks: config.left_click_asks,
             history: History::default(),
             stale: false,
             clipboard: String::new(),
@@ -351,26 +370,21 @@ impl Editor {
     pub fn apply(&mut self, config: &Config) {
         self.page_percent = config.editor_width_percent;
         self.wrap = config.wrap;
-        (self.undo_key, self.redo_key) = (config.undo, config.redo);
-        (self.task_key, self.tasks) = (config.task, config.tasks);
+        (self.keys, self.tasks) = (config.keys, config.tasks);
         self.search_key = config.search;
+        self.left_click_asks = config.left_click_asks;
     }
 
     /// What the database should give back for the page as it is now.
-    fn expected(&self) -> Vec<(String, String)> {
+    fn expected(&self) -> Vec<(String, Vec<Block>)> {
         let sections = self.sections.iter().enumerate();
         sections
             .map(|(index, section)| {
-                // Through saving and loading until it no longer changes: a
-                // line that is only `-` comes back as an empty block.
-                let mut stored = section.content();
-                for _ in 0..8 {
-                    let again = outline::text_from_rows(&outline::rows_from_text(&stored));
-                    if again == stored {
-                        break;
-                    }
-                    stored = again;
-                }
+                // A line that is only `-` comes back as an empty block. At
+                // the end of a box that is only a place to type.
+                let mut stored = section.blocks();
+                let used = stored.iter().rposition(|b| !b.content.is_empty());
+                stored.truncate(used.map_or(0, |last| last + 1));
                 (self.section_title(index).to_string(), stored)
             })
             .collect()
@@ -409,7 +423,7 @@ impl Editor {
             .retain(|name| *name != left && *name != self.page);
         if !left.is_empty() && left != self.page {
             self.recent.insert(0, left);
-            self.recent.truncate(MAX_NAMES);
+            self.recent.truncate(MAX_OFFERS);
         }
         self.title = if parent(&self.page).is_some() {
             crumbs(&self.page)
@@ -419,10 +433,11 @@ impl Editor {
         self.children = tree(&self.page, &page.children);
         self.child = None;
         (self.block_view, self.gone) = (page.block, false);
+        self.targets = page.targets;
         self.sections = if page.block {
             Vec::new()
         } else {
-            vec![Section::new(SectionKind::Own, Vec::new(), &page.own)]
+            vec![Section::new(SectionKind::Own, Vec::new(), page.own)]
         };
         self.sections
             .extend(page.linked.into_iter().map(Section::linked));
@@ -440,9 +455,18 @@ impl Editor {
             .pages
             .remove(&(self.graph.id, self.page.clone()));
         self.stale = before.is_some();
+        let expected = self.expected();
+        let unchanged = |before: &Remembered| {
+            before.expect.len() == expected.len()
+                && before
+                    .expect
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.0 == b.0 && outline::same_blocks(&a.1, &b.1))
+        };
         match before {
             // Unchanged since you left: as you left it, to the letter.
-            Some(before) if before.expect == self.expected() => {
+            Some(before) if unchanged(&before) => {
                 for (section, rows) in self.sections.iter_mut().zip(before.rows) {
                     section.rows = rows;
                 }
@@ -456,10 +480,7 @@ impl Editor {
                 let own = &mut self.sections[0].rows;
                 // A journal opens ready to write: in a new block at its end.
                 if is_journal_name(&self.page) && own.last().is_some_and(|r| !r.text.is_empty()) {
-                    own.push(Row {
-                        depth: 0,
-                        text: String::new(),
-                    });
+                    own.push(Row::new(0, String::new()));
                 }
                 let row = if is_journal_name(&self.page) {
                     own.len() - 1
@@ -574,7 +595,7 @@ impl Editor {
     #[must_use]
     pub fn is_finished(&self, section: usize, row: usize) -> bool {
         self.tasks
-            && (section, row) != (self.cursor.section, self.cursor.row)
+            && !self.is_editing(section, row)
             && state_of(&self.sections[section].rows[row].text) == Some("DONE")
     }
 
@@ -633,11 +654,31 @@ impl Editor {
         section.above.len() + section.rows[row].depth
     }
 
+    /// Whether a block is being edited: EDIT mode, with the cursor in it.
+    /// Only that block is drawn for writing. The cursor's place alone is not
+    /// enough: a page keeps it while you move around in NAV mode.
+    #[must_use]
+    pub fn is_editing(&self, section: usize, row: usize) -> bool {
+        matches!(self.mode, Mode::Edit) && (section, row) == (self.cursor.section, self.cursor.row)
+    }
+
+    /// The part `line` of a block's text as it is drawn. The block being
+    /// edited is drawn as it is stored.
+    #[must_use]
+    pub fn shown(&self, section: usize, row: usize, line: Range<usize>) -> Shown {
+        let text = &self.sections[section].rows[row].text;
+        if self.is_editing(section, row) {
+            Shown::as_stored(&text[line])
+        } else {
+            Shown::new(text, line, &self.targets)
+        }
+    }
+
     /// The first line of a block above a linked reference, and whether the
     /// block has more lines.
     #[must_use]
     pub fn above_line(&self, section: usize, level: usize) -> (&str, bool) {
-        let text = &self.sections[section].above[level];
+        let (_, text) = &self.sections[section].above[level];
         let first = text.split('\n').next().unwrap_or_default();
         (first, first.len() < text.len())
     }
@@ -645,30 +686,19 @@ impl Editor {
     /// Whether a block's long lines continue on the next row.
     #[must_use]
     pub fn wraps(&self, section: usize, row: usize) -> bool {
-        if (section, row) == (self.cursor.section, self.cursor.row) {
+        if self.is_editing(section, row) {
             self.wrap.focused_block
         } else {
             self.wrap.blocks
         }
     }
 
-    /// The screen lines of a block. `focused` says whether to lay it out as
-    /// the block with the cursor.
-    fn lines(
-        &self,
-        section: usize,
-        row: usize,
-        focused: bool,
-        page_width: u16,
-    ) -> Vec<Range<usize>> {
-        let block = &self.sections[section].rows[row];
+    /// The screen lines of the block with the cursor, or of the block the
+    /// cursor is about to enter.
+    fn cursor_lines(&self, section: usize, row: usize, page_width: u16) -> Vec<Range<usize>> {
+        let text = &self.sections[section].rows[row].text;
         let (_, room) = Self::text_room(page_width, self.drawn_depth(section, row));
-        let wrap = if focused {
-            self.wrap.focused_block
-        } else {
-            self.wrap.blocks
-        };
-        screen_lines(&block.text, room, wrap)
+        screen_lines(text, room, self.wrap.focused_block)
     }
 
     /// The page area, row by row: one box per section.
@@ -685,9 +715,9 @@ impl Editor {
             doc.push(DocLine::Top(section, title.next().unwrap_or(0..0)));
             doc.extend(title.map(|part| DocLine::TitleRest(section, part)));
             doc.extend((0..s.above.len()).map(|level| DocLine::Above { section, level }));
-            for row in 0..s.rows.len() {
-                let focused = (section, row) == (self.cursor.section, self.cursor.row);
-                let lines = self.lines(section, row, focused, page_width).into_iter();
+            for (row, block) in s.rows.iter().enumerate() {
+                let (_, room) = Self::text_room(page_width, self.drawn_depth(section, row));
+                let lines = screen_lines(&block.text, room, self.wraps(section, row)).into_iter();
                 doc.extend(lines.enumerate().map(|(line, range)| DocLine::Text {
                     section,
                     row,
@@ -783,13 +813,13 @@ impl Editor {
     fn save_section(&mut self, index: usize, fx: &mut Vec<Effect>) {
         let section = &mut self.sections[index];
         section.dirty = false;
-        let text = section.content();
+        let blocks = section.blocks();
         fx.push(match &section.kind {
             SectionKind::Own => Effect::SavePage {
                 page: self.page.clone(),
-                text,
+                blocks,
             },
-            SectionKind::Linked { key, .. } => Effect::SaveLinked { key: *key, text },
+            SectionKind::Linked { key, .. } => Effect::SaveLinked { key: *key, blocks },
         });
     }
 
@@ -860,11 +890,88 @@ impl Editor {
         self.loading = true;
     }
 
-    fn follow_reference(&mut self, fx: &mut Vec<Effect>) {
-        match reference_at(&self.row().text, self.cursor.at) {
-            Some(name) => self.go(name, true, fx),
-            None => self.set_alert("No reference under the cursor".into()),
+    /// Asks which link of a block to open, with one of them chosen already.
+    /// Every way of opening a link goes through here, and `open_link` runs
+    /// only after the answer.
+    fn ask_link(&mut self, text: &str, chosen: Option<&Link>) {
+        let links = offered(text);
+        if links.is_empty() {
+            self.set_alert("No link in this block".into());
+            return;
         }
+        let chosen = links.iter().position(|l| chosen.is_some_and(|c| c.same(l)));
+        self.popup = Some(Popup::Links {
+            links,
+            selected: chosen.unwrap_or(0),
+        });
+    }
+
+    /// Opens a link of the box, and closes the box.
+    fn open_link(&mut self, chosen: usize, fx: &mut Vec<Effect>) {
+        let Some(Popup::Links { mut links, .. }) = self.popup.take() else {
+            return;
+        };
+        match links.swap_remove(chosen) {
+            Link::Page(name) if self.shows(&name) => {
+                self.set_alert("This page is already open".into());
+            }
+            Link::Page(name) => self.go(name, true, fx),
+            Link::Block(id) => self.open_block(id, fx),
+            Link::Web(address) => fx.push(Effect::OpenWeb { address }),
+        }
+    }
+
+    /// The box of links on screen: its frame, the room inside for the rows,
+    /// and the rows that are in view.
+    #[must_use]
+    pub fn link_box(&self, size: (u16, u16)) -> Option<LinkBox> {
+        let Some(Popup::Links { links, selected }) = &self.popup else {
+            return None;
+        };
+        let width = LINK_BOX_WIDTH.min(size.0);
+        let room = usize::from(width).saturating_sub(LINK_BOX_SIDES);
+        let mut rows = link_rows(links, &self.targets, room.max(1));
+        // The rows, the hint under them, and the borders.
+        let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+        let height = height.saturating_add(3).min(size.1);
+        let frame = Rect::new((size.0 - width) / 2, (size.1 - height) / 2, width, height);
+        let inside = Rect {
+            height: height.saturating_sub(3),
+            ..frame.inner(Margin::new(1, 1))
+        };
+        let view = rows_in_view(&rows, *selected, usize::from(inside.height));
+        rows.truncate(view.end);
+        rows.drain(..view.start);
+        Some(LinkBox {
+            frame,
+            inside,
+            rows,
+        })
+    }
+
+    /// Puts the selection on the app's clipboard, and deletes it if `cut`.
+    /// With nothing selected, copying takes a reference to the block.
+    fn copy(&mut self, cut: bool) {
+        if let Some(selected) = self.selection() {
+            self.clipboard = self.row().text[selected].to_string();
+            if cut {
+                self.delete_selection();
+            }
+        } else if !cut {
+            self.copy_reference();
+        }
+    }
+
+    /// Puts a reference to the block with the cursor on the app's clipboard.
+    fn copy_reference(&mut self) {
+        let row = self.row();
+        // An empty block may not be stored, so nothing can point at it.
+        if row.text.trim().is_empty() {
+            self.set_alert("An empty block can't be referred to".into());
+            return;
+        }
+        self.clipboard = block_ref_text(row.id);
+        self.set_alert("Copied a reference to this block".into());
     }
 
     /// Whether the page area shows the whole page `name`. A block view of
@@ -874,39 +981,32 @@ impl Editor {
     }
 
     /// Opens a block view. Input waits for the reply.
-    fn open_block(&mut self, target: Target, fx: &mut Vec<Effect>) {
+    fn open_block(&mut self, block: Uuid, fx: &mut Vec<Effect>) {
+        // The block of a block view is open already.
+        if self.block_view && self.sections[0].rows[0].id == block {
+            self.set_alert("This block is already open".into());
+            return;
+        }
         self.flush(fx);
         // From one block view to the next, back still leads out of them.
         if !self.block_view {
             self.back.push(self.page.clone());
         }
         fx.push(Effect::OpenBlock {
-            target,
+            block,
             leave: self.page.clone(),
         });
         self.loading = true;
     }
 
-    /// Opens the block view of a block on screen. The block is found by
-    /// its number in the stored text, so the rows up to it must be stored
-    /// one block each.
+    /// Opens the block view of a block on screen.
     fn open_row(&mut self, section: usize, row: usize, fx: &mut Vec<Effect>) {
-        let rows = &self.sections[section].rows[..=row];
-        if rows[row].text.trim().is_empty() {
+        let block = &self.sections[section].rows[row];
+        if block.text.trim().is_empty() {
             self.set_alert("An empty block can't be opened".into());
             return;
         }
-        // The block of a block view is open already.
-        if self.block_view && row == 0 {
-            return;
-        }
-        let stored = outline::rows_from_text(&outline::text_from_rows(rows));
-        if stored.len() == rows.len() {
-            let key = self.sections[section].key();
-            self.open_block(Target::Row { key, row }, fx);
-        } else {
-            self.set_alert(Error::NotFound.to_string());
-        }
+        self.open_block(block.id, fx);
     }
 
     /// Opens the whole page a linked reference is on, with the cursor in
@@ -916,23 +1016,16 @@ impl Editor {
             return;
         };
         let source = source.clone();
-        self.jump = Some((self.sections[section].rows[0].text.clone(), String::new()));
+        self.jump = Some((self.sections[section].rows[0].id, String::new()));
         self.go(source, remember, fx);
     }
 
     /// One level out of a block view: the parent's block view, or the
     /// whole page from the top block.
     fn zoom_out(&mut self, fx: &mut Vec<Effect>) {
-        match (&self.sections[0].kind, self.sections[0].above.len()) {
-            (SectionKind::Linked { .. }, 0) => self.open_source(0, false, fx),
-            (SectionKind::Linked { key, .. }, levels) => {
-                let target = Target::Above {
-                    key: *key,
-                    level: levels - 1,
-                };
-                self.open_block(target, fx);
-            }
-            (SectionKind::Own, _) => {}
+        match self.sections[0].above.last() {
+            Some((parent, _)) => self.open_block(*parent, fx),
+            None => self.open_source(0, false, fx),
         }
     }
 
@@ -1076,25 +1169,27 @@ impl Editor {
     /// Tab and Esc are theirs; typing goes on and the list follows.
     fn edit_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
         let cmd_enter = key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SUPER;
-        if cmd_enter || self.task_key.matches(key) {
+        if cmd_enter || self.keys.task.matches(key) {
             self.suggest = None;
             self.next_task_state();
             return;
         }
-        if let Some(suggest) = &mut self.suggest {
+        if let Some(suggest) = self.suggest.as_mut().filter(|s| s.is_shown()) {
+            let choose = suggest.rows() > 0;
             match key.code {
-                KeyCode::Up | KeyCode::Down => suggest.step(key.code == KeyCode::Down),
-                KeyCode::Enter | KeyCode::Tab => self.accept_suggestion(),
+                KeyCode::Up | KeyCode::Down if choose => suggest.step(key.code == KeyCode::Down),
+                KeyCode::Enter | KeyCode::Tab if choose => self.accept_suggestion(),
                 KeyCode::Esc => self.suggest = None,
-                _ => {}
+                _ => return self.write_key(key, size, fx),
             }
-            if matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Tab | KeyCode::Esc
-            ) {
-                return;
-            }
+            return;
         }
+        self.write_key(key, size, fx);
+    }
+
+    /// A key in EDIT mode that is not for the suggestions: it changes the
+    /// text or moves the cursor, and the suggestions follow.
+    fn write_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
         self.text_key(key, size, fx);
         let plain = !key
             .modifiers
@@ -1137,23 +1232,29 @@ impl Editor {
         };
         let query = typed.name.trim().to_string();
         self.asked += 1;
-        // Nothing typed yet: the pages opened last. Else the old names stay
-        // until the answer comes, so the list doesn't flicker.
-        let names = match self.suggest.take() {
-            _ if query.is_empty() => self.recent.clone(),
-            Some(old) => old.names,
-            None => Vec::new(),
+        let block = typed.form == LinkForm::Block;
+        // No page name typed yet: the pages opened last. Else the old rows
+        // stay until the answer comes, so the list doesn't flicker.
+        let ask = block || !query.is_empty();
+        let offers = match self.suggest.take() {
+            _ if !ask => Offers::Pages(self.recent.clone()),
+            Some(old) if block == (old.typed.form == LinkForm::Block) => old.offers,
+            _ if block => Offers::Blocks(BlockOffers::default()),
+            _ => Offers::Pages(Vec::new()),
         };
         self.suggest = Some(Suggest {
             typed,
-            names,
+            offers,
             selected: 0,
             waiting: self.asked,
         });
-        if !query.is_empty() {
-            fx.push(Effect::Suggest {
-                id: self.asked,
-                query,
+        if ask {
+            let id = self.asked;
+            fx.push(if block {
+                let inside = self.row().id;
+                Effect::SuggestBlocks { id, query, inside }
+            } else {
+                Effect::Suggest { id, query }
             });
         }
     }
@@ -1170,13 +1271,19 @@ impl Editor {
         if start > at || !text.is_char_boundary(start) {
             return;
         }
-        // Inside a link that was already closed: its `]]` is replaced too.
-        let closed = suggest.typed.form != LinkForm::Tag && text[at..].starts_with("]]");
-        let end = if closed { at + 2 } else { at };
+        // Inside a link that was already closed: its end is replaced too.
+        let close = suggest.typed.form.close();
+        let closed = text[at..].starts_with(close);
+        let end = if closed { at + close.len() } else { at };
         self.edit(Kind::Structure, |rows, cursor| {
             rows[cursor.row].text.replace_range(start..end, &link);
             cursor.at = start + link.len();
         });
+        // Its text is known, so it needn't wait for the next save to show.
+        if let Offers::Blocks(mut found) = suggest.offers {
+            let hit = found.blocks.swap_remove(suggest.selected);
+            self.targets.insert(hit.block, hit.content);
+        }
     }
 
     // ---- Search --------------------------------------------------------
@@ -1202,9 +1309,9 @@ impl Editor {
                 self.search = None;
                 self.go(name, true, fx);
             }
-            Action::Jump { page, content } => {
+            Action::Jump { page, block } => {
                 let query = self.search.take().map(|s| s.query().to_string());
-                self.jump = Some((content, query.unwrap_or_default()));
+                self.jump = Some((block, query.unwrap_or_default()));
                 if self.shows(&page) {
                     self.land();
                 } else {
@@ -1216,18 +1323,21 @@ impl Editor {
 
     /// Puts the cursor at the search result that was opened, ready to edit.
     fn land(&mut self) {
-        let Some((content, query)) = self.jump.take() else {
+        let Some((block, query)) = self.jump.take() else {
             return;
         };
         if self.block_view {
             return;
         }
         self.settle();
-        let Some(row) = self.sections[0].rows.iter().position(|r| r.text == content) else {
+        let rows = &self.sections[0].rows;
+        let Some(row) = rows.iter().position(|r| r.id == block) else {
             return;
         };
         let words: Vec<&str> = query.split_whitespace().collect();
-        let at = find_all(&content, &words).first().map_or(0, |m| m.start);
+        let at = find_all(&rows[row].text, &words)
+            .first()
+            .map_or(0, |m| m.start);
         self.cursor = Place {
             section: 0,
             row,
@@ -1237,20 +1347,50 @@ impl Editor {
         self.mode = Mode::Edit;
     }
 
+    /// The keys that can be changed, and the built-in Cmd+Z and Cmd+Shift+Z
+    /// after them. `false` if `key` is none of them.
+    fn set_key(&mut self, key: KeyEvent, fx: &mut Vec<Effect>) -> bool {
+        let keys = self.keys;
+        if keys.cut.matches(key) {
+            self.copy(true);
+        } else if keys.copy.matches(key) {
+            self.copy(false);
+        } else if keys.paste.matches(key) {
+            self.insert(&self.clipboard.clone());
+        } else if keys.open_link.matches(key) {
+            let (text, at) = (self.row().text.clone(), self.cursor.at);
+            self.ask_link(&text, link_near(&text, at).as_ref());
+        } else if keys.open_block.matches(key) {
+            let Place { section, row, .. } = self.cursor;
+            self.open_row(section, row, fx);
+        } else if keys.back.matches(key) {
+            // `go` stays when that page is the open one: on to the next.
+            while !self.loading
+                && let Some(previous) = self.back.pop()
+            {
+                self.go(previous, false, fx);
+            }
+        } else if keys.undo.matches(key) {
+            self.undo(false);
+        } else if keys.redo.matches(key) {
+            self.undo(true);
+        } else if KeyBind::CMD_UNDO.matches(key) {
+            self.undo(false);
+        } else if KeyBind::CMD_REDO.matches(key) {
+            self.undo(true);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn text_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let page_width = self.regions(size).page.width;
         let page_rows = usize::from(self.regions(size).page.height.max(1));
-        // The keys that were set, then Cmd+Z and Cmd+Shift+Z.
-        let set = [self.undo_key, self.redo_key];
-        let known = [set, [KeyBind::CMD_UNDO, KeyBind::CMD_REDO]];
-        if let Some([_, redo]) = known
-            .iter()
-            .find(|pair| pair.iter().any(|k| k.matches(key)))
-        {
-            self.undo(redo.matches(key));
+        if self.set_key(key, fx) {
             return;
         }
         match key.code {
@@ -1259,29 +1399,6 @@ impl Editor {
                 self.save(false, fx);
                 self.mode = Mode::Nav(Column::Editor);
             }
-            // Terminals send Ctrl-] as Ctrl-5.
-            KeyCode::Char(']' | '5') if ctrl => self.follow_reference(fx),
-            KeyCode::Char('o') if ctrl => {
-                // `go` stays when that page is the open one: on to the next.
-                while !self.loading
-                    && let Some(previous) = self.back.pop()
-                {
-                    self.go(previous, false, fx);
-                }
-            }
-            KeyCode::Char('b') if ctrl => {
-                let Place { section, row, .. } = self.cursor;
-                self.open_row(section, row, fx);
-            }
-            KeyCode::Char('c' | 'x') if ctrl => {
-                if let Some(selected) = self.selection() {
-                    self.clipboard = self.row().text[selected].to_string();
-                    if key.code == KeyCode::Char('x') {
-                        self.delete_selection();
-                    }
-                }
-            }
-            KeyCode::Char('y') if ctrl => self.insert(&self.clipboard.clone()),
             KeyCode::Char('k') if ctrl => {
                 // To the end of the line; at the end, the line break itself.
                 let (text, at) = (&self.row().text, self.cursor.at);
@@ -1422,7 +1539,7 @@ impl Editor {
         }
         let field = match (&mut self.popup, &mut self.mode) {
             (Some(Popup::Rename { input, .. }), _) => Some(input),
-            (Some(Popup::Merge { .. }), _) => return,
+            (Some(Popup::Merge { .. } | Popup::Links { .. }), _) => return,
             (None, Mode::Graphs { input, .. }) => input.as_mut(),
             _ => None,
         };
@@ -1496,7 +1613,7 @@ impl Editor {
         };
         let Place { section, row, at } = self.cursor;
         let text = &self.sections[section].rows[row].text;
-        let lines = self.lines(section, row, true, page_width);
+        let lines = self.cursor_lines(section, row, page_width);
         let line = line_of(&lines, at);
         if !matches!(to, KeyCode::Up | KeyCode::Down) {
             self.goal = None;
@@ -1521,7 +1638,7 @@ impl Editor {
                     // The same column, on the nearest line of that block.
                     let Place { section, row, .. } = self.cursor;
                     let text = &self.sections[section].rows[row].text;
-                    let lines = self.lines(section, row, true, page_width);
+                    let lines = self.cursor_lines(section, row, page_width);
                     let line = if down { 0 } else { lines.len() - 1 };
                     self.cursor.at = position_at(text, &lines, line, x);
                     self.goal = Some(x);
@@ -1745,6 +1862,13 @@ impl Editor {
                 self.popup = None;
                 self.loading = true;
             }
+            (Some(Popup::Links { .. }), KeyCode::Up | KeyCode::Down) => {
+                self.choose_link(key.code == KeyCode::Down);
+            }
+            (Some(Popup::Links { selected, .. }), KeyCode::Enter) => {
+                let chosen = *selected;
+                self.open_link(chosen, fx);
+            }
             _ => {}
         }
     }
@@ -1752,7 +1876,14 @@ impl Editor {
     // ---- Mouse ---------------------------------------------------------
 
     pub fn mouse(&mut self, mouse: MouseEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
-        if self.loading || self.popup.is_some() || self.search.is_some() {
+        if self.loading || self.search.is_some() {
+            return;
+        }
+        if let Some(links) = self.link_box(size) {
+            self.link_box_mouse(mouse, &links, fx);
+            return;
+        }
+        if self.popup.is_some() {
             return;
         }
         if self.leave_deleted_block(fx) {
@@ -1764,7 +1895,7 @@ impl Editor {
             self.child = None;
         }
         let regions = self.regions(size);
-        let at = ratatui::layout::Position::new(mouse.column, mouse.row);
+        let at = Position::new(mouse.column, mouse.row);
         let (in_journals, in_pages, in_page) = (
             regions.journals.contains(at),
             regions.pages.contains(at),
@@ -1830,15 +1961,98 @@ impl Editor {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if in_page => {
-                self.click_page(mouse, regions.page, size, fx);
+                let link = self.link_under(mouse, regions.page);
+                match link.filter(|_| self.left_click_asks) {
+                    Some((text, link)) => self.ask_link(&text, Some(&link)),
+                    None => self.click_page(mouse, regions.page, size, fx),
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) if in_page => {
+                if let Some((text, link)) = self.link_under(mouse, regions.page) {
+                    self.ask_link(&text, Some(&link));
+                }
             }
             _ => {}
         }
     }
 
-    /// A click in the page area: on a link, a row of the hierarchy list or a
-    /// part of the title it opens that page; elsewhere in the text it puts
-    /// the cursor there.
+    /// Moves the choice in the box of links.
+    fn choose_link(&mut self, down: bool) {
+        if let Some(Popup::Links { links, selected }) = &mut self.popup {
+            *selected = if down {
+                (*selected + 1).min(links.len() - 1)
+            } else {
+                selected.saturating_sub(1)
+            };
+        }
+    }
+
+    /// The mouse while the box of links is open: a click on a row opens that
+    /// link, a click outside closes the box, and the wheel moves the choice.
+    fn link_box_mouse(&mut self, mouse: MouseEvent, links: &LinkBox, fx: &mut Vec<Effect>) {
+        let at = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::ScrollDown => self.choose_link(true),
+            MouseEventKind::ScrollUp => self.choose_link(false),
+            MouseEventKind::Down(_) if !links.frame.contains(at) => self.popup = None,
+            MouseEventKind::Down(MouseButton::Left) if links.inside.contains(at) => {
+                let row = links.rows.get(usize::from(mouse.row - links.inside.y));
+                if let Some(link) = row.map(|row| row.link) {
+                    self.open_link(link, fx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The link under the mouse, and the text of the block it is in. Only
+    /// when the pointer is on the link itself, not beside it.
+    fn link_under(&self, mouse: MouseEvent, page: Rect) -> Option<(String, Link)> {
+        let clicked = self.top + usize::from(mouse.row - page.y);
+        let column = usize::from(mouse.column - page.x);
+        // The text of the block, the part of it on this row, the column where
+        // that part starts, and how far it is scrolled sideways.
+        let (text, part, start, scrolled) = match self.doc(page.width).into_iter().nth(clicked)? {
+            DocLine::Text {
+                section,
+                row,
+                range,
+                ..
+            } => {
+                let depth = self.drawn_depth(section, row);
+                let start = Self::text_room(page.width, depth).0 + MARKER;
+                let scrolled = if self.is_editing(section, row) {
+                    self.hscroll
+                } else {
+                    0
+                };
+                let text = &self.sections[section].rows[row].text;
+                (text, range, start, scrolled)
+            }
+            DocLine::Above { section, level } => {
+                let (first, _) = self.above_line(section, level);
+                let start = Self::text_room(page.width, level).0;
+                (
+                    &self.sections[section].above[level].1,
+                    0..first.len(),
+                    start,
+                    0,
+                )
+            }
+            _ => return None,
+        };
+        let shown = &text[part.clone()];
+        let x = column.checked_sub(usize::from(TEXT_INDENT) + start)? + scrolled;
+        if x >= width(shown) {
+            return None;
+        }
+        let link = link_at(text, part.start + byte_at(shown, x))?;
+        Some((text.clone(), link))
+    }
+
+    /// A left click in the page area. On a row of the hierarchy list, a part
+    /// of a title, a row above a linked reference or the `- ` of a block it
+    /// opens that page or block. In the text it puts the cursor there.
     fn click_page(
         &mut self,
         mouse: MouseEvent,
@@ -1873,43 +2087,28 @@ impl Editor {
                 }
                 return;
             }
-            // A block above a linked reference: a link in it opens that
-            // page, the rest of it opens the block alone.
             Some(DocLine::Above { section, level }) => {
-                let (indent, _) = Self::text_room(width, level);
-                let (line, _) = self.above_line(section, level);
-                let opens = column
-                    .checked_sub(usize::from(TEXT_INDENT) + indent)
-                    .filter(|x| *x < self::width(line))
-                    .and_then(|x| reference_at(line, byte_at(line, x)));
-                match (opens, &self.sections[section].kind) {
-                    (Some(name), _) => self.go(name, true, fx),
-                    (None, SectionKind::Linked { key, .. }) => {
-                        self.open_block(Target::Above { key: *key, level }, fx);
-                    }
-                    (None, SectionKind::Own) => {}
-                }
+                self.open_block(self.sections[section].above[level].0, fx);
                 return;
             }
             _ => return,
         };
-        let focused = (section, row) == (self.cursor.section, self.cursor.row);
-        let lines = self.lines(section, row, focused, width);
-        let block = &self.sections[section].rows[row];
-        let (indent, _) = Self::text_room(width, self.drawn_depth(section, row));
+        let text = &self.sections[section].rows[row].text;
+        let (indent, room) = Self::text_room(width, self.drawn_depth(section, row));
         let text_x = usize::from(TEXT_INDENT) + indent + MARKER;
         // The `- ` of a block opens the block alone.
         if line == 0 && (text_x - MARKER..text_x).contains(&column) {
             self.open_row(section, row, fx);
             return;
         }
-        let scrolled = if focused { self.hscroll } else { 0 };
+        let scrolled = if self.is_editing(section, row) {
+            self.hscroll
+        } else {
+            0
+        };
         let x = column.saturating_sub(text_x) + scrolled;
-        let at = position_at(&block.text, &lines, line, x);
-        if let Some(name) = reference_at(&block.text, at) {
-            self.go(name, true, fx);
-            return;
-        }
+        let lines = screen_lines(text, room, self.wraps(section, row));
+        let at = position_at(text, &lines, line, x);
         self.settle();
         self.focus_section(section, fx);
         self.cursor = Place { section, row, at };
@@ -1924,12 +2123,14 @@ impl Editor {
     fn keep_cursor_visible(&mut self, size: (u16, u16)) {
         let regions = self.regions(size);
         let Place { section, row, at } = self.cursor;
-        let lines = self.lines(section, row, true, regions.page.width);
+        let lines = self.cursor_lines(section, row, regions.page.width);
         let line = line_of(&lines, at);
         // A hidden page area (full screen on a list) keeps its scroll position.
         if regions.page.width > 0 {
             let doc = self.doc(regions.page.width);
-            let shown = doc.iter().position(|l| match (l, self.child) {
+            // In NAV mode the cursor's block may have fewer rows than while it
+            // is edited: its last one then stands for the cursor's.
+            let shown = doc.iter().rposition(|l| match (l, self.child) {
                 (DocLine::Child(row), Some(child)) => *row == child,
                 (
                     DocLine::Text {
@@ -1939,7 +2140,7 @@ impl Editor {
                         ..
                     },
                     None,
-                ) => (*s, *r, *n) == (section, row, line),
+                ) => (*s, *r) == (section, row) && *n <= line,
                 _ => false,
             });
             let rows = usize::from(regions.page.height);
@@ -2000,9 +2201,9 @@ impl Editor {
                     search.receive(id, found);
                 }
             }
-            Reply::Suggested { id, names } => {
+            Reply::Suggested { id, offers } => {
                 if let Some(suggest) = self.suggest.as_mut().filter(|s| s.waiting == id) {
-                    (suggest.names, suggest.selected) = (names, 0);
+                    (suggest.offers, suggest.selected) = (offers, 0);
                 }
             }
             Reply::Stay => {
@@ -2036,8 +2237,10 @@ impl Editor {
                 created,
                 removed,
                 lists,
+                targets,
             } => {
                 self.lists = lists;
+                self.targets = targets;
                 self.created.extend(created);
                 for page in removed {
                     // Pages that only existed during this visit vanish silently.
@@ -2129,13 +2332,4 @@ fn fit(start: &mut usize, target: usize, len: usize) {
     } else if len > 0 && target >= *start + len {
         *start = target + 1 - len;
     }
-}
-
-/// The page referenced at position `at` of a block's text, if any.
-fn reference_at(text: &str, at: usize) -> Option<String> {
-    // Inclusive end: the cursor right after `]]` still counts.
-    ref_spans(text)
-        .into_iter()
-        .find(|span| span.range.start <= at && at <= span.range.end)
-        .map(|span| span.name)
 }

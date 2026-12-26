@@ -11,6 +11,7 @@ pub mod config;
 pub mod editor;
 pub mod history;
 pub mod input;
+pub mod links;
 pub mod options;
 pub mod outline;
 pub mod search;

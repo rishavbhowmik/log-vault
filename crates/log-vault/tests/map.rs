@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 /// a rule written a second time. This number only goes down: merge a copy
 /// into its owner, then lower it. A new copy that must stay takes the place
 /// of another one.
-const MAX_COPIES: usize = 48;
+const MAX_COPIES: usize = 47;
 
 const SECTION: &str = "## Where rules live";
 /// The words that say what kind of copy an "Also written in" entry is.

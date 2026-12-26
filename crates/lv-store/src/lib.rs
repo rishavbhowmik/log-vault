@@ -10,12 +10,20 @@ mod write;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use lv_core::{Block, is_under, name_key};
+use lv_core::{Block, Uuid, is_under, name_key};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub use search::{MIN_SEARCH_CHARS, TextHit};
+pub use search::{BlockOffers, MIN_SEARCH_CHARS, TextHit};
 
+/// The number of a row, used inside the database only. A block also has an
+/// id of its own, a [`Uuid`]: that is what the app and `((id))` know it by.
 pub type Id = i64;
+
+/// A random id for a new block. The only place that makes one.
+#[must_use]
+pub fn new_block_id() -> Uuid {
+    Uuid::new_v4()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -80,6 +88,7 @@ pub struct PageInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBlock {
     pub id: Id,
+    pub uuid: Uuid,
     pub parent: Option<Id>,
     pub position: i64,
     pub depth: usize,
@@ -92,18 +101,9 @@ pub struct LinkedRef {
     /// The referencing block.
     pub root: Id,
     /// The blocks above it, outermost first: its parent last. Each with its id.
-    pub above: Vec<(Id, String)>,
+    pub above: Vec<(Uuid, String)>,
     /// That block and its children, depths relative to the root.
     pub blocks: Vec<Block>,
-}
-
-/// Where [`Db::load_block`] starts counting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Start<'a> {
-    /// The first block of the page with this name.
-    Page(&'a str),
-    /// This block.
-    Block(Id),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +152,7 @@ pub struct Db {
 
 /// The shape of the tables, and what counts as a link in the reference
 /// index. A database with another number is refused.
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "5";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -170,11 +170,15 @@ CREATE TABLE page (
 );
 CREATE TABLE block (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid      BLOB NOT NULL,
     page_id   INTEGER NOT NULL REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
     parent_id INTEGER REFERENCES block(id) DEFERRABLE INITIALLY DEFERRED,
     position  INTEGER NOT NULL,
-    content   TEXT NOT NULL
+    content   TEXT NOT NULL,
+    edited    INTEGER
 );
+CREATE INDEX block_uuid ON block(uuid);
+CREATE INDEX block_edited ON block(edited) WHERE edited IS NOT NULL;
 CREATE INDEX block_page ON block(page_id);
 CREATE INDEX block_parent ON block(parent_id);
 CREATE TABLE block_ref (
@@ -183,6 +187,12 @@ CREATE TABLE block_ref (
     PRIMARY KEY (block_id, page_id)
 ) WITHOUT ROWID;
 CREATE INDEX block_ref_page ON block_ref(page_id);
+CREATE TABLE block_link (
+    block_id INTEGER NOT NULL REFERENCES block(id) ON DELETE CASCADE,
+    target   BLOB NOT NULL,
+    PRIMARY KEY (block_id, target)
+) WITHOUT ROWID;
+CREATE INDEX block_link_target ON block_link(target);
 INSERT INTO meta VALUES ('app', 'log-vault');
 ";
 
@@ -467,19 +477,13 @@ impl Db {
     }
 
     /// One block alone, as a linked reference shows it: the blocks above it,
-    /// and it with everything under it. The block is the one `skip` blocks
-    /// after `start`, in the order of its page.
+    /// and it with everything under it.
     ///
     /// # Errors
     /// `NotFound` if there is no such block in `graph`.
-    pub fn load_block(&self, graph: Id, start: Start, skip: usize) -> Result<LinkedGroup> {
-        let (page, first) = match start {
-            Start::Page(name) => {
-                let found = page_named(&self.conn, graph, name)?;
-                (found.ok_or(Error::NotFound)?.0, None)
-            }
-            Start::Block(id) => (block_page(&self.conn, graph, id)?, Some(id)),
-        };
+    pub fn load_block(&self, graph: Id, block: Uuid) -> Result<LinkedGroup> {
+        let id = block_id(&self.conn, graph, block)?.ok_or(Error::NotFound)?;
+        let page = block_page(&self.conn, graph, id)?;
         let source = self.conn.query_row(
             "SELECT name, is_journal FROM page WHERE id = ?1",
             [page],
@@ -491,14 +495,8 @@ impl Db {
             },
         )?;
         let blocks = load_blocks(&self.conn, page)?;
-        let from = match first {
-            Some(id) => blocks.iter().position(|b| b.id == id),
-            None => Some(0),
-        };
-        let at = from.ok_or(Error::NotFound)? + skip;
-        if at >= blocks.len() {
-            return Err(Error::NotFound);
-        }
+        let at = blocks.iter().position(|b| b.id == id);
+        let at = at.ok_or(Error::NotFound)?;
         let mut path = Vec::new();
         for (i, block) in blocks[..at].iter().enumerate() {
             path.truncate(block.depth);
@@ -507,6 +505,28 @@ impl Db {
         path.truncate(blocks[at].depth);
         let refs = vec![reference(&blocks, at, &path)];
         Ok(LinkedGroup { source, refs })
+    }
+
+    /// The texts of the blocks with these ids. An id without a block in
+    /// `graph` is left out.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn block_texts(
+        &self,
+        graph: Id,
+        ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<HashMap<Uuid, String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT content FROM block WHERE id = ?1")?;
+        let mut texts = HashMap::new();
+        for uuid in ids {
+            if let Some(id) = block_id(&self.conn, graph, uuid)? {
+                texts.insert(uuid, stmt.query_row([id], |r| r.get(0))?);
+            }
+        }
+        Ok(texts)
     }
 
     /// Blocks on other pages that reference `page`, top-most only, grouped by
@@ -619,6 +639,18 @@ fn page_id(conn: &Connection, graph: Id, name: &str) -> Result<Option<Id>> {
     Ok(page_named(conn, graph, name)?.map(|(id, _)| id))
 }
 
+/// The row of the block of `graph` with this id. Two graphs may hold the same
+/// id (one export imported twice), so the graph is always asked for.
+fn block_id(conn: &Connection, graph: Id, block: Uuid) -> Result<Option<Id>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT b.id FROM block b JOIN page p ON p.id = b.page_id
+         WHERE b.uuid = ?1 AND p.graph_id = ?2",
+    )?;
+    Ok(stmt
+        .query_row(params![block.as_bytes(), graph], |r| r.get(0))
+        .optional()?)
+}
+
 /// The page a block of `graph` is on.
 ///
 /// # Errors
@@ -660,7 +692,7 @@ fn children(conn: &Connection, graph: Id, name: &str) -> Result<Vec<(Id, String)
 /// A page's blocks in document order (parents before children, siblings by position).
 fn load_blocks(conn: &Connection, page: Id) -> Result<Vec<StoredBlock>> {
     let mut stmt = conn
-        .prepare("SELECT id, parent_id, position, content FROM block WHERE page_id = ?1 ORDER BY position DESC, id DESC")?;
+        .prepare("SELECT id, parent_id, position, content, uuid FROM block WHERE page_id = ?1 ORDER BY position DESC, id DESC")?;
     let mut children: HashMap<Option<Id>, Vec<StoredBlock>> = HashMap::new();
     let rows = stmt.query_map([page], |r| {
         Ok(StoredBlock {
@@ -669,6 +701,7 @@ fn load_blocks(conn: &Connection, page: Id) -> Result<Vec<StoredBlock>> {
             position: r.get(2)?,
             depth: 0,
             content: r.get(3)?,
+            uuid: Uuid::from_bytes(r.get(4)?),
         })
     })?;
     for row in rows {
@@ -696,11 +729,12 @@ fn reference(blocks: &[StoredBlock], at: usize, path: &[usize]) -> LinkedRef {
         root: blocks[at].id,
         above: path
             .iter()
-            .map(|i| (blocks[*i].id, blocks[*i].content.clone()))
+            .map(|i| (blocks[*i].uuid, blocks[*i].content.clone()))
             .collect(),
         blocks: blocks[at..subtree_end(blocks, at)]
             .iter()
             .map(|b| Block {
+                id: Some(b.uuid),
                 depth: b.depth - base,
                 content: b.content.clone(),
             })

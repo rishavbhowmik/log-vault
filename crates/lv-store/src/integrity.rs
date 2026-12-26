@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use lv_core::{extract_refs, is_journal_name, is_valid_name, name_key};
+use lv_core::{Uuid, block_refs, extract_refs, is_journal_name, is_valid_name, name_key};
 
 use crate::{Db, Id, load_blocks};
 
@@ -52,6 +52,7 @@ impl Db {
             .map(|(id, _, _, key)| (key.as_str(), *id))
             .collect();
         let open = open.map(name_key);
+        let mut ids: HashSet<Uuid> = HashSet::new();
 
         for (page, name, is_journal, key) in &pages {
             if !is_valid_name(name)
@@ -85,6 +86,24 @@ impl Db {
             // The index equals what the text says, and every referenced
             // name has a page.
             for block in &blocks {
+                // One id, one block.
+                if !ids.insert(block.uuid) {
+                    return Ok(Err(format!("two blocks have the id {}", block.uuid)));
+                }
+                // The index of block references equals what the text says.
+                let written: BTreeSet<Uuid> =
+                    block_refs(&block.content).iter().map(|r| r.id).collect();
+                let linked: BTreeSet<Uuid> = conn
+                    .prepare_cached("SELECT target FROM block_link WHERE block_id = ?1")?
+                    .query_map([block.id], |r| r.get(0).map(Uuid::from_bytes))?
+                    .collect::<rusqlite::Result<_>>()?;
+                if linked != written {
+                    return Ok(Err(format!(
+                        "the block references of block {} of \"{name}\" are out of date",
+                        block.id
+                    )));
+                }
+
                 let mut expected = BTreeSet::new();
                 for target in extract_refs(&block.content) {
                     match page_ids.get(name_key(&target).as_str()) {

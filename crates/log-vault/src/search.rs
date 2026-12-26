@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use chrono::{Datelike, NaiveDate};
-use lv_core::journal_date;
+use lv_core::{Uuid, journal_date};
 use lv_store::{MIN_SEARCH_CHARS, PageInfo, TextHit};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
@@ -48,7 +48,7 @@ pub enum Action {
     /// Open the page with the cursor at the match in this block.
     Jump {
         page: String,
-        content: String,
+        block: Uuid,
     },
 }
 
@@ -138,7 +138,7 @@ impl Search {
                     let hit = &self.found.text[*index];
                     return Action::Jump {
                         page: hit.page.name.clone(),
-                        content: hit.content.clone(),
+                        block: hit.block,
                     };
                 }
                 // The first new result lands where this row is now.

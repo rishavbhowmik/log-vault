@@ -1,4 +1,4 @@
-use lv_core::{is_valid_name, parse, render};
+use lv_core::{Uuid, block_refs, is_valid_name, parse, render, stored_form};
 use lv_edn::{Name, Value};
 use lv_import::logseq::read;
 use lv_import::{ImportError, Imported};
@@ -63,6 +63,51 @@ fn the_real_export() {
         ]
     );
     assert_eq!(imported.skipped, 0);
+}
+
+/// A real export with a block reference: the block it points at is there,
+/// under the id Logseq gave it.
+#[test]
+fn blocks_keep_the_ids_of_the_export() {
+    let export = include_str!("../../lv-edn/tests/inter-block-links.edn");
+    let imported = read(export).unwrap();
+    let blocks = |page: &str| {
+        let found = imported.pages.iter().find(|p| p.name == page);
+        &found.unwrap().blocks
+    };
+    let refs = block_refs(&blocks("2026-12-25")[0].content);
+    let target = blocks("2026-12-06")
+        .iter()
+        .find(|b| b.id == Some(refs[0].id));
+    assert_eq!(target.unwrap().content, "[[p2]] page 2");
+
+    // Two blocks with one id: the first keeps it. An id that can't be read is
+    // none. A block that splits keeps it on its first part.
+    let id = "6b15846e-7042-4fae-a3b3-ab01d6725f89";
+    let block = |id: &str, text: &str| format!("{{:block/id {id} :block/content {text:?}}}");
+    let tagged = format!("#uuid \"{id}\"");
+    let page = |name: &str, blocks: &[String]| {
+        format!(
+            "{{:block/page-name {name:?} :block/children [{}]}}",
+            blocks.join(" ")
+        )
+    };
+    let export = format!(
+        "{{:version 1 :blocks [{} {}]}}",
+        page(
+            "A",
+            &[block("#uuid \"x\"", "bad"), block(&tagged, "one\n- two")]
+        ),
+        page("B", &[block(&tagged, "again"), block("nil", "none")]),
+    );
+    let ids: Vec<Vec<Option<Uuid>>> = read(&export)
+        .unwrap()
+        .pages
+        .iter()
+        .map(|p| p.blocks.iter().map(|b| b.id).collect())
+        .collect();
+    let kept = Uuid::try_parse(id).ok();
+    assert_eq!(ids, [vec![None, kept, None], vec![None, None]]);
 }
 
 #[test]
@@ -264,6 +309,8 @@ proptest! {
         for page in &imported.pages {
             prop_assert!(is_valid_name(&page.name), "{:?}", page.name);
             prop_assert!(names.insert(lv_core::name_key(&page.name)), "{:?} twice", page.name);
+            prop_assert_eq!(&stored_form(&page.blocks), &page.blocks);
+            // No ids in these exports: none are made up here.
             prop_assert_eq!(&parse(&render(&page.blocks)), &page.blocks);
         }
     }

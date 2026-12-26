@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lv_core::{Block, parse};
-use lv_store::{Db, Error, Id, Outcome, Start, StoredBlock};
+use lv_core::{Block, Uuid, parse};
+use lv_store::{Db, Error, Id, Outcome, StoredBlock, new_block_id};
 use proptest::prelude::*;
 
 const PASSWORD: &str = "correct horse";
@@ -34,10 +34,18 @@ impl TempDb {
         Self { path, db, graph }
     }
 
+    /// Saves a page as if each of its blocks was typed over in place: block
+    /// number n keeps its id. Blocks after the last one are new.
     fn save(&mut self, page: &str, text: &str) -> Outcome {
-        self.db
-            .save_page(self.graph, page, &parse(text), None)
-            .unwrap()
+        let mut blocks = parse(text);
+        for (block, stored) in blocks.iter_mut().zip(self.blocks(page)) {
+            block.id = Some(stored.uuid);
+        }
+        self.save_blocks(page, &blocks)
+    }
+
+    fn save_blocks(&mut self, page: &str, blocks: &[Block]) -> Outcome {
+        self.db.save_page(self.graph, page, blocks, None).unwrap()
     }
 
     fn blocks(&self, page: &str) -> Vec<StoredBlock> {
@@ -49,15 +57,7 @@ impl TempDb {
     }
 
     fn text(&self, page: &str) -> String {
-        let blocks: Vec<Block> = self
-            .blocks(page)
-            .into_iter()
-            .map(|b| Block {
-                depth: b.depth,
-                content: b.content,
-            })
-            .collect();
-        lv_core::render(&blocks)
+        lv_core::render(&with_ids(&self.blocks(page)))
     }
 
     fn page_names(&self) -> Vec<String> {
@@ -74,6 +74,28 @@ impl Drop for TempDb {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// The blocks of a page as the editor gets them, and sends them back.
+fn with_ids(stored: &[StoredBlock]) -> Vec<Block> {
+    let block = |b: &StoredBlock| Block {
+        id: Some(b.uuid),
+        depth: b.depth,
+        content: b.content.clone(),
+    };
+    stored.iter().map(block).collect()
+}
+
+fn without_ids(blocks: &[Block]) -> Vec<Block> {
+    let block = |b: &Block| Block {
+        id: None,
+        ..b.clone()
+    };
+    blocks.iter().map(block).collect()
+}
+
+fn uuids(blocks: &[Block]) -> Vec<Uuid> {
+    blocks.iter().filter_map(|b| b.id).collect()
 }
 
 #[test]
@@ -151,8 +173,9 @@ fn saving_writes_only_what_changed() {
     assert_eq!(t.save("P", &edited.join("\n")), Outcome::default());
 
     // Insert in the middle: existing ids unchanged, 1 new row.
-    edited.insert(50, "- new".into());
-    let out = t.save("P", &edited.join("\n"));
+    let mut blocks = with_ids(&t.blocks("P"));
+    blocks.insert(50, parse("- new").remove(0));
+    let out = t.save_blocks("P", &blocks);
     assert_eq!((out.inserted, out.deleted), (1, 0));
     let mut after = t.ids("P");
     after.remove(50);
@@ -181,6 +204,79 @@ fn saving_writes_only_what_changed() {
     t.save("S", "- one\n- two");
     t.save("S", "- one\n- two and more\n- three");
     assert_eq!(t.text("S"), "- one\n- two and more\n- three");
+}
+
+/// The rules for block ids (docs/concepts.md, "Block identity").
+#[test]
+fn a_block_is_found_by_its_id_and_nothing_else() {
+    let mut t = TempDb::new();
+    t.save("P", "- buy milk");
+    let milk = with_ids(&t.blocks("P"));
+
+    // One block became two before the save. The old one is still itself.
+    let mut typed = milk.clone();
+    typed[0].content = "buy milk!".into();
+    typed.extend(parse("- tea"));
+    let out = t.save_blocks("P", &typed);
+    assert_eq!((out.inserted, out.updated, out.deleted), (1, 1, 0));
+    let stored = with_ids(&t.blocks("P"));
+    assert_eq!(stored[0].id, milk[0].id);
+
+    // Moved and changed at once, and the text of the other block: still itself.
+    let mut swapped = vec![stored[1].clone(), stored[0].clone()];
+    swapped[0].content = "buy milk!".into();
+    swapped[1].content = "tea".into();
+    t.save_blocks("P", &swapped);
+    assert_eq!(with_ids(&t.blocks("P")), swapped);
+
+    // Deleted, saved, and brought back by undo: the same id again.
+    t.save_blocks("P", &swapped[..1]);
+    t.save_blocks("P", &swapped);
+    assert_eq!(with_ids(&t.blocks("P")), swapped);
+
+    // An id is never given to a second block of the graph: not on the same
+    // page, not on another, and not through a linked reference.
+    let twice = [swapped.clone(), swapped.clone()].concat();
+    t.save_blocks("P", &twice);
+    assert_eq!(uuids(&with_ids(&t.blocks("P")))[..2], uuids(&swapped));
+    t.save_blocks("Q", &swapped);
+    let g = t.graph;
+    let other = t.ids("Q")[0];
+    t.db.save_subtree(g, &[other], &swapped[..1], None).unwrap();
+    let mut all = uuids(&with_ids(&t.blocks("P")));
+    all.extend(uuids(&with_ids(&t.blocks("Q"))));
+    let count = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!((count, all.len()), (6, 6));
+
+    // A block without an id gets one.
+    t.save_blocks("R", &parse("- x"));
+    assert!(!t.blocks("R")[0].uuid.is_nil());
+
+    // Two graphs may hold the same ids, and each finds its own.
+    let page = [("P".to_string(), swapped.clone())];
+    for name in ["One", "Two"] {
+        let graph = t.db.import_graph(name, &page).unwrap().graph.id;
+        let stored = t.db.load_page(graph, "P").unwrap().blocks;
+        assert_eq!(with_ids(&stored), swapped);
+        let found = t.db.load_block(graph, stored[1].uuid).unwrap();
+        assert_eq!(found.refs[0].root, stored[1].id);
+    }
+
+    // The texts of a list of ids: only of blocks that exist in that graph.
+    let (inside, other) = (swapped[1].id.unwrap(), t.blocks("R")[0].uuid);
+    let one =
+        t.db.graphs()
+            .unwrap()
+            .iter()
+            .find(|g| g.name == "One")
+            .unwrap()
+            .id;
+    let texts =
+        t.db.block_texts(one, [inside, other, new_block_id()])
+            .unwrap();
+    assert_eq!(texts, [(inside, swapped[1].content.clone())].into());
 }
 
 #[test]
@@ -294,17 +390,18 @@ fn linked_references_edit_the_source_block() {
         "- coffee with [[Alice]]\n  - at [[Alice]]'s place"
     );
     // It comes with the blocks above it. A top-level block has none.
-    let morning = t.blocks("2026-12-06")[0].id;
+    let morning = t.blocks("2026-12-06")[0].uuid;
     assert_eq!(coffee[0].above, [(morning, "Morning".to_string())]);
     assert_eq!(view.linked[1].refs[0].above, []);
 
-    // A block alone is shown the same way, wherever the count starts.
-    let alone = t.db.load_block(g, Start::Page("2026-12-06"), 1).unwrap();
+    // A block alone is shown the same way.
+    let journal = t.blocks("2026-12-06");
+    let alone = t.db.load_block(g, journal[1].uuid).unwrap();
     assert_eq!(
         (alone.source.name.as_str(), &alone.refs),
         ("2026-12-06", coffee)
     );
-    let place = t.db.load_block(g, Start::Block(coffee[0].root), 1).unwrap();
+    let place = t.db.load_block(g, journal[2].uuid).unwrap();
     let above: Vec<&str> = place.refs[0]
         .above
         .iter()
@@ -315,27 +412,21 @@ fn linked_references_edit_the_source_block() {
         lv_core::render(&place.refs[0].blocks),
         "- at [[Alice]]'s place"
     );
-    for (start, skip) in [
-        (Start::Page("2026-12-06"), 4),
-        (Start::Page("Nobody"), 0),
-        (Start::Block(0), 0),
-    ] {
+    let work = t.db.create_graph("Work").unwrap().id;
+    for (graph, block) in [(g, new_block_id()), (work, journal[1].uuid)] {
         assert!(matches!(
-            t.db.load_block(g, start, skip),
+            t.db.load_block(graph, block),
             Err(Error::NotFound)
         ));
     }
 
     // Editing it writes only that block; the journal's other ids are unchanged.
     let journal_before = t.ids("2026-12-06");
+    let mut tea = coffee[0].blocks.clone();
+    tea[0].content = "tea with [[Alice]]".into();
     let (out, roots) =
-        t.db.save_subtree(
-            g,
-            &[coffee[0].root],
-            &parse("- tea with [[Alice]]\n  - at [[Alice]]'s place"),
-            Some("Alice"),
-        )
-        .unwrap();
+        t.db.save_subtree(g, &[coffee[0].root], &tea, Some("Alice"))
+            .unwrap();
     assert_eq!((out.inserted, out.updated, out.deleted), (0, 1, 0));
     assert_eq!(roots, [coffee[0].root]);
     assert_eq!(t.ids("2026-12-06"), journal_before);
@@ -632,12 +723,11 @@ fn import_writes_a_new_graph_or_nothing() {
     assert_eq!((out.pages, out.blocks), (4, 4));
     t.db.check_integrity(out.graph.id, None).unwrap();
 
-    // Stored as given, and saving a page as it is shown changes nothing.
+    // Stored as given, and saving a page as it is loaded changes nothing.
     for (name, blocks) in pages().into_iter().take(3) {
-        let stored = plain(&t.db.load_page(out.graph.id, &name).unwrap().blocks);
-        assert_eq!(stored, blocks);
-        let saved =
-            t.db.save_page(out.graph.id, &name, &parse(&lv_core::render(&stored)), None);
+        let stored = with_ids(&t.db.load_page(out.graph.id, &name).unwrap().blocks);
+        assert_eq!(without_ids(&stored), blocks);
+        let saved = t.db.save_page(out.graph.id, &name, &stored, None);
         assert_eq!(saved.unwrap(), Outcome::default());
     }
 
@@ -678,6 +768,9 @@ enum Op {
     Save {
         page: usize,
         blocks: Vec<Block>,
+        /// Which stored block each one continues, if there is such a block.
+        /// The same one may be named twice.
+        keep: Vec<usize>,
     },
     EditSubtree {
         page: usize,
@@ -706,7 +799,10 @@ const NAMES: [&str; 9] = [
     "2026-01-02",
 ];
 const PAGES: usize = 7;
-const CONTENT: [&str; 17] = [
+const CONTENT: [&str; 20] = [
+    "((6b15846e-7042-4fae-a3b3-ab01d6725f89))",
+    "[[A]] ((6B15846E-7042-4FAE-A3B3-AB01D6725F89)) ((6b15846e-7042-4fae-a3b3-ab01d6725f80))",
+    "`((6b15846e-7042-4fae-a3b3-ab01d6725f89))` code",
     "TODO x",
     "DONE",
     "LATER #a [[todo]]",
@@ -732,6 +828,7 @@ fn blocks() -> impl Strategy<Value = Vec<Block>> {
         for (depth, content) in raw {
             let depth = out.last().map_or(0, |p| depth.min(p.depth + 1));
             out.push(Block {
+                id: None,
                 depth,
                 content: CONTENT[content].to_string(),
             });
@@ -742,7 +839,7 @@ fn blocks() -> impl Strategy<Value = Vec<Block>> {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0..NAMES.len(), blocks()).prop_map(|(page, blocks)| Op::Save { page, blocks }),
+        4 => (0..NAMES.len(), blocks(), prop::collection::vec(0..8usize, 6)).prop_map(|(page, blocks, keep)| Op::Save { page, blocks, keep }),
         3 => (0..NAMES.len(), 0..8usize, blocks()).prop_map(|(page, pick, blocks)| Op::EditSubtree { page, pick, blocks }),
         2 => (0..PAGES, 0..PAGES).prop_map(|(from, to)| Op::Rename { from, to }),
         2 => (0..NAMES.len()).prop_map(|page| Op::Open { page }),
@@ -750,20 +847,14 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 fn plain(blocks: &[StoredBlock]) -> Vec<Block> {
-    blocks
-        .iter()
-        .map(|b| Block {
-            depth: b.depth,
-            content: b.content.clone(),
-        })
-        .collect()
+    without_ids(&with_ids(blocks))
 }
 
 /// What was saved is what is stored, unless the page was all-empty and got removed.
 fn assert_stored(stored: &[StoredBlock], expected: &[Block]) -> Result<(), TestCaseError> {
     let removed_as_empty = stored.is_empty() && expected.iter().all(|b| b.content.is_empty());
     prop_assert!(
-        plain(stored) == expected || removed_as_empty,
+        plain(stored) == without_ids(expected) || removed_as_empty,
         "stored {stored:?}, expected {expected:?}"
     );
     Ok(())
@@ -783,9 +874,25 @@ proptest! {
 
             for op in ops {
                 match op {
-                    Op::Save { page, blocks } => {
+                    Op::Save { page, mut blocks, keep } => {
+                        let before = t.db.load_page(g, NAMES[page]).unwrap().blocks;
+                        for (block, keep) in blocks.iter_mut().zip(keep) {
+                            block.id = before.get(keep).map(|b| b.uuid);
+                        }
                         t.db.save_page(g, NAMES[page], &blocks, Some(&open)).unwrap();
-                        assert_stored(&t.db.load_page(g, NAMES[page]).unwrap().blocks, &blocks)?;
+                        let after = t.db.load_page(g, NAMES[page]).unwrap().blocks;
+                        assert_stored(&after, &blocks)?;
+                        // Each block kept its id, and its row; an id given twice stays with the first.
+                        let mut seen = std::collections::HashSet::new();
+                        for (block, stored) in blocks.iter().zip(&after) {
+                            match block.id {
+                                Some(id) if seen.insert(id) => {
+                                    prop_assert_eq!(stored.uuid, id);
+                                    prop_assert!(before.iter().any(|b| (b.uuid, b.id) == (id, stored.id)));
+                                }
+                                _ => prop_assert!(before.iter().all(|b| b.uuid != stored.uuid)),
+                            }
+                        }
                     }
                     Op::EditSubtree { page, pick, blocks } => {
                         let before = t.db.load_page(g, NAMES[page]).unwrap().blocks;
@@ -794,12 +901,12 @@ proptest! {
                         let base = before[start].depth;
                         let end = before[start + 1..].iter().position(|b| b.depth <= base).map_or(before.len(), |n| start + 1 + n);
                         // The block alone: itself with what is under it, and its parents, outermost first.
-                        let alone = t.db.load_block(g, Start::Page(NAMES[page]), start).unwrap().refs.remove(0);
-                        let under: Vec<Block> = plain(&before[start..end]).into_iter().map(|b| Block { depth: b.depth - base, ..b }).collect();
+                        let alone = t.db.load_block(g, before[start].uuid).unwrap().refs.remove(0);
+                        let under: Vec<Block> = with_ids(&before[start..end]).into_iter().map(|b| Block { depth: b.depth - base, ..b }).collect();
                         let mut parents = Vec::new();
                         let mut next = before[start].parent;
                         while let Some(block) = next.and_then(|id| before.iter().find(|b| b.id == id)) {
-                            parents.insert(0, (block.id, block.content.clone()));
+                            parents.insert(0, (block.uuid, block.content.clone()));
                             next = block.parent;
                         }
                         prop_assert_eq!((alone.root, &alone.blocks, &alone.above), (before[start].id, &under, &parents));
@@ -807,7 +914,7 @@ proptest! {
 
                         // Everything outside the subtree is untouched, ids included.
                         let mut expected = plain(&before[..start]);
-                        expected.extend(blocks.iter().map(|b| Block { depth: base + b.depth, content: b.content.clone() }));
+                        expected.extend(blocks.iter().map(|b| Block { depth: base + b.depth, ..b.clone() }));
                         expected.extend(plain(&before[end..]));
                         let after = t.db.load_page(g, NAMES[page]).unwrap().blocks;
                         assert_stored(&after, &expected)?;

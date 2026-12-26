@@ -1,9 +1,12 @@
 //! References (links) inside block content: `[[page]]`, `#tag` and
-//! `#[[Multi word]]`. Also the page-name and journal-name rules.
+//! `#[[Multi word]]`, and block references: `((block id))`. Also the
+//! page-name and journal-name rules.
 
 use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+
+use uuid::Uuid;
 
 use crate::task::plain_state;
 
@@ -17,6 +20,23 @@ pub struct RefSpan {
     pub name: String,
 }
 
+/// One block reference: `((block id))`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockRef {
+    /// Byte range of the whole reference, with its `(( ))`.
+    pub range: Range<usize>,
+    /// The block it points at. That block may not exist.
+    pub id: Uuid,
+}
+
+/// What one scan of a text finds.
+#[derive(Default)]
+struct Found {
+    links: Vec<RefSpan>,
+    blocks: Vec<BlockRef>,
+    web: Vec<Range<usize>>,
+}
+
 /// How a link is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkForm {
@@ -26,15 +46,29 @@ pub enum LinkForm {
     TagBrackets,
     /// `#name`
     Tag,
+    /// `((block id))`. While it is typed, words of the block stand in it.
+    Block,
+}
+
+impl LinkForm {
+    /// What ends a link of this form. Nothing for a tag.
+    #[must_use]
+    pub fn close(self) -> &'static str {
+        match self {
+            Self::Brackets | Self::TagBrackets => "]]",
+            Self::Tag => "",
+            Self::Block => "))",
+        }
+    }
 }
 
 /// A link that is being typed, up to the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedLink {
-    /// Where the link starts in the text: its `[[` or `#`.
+    /// Where the link starts in the text: its `[[`, `#` or `((`.
     pub start: usize,
     pub form: LinkForm,
-    /// The name so far.
+    /// The name so far, or the words to find a block by.
     pub name: String,
 }
 
@@ -44,17 +78,37 @@ pub struct TypedLink {
 #[must_use]
 pub fn ref_spans(content: &str) -> Vec<RefSpan> {
     let mut spans: Vec<RefSpan> = plain_state(content).into_iter().collect();
-    spans.extend(marked_spans(content));
+    spans.extend(scan(content).links);
     spans
 }
 
-/// The references written with `[[ ]]` or `#`.
-fn marked_spans(content: &str) -> Vec<RefSpan> {
-    let mut spans = Vec::new();
+/// Finds every block reference in `content`, the text of one block:
+/// `((id))`, with nothing else inside. Not in code, and not in a page link.
+#[must_use]
+pub fn block_refs(content: &str) -> Vec<BlockRef> {
+    scan(content).blocks
+}
+
+/// Finds every web address in `content`, the text of one block: where each
+/// one is. Not in code, and not in a page link.
+#[must_use]
+pub fn web_links(content: &str) -> Vec<Range<usize>> {
+    scan(content).web
+}
+
+/// The reference to a block, as it is written in a text.
+#[must_use]
+pub fn block_ref_text(id: Uuid) -> String {
+    format!("(({id}))")
+}
+
+/// The links written with `[[ ]]` or `#`, and the block references.
+fn scan(content: &str) -> Found {
+    let mut found = Found::default();
     for (start, line) in text_lines(content) {
-        scan_line(line, line.len(), start, &mut spans);
+        scan_line(line, line.len(), start, &mut found);
     }
-    spans
+    found
 }
 
 /// The link the cursor is in the middle of typing, if any. `at` is the
@@ -64,7 +118,7 @@ fn marked_spans(content: &str) -> Vec<RefSpan> {
 pub fn typed_link(text: &str, at: usize) -> Option<TypedLink> {
     let (start, line) =
         text_lines(text).find(|(start, line)| (*start..=start + line.len()).contains(&at))?;
-    scan_line(line, at - start, start, &mut Vec::new())
+    scan_line(line, at - start, start, &mut Found::default())
 }
 
 /// Each line that is not fenced code, with where it starts in `content`.
@@ -82,14 +136,18 @@ fn text_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// Reads `line` up to `end`: adds the links it finds to `spans`, and gives
+/// Reads `line` up to `end`: adds what it finds to `found`, and gives
 /// the link still being typed at `end`, if any. `offset` is where the line
 /// starts in the whole text.
-fn scan_line(line: &str, end: usize, offset: usize, spans: &mut Vec<RefSpan>) -> Option<TypedLink> {
+fn scan_line(line: &str, end: usize, offset: usize, found: &mut Found) -> Option<TypedLink> {
     let head = &line[..end];
     let bytes = head.as_bytes();
     // An unclosed `[[`: where it is, and whether a `#` makes it a tag.
     let mut open: Option<(usize, bool)> = None;
+    // An unclosed `((`, and where the last text that a `#` could make a tag
+    // ends: a reference written in it would be part of the tag.
+    let mut open_block = None;
+    let mut tag_text_end = 0;
     // A `#name` that runs up to `end`.
     let mut typed_tag: Option<(usize, String)> = None;
     // Where the last tag stopped. A `#` right there starts the next tag.
@@ -108,7 +166,7 @@ fn scan_line(line: &str, end: usize, offset: usize, spans: &mut Vec<RefSpan>) ->
             }
         } else if bytes[i..].starts_with(b"[[") {
             if let Some((len, name)) = bracket_name(&head[i..]) {
-                spans.push(RefSpan {
+                found.links.push(RefSpan {
                     range: offset + i..offset + i + len,
                     name,
                 });
@@ -121,13 +179,32 @@ fn scan_line(line: &str, end: usize, offset: usize, spans: &mut Vec<RefSpan>) ->
                 let tag = i > 0 && bytes[i - 1] == b'#' && starts_tag(i - 1);
                 open = Some((i, tag));
             }
+        } else if let Some(id) = block_ref_id(&bytes[i..]) {
+            found.blocks.push(BlockRef {
+                range: offset + i..offset + i + BLOCK_REF_LEN,
+                id,
+            });
+            i += BLOCK_REF_LEN;
+            continue;
+        } else if bytes[i..].starts_with(b"((") {
+            // The innermost one, as for `[[`. In a page link it is part of
+            // the name.
+            if open.is_none() && i >= tag_text_end && !head[i + 2..].contains("))") {
+                open_block = Some(i);
+            }
+        } else if bytes[i] == b'h'
+            && let Some(len) = web_length(head, i)
+        {
+            found.web.push(offset + i..offset + i + len);
+            i += len;
+            continue;
         } else if bytes[i] == b'#' && starts_tag(i) {
             if let Some((len, name)) = tag_name(&head[i + 1..]) {
                 let stop = i + 1 + len;
                 if stop == end && !bytes[i + 1..].starts_with(b"[[") {
                     typed_tag = Some((i, name.clone()));
                 }
-                spans.push(RefSpan {
+                found.links.push(RefSpan {
                     range: offset + i..offset + stop,
                     name,
                 });
@@ -136,6 +213,7 @@ fn scan_line(line: &str, end: usize, offset: usize, spans: &mut Vec<RefSpan>) ->
                 i = stop;
                 continue;
             }
+            tag_text_end = i + 1 + tag_length(&head[i + 1..]);
             if i + 1 == end {
                 typed_tag = Some((i, String::new()));
             }
@@ -153,11 +231,66 @@ fn scan_line(line: &str, end: usize, offset: usize, spans: &mut Vec<RefSpan>) ->
             name: head[at + 2..].to_string(),
         });
     }
+    if let Some(at) = open_block {
+        return Some(TypedLink {
+            start: offset + at,
+            form: LinkForm::Block,
+            name: head[at + 2..].to_string(),
+        });
+    }
     typed_tag.map(|(at, name)| TypedLink {
         start: offset + at,
         form: LinkForm::Tag,
         name,
     })
+}
+
+/// `((`, the 36 characters of an id, `))`.
+const BLOCK_REF_LEN: usize = 40;
+
+/// The id in the block reference at the start of `text`, if there is one.
+fn block_ref_id(text: &[u8]) -> Option<Uuid> {
+    let id = text
+        .get(..BLOCK_REF_LEN)?
+        .strip_prefix(b"((")?
+        .strip_suffix(b"))")?;
+    Uuid::try_parse_ascii(id).ok()
+}
+
+/// The length of the web address that starts at position `i`, if one does:
+/// `http://` or `https://`, up to white space or another link. Punctuation
+/// at its end belongs to the sentence, and so does a closing bracket that
+/// was not opened in it: `(see https://x.org/a_(b)).`
+fn web_length(line: &str, i: usize) -> Option<usize> {
+    let starts = ["https://", "http://"];
+    let text = line.get(i..)?;
+    let start = starts.iter().find(|start| text.starts_with(**start))?;
+    if line[..i].ends_with(char::is_alphanumeric) {
+        return None;
+    }
+    let rest = &text[start.len()..];
+    let stop = |c: char| c.is_whitespace() || "<>\"`".contains(c);
+    let mut address = &rest[..rest.find(stop).unwrap_or(rest.len())];
+    // Links are found inside an address too, so it ends where one may start.
+    for link in ["[[", "(("] {
+        address = &address[..address.find(link).unwrap_or(address.len())];
+    }
+    loop {
+        let unopened = |open, close| {
+            address.ends_with(close)
+                && address.matches(close).count() > address.matches(open).count()
+        };
+        let short = if unopened('(', ')') || unopened('[', ']') {
+            &address[..address.len() - 1]
+        } else {
+            address.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '*'])
+        };
+        if short == address {
+            break;
+        }
+        address = short;
+    }
+    (!address.is_empty()).then_some(start.len() + address.len())
 }
 
 /// Whether position `i` is at the start of the line or after whitespace.
@@ -182,6 +315,13 @@ fn bracket_name(text: &str) -> Option<(usize, String)> {
     is_valid_name(name).then(|| (close + 4, name.to_string()))
 }
 
+/// How far the text of a tag can go: up to white space or the next `#`.
+fn tag_length(after: &str) -> usize {
+    after
+        .find(|c: char| c.is_whitespace() || c == '#')
+        .unwrap_or(after.len())
+}
+
 /// The name of a tag that starts right after a `#`, and how many bytes of
 /// the input it uses. `None` if what follows is not a tag:
 /// - `#name`: ends at whitespace, at the next `#`, or at the end of the line.
@@ -192,10 +332,7 @@ fn tag_name(after: &str) -> Option<(usize, String)> {
     if after.starts_with("[[") {
         return bracket_name(after);
     }
-    let end = after
-        .find(|c: char| c.is_whitespace() || c == '#')
-        .unwrap_or(after.len());
-    let name = after[..end].trim_end_matches(TAG_TAIL);
+    let name = after[..tag_length(after)].trim_end_matches(TAG_TAIL);
     // `#[link](url)` is not a tag, so a plain tag holds no brackets.
     (!name.is_empty() && !name.contains(['[', ']'])).then(|| (name.len(), name.to_string()))
 }
@@ -224,7 +361,7 @@ pub fn rewrite_refs(content: &str, old: &str, new: &str) -> Option<String> {
 pub fn map_refs(content: &str, mut rename: impl FnMut(&str) -> Option<String>) -> Option<String> {
     let mut out = String::new();
     let mut last = 0;
-    for span in marked_spans(content) {
+    for span in scan(content).links {
         let Some(new) = rename(&span.name) else {
             continue;
         };
@@ -403,6 +540,81 @@ mod tests {
     }
 
     #[test]
+    fn finds_block_references() {
+        const ID: &str = "6b15846e-7042-4fae-a3b3-ab01d6725f89";
+        let id = Uuid::try_parse(ID).unwrap();
+        let found = |content: &str| -> Vec<String> {
+            let refs = block_refs(content);
+            assert!(refs.iter().all(|r| r.id == id), "{content}");
+            refs.into_iter()
+                .map(|r| content[r.range].to_string())
+                .collect()
+        };
+        let written = block_ref_text(id);
+        assert_eq!(written, format!("(({ID}))"));
+        let upper = format!("(({}))", ID.to_uppercase());
+        // Anywhere in the text, on any line, and right beside each other.
+        assert_eq!(
+            found(&format!("é{written}{upper}x\n[label]({written})")),
+            [written.clone(), upper, written.clone()]
+        );
+        // Code, a page link, and anything that is not exactly an id.
+        for text in [
+            format!("`{written}`"),
+            format!("```\n{written}\n```"),
+            format!("[[{written}]]"),
+            format!("(( {ID}))"),
+            format!("(({ID})"),
+            format!("(({}))", ID.replace('-', "")),
+            format!("(({}))", &ID[1..]),
+            format!("(({}))", ID.replace("6b", "xx")),
+            "(( (()) ((é".to_string(),
+        ] {
+            assert_eq!(found(&text), [] as [&str; 0], "{text}");
+        }
+        // It hides no page link, and a rename leaves it as it is.
+        let mixed = format!("[[A]] {written} #A");
+        assert_eq!(names(&mixed), ["A", "A"]);
+        assert_eq!(
+            rewrite_refs(&mixed, "A", "B"),
+            Some(format!("[[B]] {written} #B"))
+        );
+    }
+
+    #[test]
+    fn finds_web_links() {
+        let found = |content: &str| -> Vec<String> {
+            let links = web_links(content).into_iter();
+            links.map(|range| content[range].to_string()).collect()
+        };
+        for (text, expected) in [
+            (
+                "é https://x.org/a?b=c#d, http://y.org.",
+                vec!["https://x.org/a?b=c#d", "http://y.org"],
+            ),
+            (
+                "[label](https://x.org) (see https://x.org/a_(b)).",
+                vec!["https://x.org", "https://x.org/a_(b)"],
+            ),
+            (
+                "<https://x.org>\n**https://y.org/é**",
+                vec!["https://x.org", "https://y.org/é"],
+            ),
+            (
+                "`https://x.org` [[https://x.org]] xhttps://x.org https:// http",
+                vec![],
+            ),
+            ("```\nhttps://x.org\n```", vec![]),
+        ] {
+            assert_eq!(found(text), expected, "{text}");
+        }
+        // The other links are found as if it were not there.
+        let text = "https://x.org/[[A]] #b https://x.org/#c";
+        assert_eq!(names(text), ["A", "b"]);
+        assert_eq!(found(text), ["https://x.org/", "https://x.org/#c"]);
+    }
+
+    #[test]
     fn tags_are_links_too() {
         // `#name`, `#[[Multi word]]`, trailing punctuation is left alone.
         assert_eq!(
@@ -449,6 +661,18 @@ mod tests {
         assert_eq!(typed("#a#b"), Some((2, LinkForm::Tag, "b".into())));
         // A lone backtick is not code, so links are typed after it as usual.
         assert_eq!(typed("5` [[co"), Some((3, LinkForm::Brackets, "co".into())));
+        // A block. A tag in it is one of the words; a page link in it is typed
+        // first; and in a page link it is part of the name.
+        let block = |start, words: &str| Some((start, LinkForm::Block, words.to_string()));
+        assert_eq!(typed("see (("), block(4, ""));
+        assert_eq!(typed("é ((buy #milk"), block(3, "buy #milk"));
+        assert_eq!(typed("((a)) (((b (c) d"), block(7, "b (c) d"));
+        assert_eq!(typed("((a [[B]] c"), block(0, "a [[B]] c"));
+        assert_eq!(typed("((a [[B"), Some((4, LinkForm::Brackets, "B".into())));
+        assert_eq!(
+            typed("[[f((x"),
+            Some((0, LinkForm::Brackets, "f((x".into()))
+        );
         // Closed links, headings, `a#b`, a tag that has ended, and code.
         for text in [
             "[[Alice]]",
@@ -459,11 +683,16 @@ mod tests {
             "#tag.",
             "```\n[[co",
             "```\n#co",
+            "```\n((co",
+            "((a)) b",
+            "#((a[",
+            "(a (b",
         ] {
             assert_eq!(typed(text), None, "{text}");
         }
         // Inside inline code that is closed after the cursor.
         assert_eq!(typed_link("`[[co`", 5), None);
+        assert_eq!(typed_link("`((co`", 5), None);
     }
 
     #[test]
@@ -631,15 +860,24 @@ mod tests {
         fn the_typed_link_is_the_link_once_closed(text in "[ab\\[\\] #.`\n]{0,10}") {
             let Some(typed) = typed_link(&text, text.len()) else { return Ok(()); };
             let name = typed.name.trim();
-            if !is_valid_name(name) {
+            if typed.form == LinkForm::Block || !is_valid_name(name) {
                 return Ok(());
             }
-            let closed = match typed.form {
-                LinkForm::Tag => text.clone(),
-                LinkForm::Brackets | LinkForm::TagBrackets => format!("{text}]]"),
-            };
+            let closed = format!("{text}{}", typed.form.close());
             let found = ref_spans(&closed).into_iter().find(|s| s.range.start == typed.start);
             prop_assert_eq!(found.map(|s| s.name), Some(name.to_string()));
+        }
+
+        /// A block chosen for a `((` reads back as a reference to it.
+        #[test]
+        fn a_chosen_block_is_a_reference(text in "[ab\\[\\]() #`\n]{0,8}\\(\\([ab\\[\\]() #`]{0,5}") {
+            let Some(typed) = typed_link(&text, text.len()) else { return Ok(()); };
+            if typed.form == LinkForm::Block {
+                let id = Uuid::from_u128(7);
+                let written = format!("{}{}", &text[..typed.start], block_ref_text(id));
+                let last = block_refs(&written).pop();
+                prop_assert_eq!(last.map(|r| (r.range.start, r.id)), Some((typed.start, id)));
+            }
         }
     }
 }

@@ -1,16 +1,20 @@
 //! Everything that touches the database. Runs on the worker thread: the UI
 //! sends an [`Effect`], and gets exactly one [`Reply`] back, in order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use lv_core::{Block, STATES, is_journal_name, moved, name_key, parse, render};
-use lv_store::{Db, Error, GraphInfo, Id, ImportOutcome, LinkedRef, PageInfo, PageView, Start};
+use lv_core::{Block, STATES, Uuid, block_refs, is_journal_name, moved, name_key};
+use lv_store::{
+    BlockOffers, Db, Error, GraphInfo, Id, ImportOutcome, LinkedRef, PageInfo, PageView,
+};
 use zeroize::Zeroizing;
 
 use crate::config::{Change, Config};
+use crate::links::{PREVIEW_ROWS, Targets};
 use crate::search::{Found, journal_matches};
-use crate::suggest::MAX_NAMES;
+use crate::suggest::{MAX_OFFERS, Offers};
 
 /// Imported pages: name and blocks.
 type Pages = Vec<(String, Vec<Block>)>;
@@ -35,12 +39,12 @@ pub enum Effect {
     /// Save the open page's own blocks.
     SavePage {
         page: String,
-        text: String,
+        blocks: Vec<Block>,
     },
     /// Save a linked reference back into its source block.
     SaveLinked {
         key: u64,
-        text: String,
+        blocks: Vec<Block>,
     },
     OpenPage {
         name: String,
@@ -48,7 +52,7 @@ pub enum Effect {
     },
     /// Open one block alone, in a block view.
     OpenBlock {
-        target: Target,
+        block: Uuid,
         leave: String,
     },
     /// Open the page `by` rows down (or up) the pages list from the open one.
@@ -91,6 +95,16 @@ pub enum Effect {
         id: u64,
         query: String,
     },
+    /// Blocks for a block reference that is being typed in the block `inside`.
+    SuggestBlocks {
+        id: u64,
+        query: String,
+        inside: Uuid,
+    },
+    /// Open a web address in the browser.
+    OpenWeb {
+        address: String,
+    },
     /// Write one changed setting into the config file.
     SetConfig(Change),
     Quit {
@@ -115,25 +129,17 @@ impl Effect {
             Self::OpenPage { .. } | Self::StepPage { .. } => "Opening page…",
             Self::OpenBlock { .. } => "Opening block…",
             // Too quick and too frequent to announce.
-            Self::View { .. } | Self::SetConfig(_) | Self::Search { .. } | Self::Suggest { .. } => {
-                ""
-            }
+            Self::View { .. }
+            | Self::SetConfig(_)
+            | Self::OpenWeb { .. }
+            | Self::Search { .. }
+            | Self::Suggest { .. }
+            | Self::SuggestBlocks { .. } => "",
             Self::OpenGraph { .. } => "Opening graph…",
             Self::CreateGraph { .. } => "Creating graph…",
             Self::Rename { .. } | Self::RenameGraph { .. } => "Renaming…",
         }
     }
-}
-
-/// The block a block view is asked for, in the editor's words.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    /// Line `level` of the blocks above the linked reference `key`. 0 is
-    /// the outermost.
-    Above { key: u64, level: usize },
-    /// Block number `row` of the linked reference `key`, or of the open
-    /// page's own text, as stored.
-    Row { key: Option<u64>, row: usize },
 }
 
 /// A page as the editor shows it.
@@ -142,12 +148,14 @@ pub struct PageData {
     pub name: String,
     /// The stored pages under it in the hierarchy.
     pub children: Vec<String>,
-    /// The page's own blocks, as text.
-    pub own: String,
+    /// The page's own blocks.
+    pub own: Vec<Block>,
     pub linked: Vec<LinkedData>,
     /// A block view: one block of the page `name` alone, as the only
     /// entry of `linked`. There is no own text then.
     pub block: bool,
+    /// What the block references on it show.
+    pub targets: Targets,
 }
 
 /// One linked reference: a block (with children) on another page.
@@ -157,8 +165,8 @@ pub struct LinkedData {
     pub key: u64,
     pub source: String,
     /// The blocks above it on its page, outermost first. Shown, not edited.
-    pub above: Vec<String>,
-    pub text: String,
+    pub above: Vec<(Uuid, String)>,
+    pub blocks: Vec<Block>,
 }
 
 /// The rows of the two lists that are on screen. Only these are loaded.
@@ -212,6 +220,8 @@ pub enum Reply {
         created: Vec<String>,
         removed: Vec<PageInfo>,
         lists: Lists,
+        /// What the block references on screen show now.
+        targets: Targets,
     },
     /// Answer to [`Effect::View`].
     Lists(Lists),
@@ -220,10 +230,10 @@ pub enum Reply {
         id: u64,
         found: Found,
     },
-    /// Answer to [`Effect::Suggest`].
+    /// Answer to [`Effect::Suggest`] and [`Effect::SuggestBlocks`].
     Suggested {
         id: u64,
-        names: Vec<String>,
+        offers: Offers,
     },
     /// Answer to [`Effect::RenameGraph`]: all graphs, with the new name.
     Graphs(Vec<GraphInfo>),
@@ -250,22 +260,17 @@ pub enum Reply {
     Bye,
 }
 
-/// The blocks a linked reference on screen stands for.
-struct Bound {
-    /// The source blocks it edits.
-    roots: Vec<Id>,
-    /// The blocks above them, outermost first.
-    above: Vec<Id>,
-}
-
 pub struct Backend {
     today: String,
     db: Option<Db>,
     graph: Id,
     /// The page open in the editor. It is never removed while open.
     open: String,
-    /// The linked references on screen, by their key.
-    bindings: HashMap<u64, Bound>,
+    /// The linked references on screen, by their key: the source blocks each
+    /// one edits.
+    bindings: HashMap<u64, Vec<Id>>,
+    /// The blocks referred to on screen.
+    referred: HashSet<Uuid>,
     /// The boxes whose last save failed, and why. The page is not left
     /// while there are any: their text is only on the screen.
     unsaved: HashMap<Option<u64>, String>,
@@ -285,6 +290,7 @@ impl Backend {
             db: None,
             graph: 0,
             bindings: HashMap::new(),
+            referred: HashSet::new(),
             unsaved: HashMap::new(),
             next_key: 0,
             view: View::default(),
@@ -350,23 +356,19 @@ impl Backend {
                 graph,
                 import,
             } => self.create_db(&path, &password, &graph, import.as_deref()),
-            Effect::SavePage { page, text } => {
+            Effect::SavePage { page, blocks } => {
                 let (graph, open) = (self.graph, self.open.clone());
-                let out = self
-                    .db()?
-                    .save_page(graph, &page, &parse(&text), Some(&open))?;
-                self.saved(out)
+                let out = self.db()?.save_page(graph, &page, &blocks, Some(&open))?;
+                self.saved(out, &blocks)
             }
-            Effect::SaveLinked { key, text } => {
+            Effect::SaveLinked { key, blocks } => {
                 let (graph, open) = (self.graph, self.open.clone());
-                let roots = self.bound(key)?.roots.clone();
-                let (out, roots) =
-                    self.db()?
-                        .save_subtree(graph, &roots, &parse(&text), Some(&open))?;
-                if let Some(bound) = self.bindings.get_mut(&key) {
-                    bound.roots = roots;
-                }
-                self.saved(out)
+                let roots = self.bindings.get(&key).cloned().ok_or(Error::NotFound)?;
+                let (out, roots) = self
+                    .db()?
+                    .save_subtree(graph, &roots, &blocks, Some(&open))?;
+                self.bindings.insert(key, roots);
+                self.saved(out, &blocks)
             }
             Effect::OpenPage { name, leave } => {
                 let removed = self.leave(&leave, &name)?;
@@ -378,7 +380,7 @@ impl Backend {
                     renamed: None,
                 })
             }
-            Effect::OpenBlock { target, leave } => self.open_block(&target, &leave),
+            Effect::OpenBlock { block, leave } => self.open_block(block, &leave),
             Effect::StepPage { by, leave } => self.step_page(by, leave),
             Effect::View { view, pages_top } => {
                 self.view = view;
@@ -411,10 +413,18 @@ impl Backend {
                 text,
             } => self.search(id, &query, pages, text),
             Effect::Suggest { id, query } => {
-                let names = self.find_names(&query, MAX_NAMES)?;
-                let names = names.into_iter().map(|page| page.name).collect();
-                Ok(Reply::Suggested { id, names })
+                let names = self.find_names(&query, MAX_OFFERS)?;
+                let offers = Offers::Pages(names.into_iter().map(|page| page.name).collect());
+                Ok(Reply::Suggested { id, offers })
             }
+            Effect::SuggestBlocks { id, query, inside } => {
+                let offers = Offers::Blocks(self.find_blocks(&query, inside)?);
+                Ok(Reply::Suggested { id, offers })
+            }
+            Effect::OpenWeb { address } => Ok(match open_web(&address) {
+                Ok(()) => Reply::Done,
+                Err(problem) => Reply::Error(format!("Can't open the browser: {problem}")),
+            }),
             Effect::SetConfig(change) => {
                 let written = match &self.config_path {
                     Some(path) => Config::write(path, &change),
@@ -528,6 +538,17 @@ impl Backend {
         Ok(found)
     }
 
+    /// The blocks to offer for the words of a reference that is being typed
+    /// in the block `inside`: never that block itself.
+    fn find_blocks(&mut self, query: &str, inside: Uuid) -> lv_store::Result<BlockOffers> {
+        let graph = self.graph;
+        // One more, as the block being typed in may be among them.
+        let mut found = self.db()?.offer_blocks(graph, query, MAX_OFFERS + 1)?;
+        found.blocks.retain(|hit| hit.block != inside);
+        found.blocks.truncate(MAX_OFFERS);
+        Ok(found)
+    }
+
     fn rename_page(&mut self, old: String, new: String, merge: bool) -> lv_store::Result<Reply> {
         let (graph, open) = (self.graph, self.open.clone());
         let renamed = match self
@@ -580,11 +601,6 @@ impl Backend {
         }
         let graph = self.graph;
         self.db()?.leave_page(graph, from)
-    }
-
-    /// The blocks the linked reference `key` stands for.
-    fn bound(&self, key: u64) -> lv_store::Result<&Bound> {
-        self.bindings.get(&key).ok_or(Error::NotFound)
     }
 
     fn db(&mut self) -> lv_store::Result<&mut Db> {
@@ -640,12 +656,45 @@ impl Backend {
         Ok(reply)
     }
 
-    fn saved(&mut self, out: lv_store::Outcome) -> lv_store::Result<Reply> {
+    fn saved(&mut self, out: lv_store::Outcome, blocks: &[Block]) -> lv_store::Result<Reply> {
+        self.refer(blocks.iter().map(|block| block.content.as_str()));
         Ok(Reply::Saved {
             created: out.created,
             removed: out.removed,
             lists: self.lists(false)?,
+            targets: self.targets()?,
         })
+    }
+
+    /// Notes which blocks these texts, now on screen, refer to.
+    fn refer<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
+        let found = texts.flat_map(block_refs);
+        self.referred.extend(found.map(|found| found.id));
+    }
+
+    /// What the block references on screen show: the start of each target.
+    /// An empty one shows nothing, so it counts as missing.
+    fn targets(&mut self) -> lv_store::Result<Targets> {
+        let (graph, ids) = (self.graph, self.referred.clone());
+        let mut texts = self.db()?.block_texts(graph, ids)?;
+        texts.retain(|_, text| {
+            let end = text.match_indices('\n').nth(PREVIEW_ROWS);
+            text.truncate(end.map_or(text.len(), |(at, _)| at));
+            !text.trim().is_empty()
+        });
+        Ok(texts)
+    }
+
+    /// Fills in the targets of a page that is about to be shown.
+    fn with_targets(&mut self, mut page: PageData) -> lv_store::Result<PageData> {
+        self.referred.clear();
+        let linked = page.linked.iter();
+        let above = linked.clone().flat_map(|l| &l.above).map(|(_, text)| text);
+        let blocks = page.own.iter().chain(linked.flat_map(|l| &l.blocks));
+        let texts = above.chain(blocks.map(|block| &block.content));
+        self.refer(texts.map(String::as_str));
+        page.targets = self.targets()?;
+        Ok(page)
     }
 
     /// Loads the rows of the lists that are in view. `follow` first scrolls
@@ -690,6 +739,7 @@ impl Backend {
         let own: Vec<Block> = blocks
             .into_iter()
             .map(|b| Block {
+                id: Some(b.uuid),
                 depth: b.depth,
                 content: b.content,
             })
@@ -698,9 +748,10 @@ impl Backend {
         let mut data = PageData {
             name,
             children,
-            own: render(&own),
+            own,
             linked: Vec::new(),
             block: false,
+            targets: Targets::new(),
         };
         for group in linked {
             for reference in group.refs {
@@ -708,65 +759,66 @@ impl Backend {
                 data.linked.push(bound);
             }
         }
-        Ok(data)
+        self.with_targets(data)
     }
 
     /// Hands out a fresh key for a linked reference, and remembers which
-    /// blocks the key stands for.
+    /// block the key stands for.
     fn bind(&mut self, source: &str, reference: LinkedRef) -> LinkedData {
         self.next_key += 1;
-        let (ids, above) = reference.above.into_iter().unzip();
-        let bound = Bound {
-            roots: vec![reference.root],
-            above: ids,
-        };
-        self.bindings.insert(self.next_key, bound);
+        self.bindings.insert(self.next_key, vec![reference.root]);
         LinkedData {
             key: self.next_key,
             source: source.to_string(),
-            above,
-            text: render(&reference.blocks),
+            above: reference.above,
+            blocks: reference.blocks,
         }
     }
 
     /// Opens one block alone: the page it is on becomes the open page.
-    fn open_block(&mut self, target: &Target, leave: &str) -> lv_store::Result<Reply> {
+    fn open_block(&mut self, block: Uuid, leave: &str) -> lv_store::Result<Reply> {
         let graph = self.graph;
-        let (start, skip) = match *target {
-            Target::Above { key, level } => {
-                let id = self.bound(key)?.above.get(level);
-                (Start::Block(*id.ok_or(Error::NotFound)?), 0)
-            }
-            Target::Row {
-                key: Some(key),
-                row,
-            } => {
-                let id = self.bound(key)?.roots.first();
-                (Start::Block(*id.ok_or(Error::NotFound)?), row)
-            }
-            Target::Row { key: None, row } => (Start::Page(&self.open), row),
-        };
-        let db = self.db.as_ref().ok_or(Error::NotFound)?;
-        let mut group = db.load_block(graph, start, skip)?;
+        let mut group = self.db()?.load_block(graph, block)?;
         let name = group.source.name;
         let removed = self.leave(leave, &name)?;
         self.open.clone_from(&name);
         self.bindings.clear();
         let linked = vec![self.bind(&name, group.refs.remove(0))];
+        let page = self.with_targets(PageData {
+            name,
+            children: Vec::new(),
+            own: Vec::new(),
+            linked,
+            block: true,
+            targets: Targets::new(),
+        })?;
         Ok(Reply::Page {
-            page: PageData {
-                name,
-                children: Vec::new(),
-                own: String::new(),
-                linked,
-                block: true,
-            },
+            page,
             lists: self.lists(true)?,
             removed,
             notice: None,
             renamed: None,
         })
     }
+}
+
+/// Opens a web address in the browser, with the system's own command. Only
+/// the address leaves the app. It is passed as it is, not through a shell.
+fn open_web(address: &str) -> std::io::Result<()> {
+    let command = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut running = Command::new(command)
+        .arg(address)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // It may run for as long as the browser does.
+    std::thread::spawn(move || running.wait());
+    Ok(())
 }
 
 /// The text of an export file, or why it can't be read, in words for the user.
@@ -819,7 +871,7 @@ fn counted(count: usize, what: &str) -> String {
     let digits = count.to_string();
     let mut number = String::new();
     for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             number.push(',');
         }
         number.push(digit);

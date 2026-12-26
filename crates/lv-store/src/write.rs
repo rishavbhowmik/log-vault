@@ -3,18 +3,27 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lv_core::{
-    Block, is_journal_name, is_under, is_valid_name, match_blocks, moved, name_key, ref_spans,
+    Block, Uuid, block_refs, is_journal_name, is_under, is_valid_name, moved, name_key, ref_spans,
     rewrite_refs, state_index,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{
-    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, block_page,
-    children, graph_name, load_blocks, page_id, page_named, subtree_end,
+    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, block_id,
+    block_page, children, graph_name, load_blocks, new_block_id, page_id, page_named, subtree_end,
 };
 
-/// A block to store: the old id it continues (if any), its depth and content.
-type Planned<'a> = (Option<Id>, usize, &'a str);
+/// A block to store.
+struct Planned<'a> {
+    /// The stored block it is, if it is one.
+    old: Option<&'a StoredBlock>,
+    /// The id to store a new block with. `None` makes one.
+    uuid: Option<Uuid>,
+    depth: usize,
+    content: &'a str,
+    /// It comes from an import: storing it is not an edit.
+    imported: bool,
+}
 
 impl Db {
     /// Replaces a page's own blocks with `new`. Only changed blocks are written.
@@ -38,15 +47,7 @@ impl Db {
             None => ensure_page(&tx, graph, name)?.0,
         };
         let old = load_blocks(&tx, page)?;
-        let matches = match_blocks(
-            &contents(&old),
-            &new.iter().map(|b| b.content.as_str()).collect::<Vec<_>>(),
-        );
-        let plan: Vec<Planned> = new
-            .iter()
-            .zip(matches)
-            .map(|(b, m)| (m.map(|i| old[i].id), b.depth, b.content.as_str()))
-            .collect();
+        let plan = planned(&old, new, 0);
 
         let mut lost = BTreeSet::from([page]);
         write_blocks(&tx, graph, page, &old, &plan, &mut out, &mut lost)?;
@@ -95,16 +96,8 @@ impl Db {
         }
 
         let inside = &old[start..end];
-        let matches = match_blocks(
-            &contents(inside),
-            &new.iter().map(|b| b.content.as_str()).collect::<Vec<_>>(),
-        );
         let mut plan: Vec<Planned> = old[..start].iter().map(keep).collect();
-        plan.extend(
-            new.iter()
-                .zip(matches)
-                .map(|(b, m)| (m.map(|i| inside[i].id), base + b.depth, b.content.as_str())),
-        );
+        plan.extend(planned(inside, new, base));
         plan.extend(old[end..].iter().map(keep));
 
         let mut out = Outcome::default();
@@ -360,11 +353,30 @@ fn merge_pages(tx: &Transaction, from: Id, into: Id) -> Result<()> {
 
 /// A stored block that stays exactly as it is.
 fn keep(b: &StoredBlock) -> Planned<'_> {
-    (Some(b.id), b.depth, b.content.as_str())
+    Planned {
+        old: Some(b),
+        uuid: None,
+        depth: b.depth,
+        content: &b.content,
+        imported: false,
+    }
 }
 
-fn contents(blocks: &[StoredBlock]) -> Vec<&str> {
-    blocks.iter().map(|b| b.content.as_str()).collect()
+/// Which of the blocks `old` each block of `new` is: the one with its id.
+/// Nothing is guessed. Any other block is a new one. `base` is added to the
+/// depths of `new`.
+fn planned<'a>(old: &'a [StoredBlock], new: &'a [Block], base: usize) -> Vec<Planned<'a>> {
+    let mut by_id: HashMap<Uuid, &StoredBlock> = old.iter().map(|b| (b.uuid, b)).collect();
+    new.iter()
+        .map(|b| Planned {
+            // Taken out, so an id given twice finds its block once.
+            old: b.id.and_then(|id| by_id.remove(&id)),
+            uuid: b.id,
+            depth: base + b.depth,
+            content: &b.content,
+            imported: false,
+        })
+        .collect()
 }
 
 /// Returns the page's id, creating the page if needed (`true` if created).
@@ -392,13 +404,13 @@ fn write_blocks(
     out: &mut Outcome,
     lost: &mut BTreeSet<Id>,
 ) -> Result<Vec<Id>> {
-    let old_by_id: HashMap<Id, &StoredBlock> = old.iter().map(|b| (b.id, b)).collect();
     let mut ids = Vec::with_capacity(plan.len());
     let mut path: Vec<Id> = Vec::new(); // the blocks above the current one, outermost first
     let mut next_position: Vec<i64> = Vec::new(); // per depth, under the current parent
 
-    for &(keep, depth, content) in plan {
-        let depth = depth.min(path.len());
+    for planned in plan {
+        let content = planned.content;
+        let depth = planned.depth.min(path.len());
         path.truncate(depth);
         next_position.truncate(depth + 1);
         if next_position.len() == depth {
@@ -408,23 +420,42 @@ fn write_blocks(
         let position = next_position[depth];
         next_position[depth] += 1;
 
-        let id = if let Some(before) = keep.and_then(|id| old_by_id.get(&id)) {
+        let id = if let Some(before) = planned.old {
             if before.parent != parent || before.position != position || before.content != content {
+                // Another place on the page is not an edit: only new text is.
                 tx.execute(
-                    "UPDATE block SET parent_id = ?1, position = ?2, content = ?3 WHERE id = ?4",
+                    "UPDATE block SET parent_id = ?1, position = ?2, content = ?3,
+                     edited = CASE WHEN content = ?3 THEN edited ELSE unixepoch() END
+                     WHERE id = ?4",
                     params![parent, position, content, before.id],
                 )?;
                 out.updated += 1;
             }
             if before.content != content {
+                tx.prepare_cached("DELETE FROM block_link WHERE block_id = ?1")?
+                    .execute([before.id])?;
                 index_block(tx, graph, before.id, content, out, lost)?;
             }
             before.id
         } else {
-            tx.execute(
-                "INSERT INTO block (page_id, parent_id, position, content) VALUES (?1, ?2, ?3, ?4)",
-                params![page, parent, position, content],
-            )?;
+            // No two blocks of a graph have one id. An id that is in use, on
+            // this page or another, is not given to a second block.
+            let uuid = match planned.uuid {
+                Some(uuid) if block_id(tx, graph, uuid)?.is_none() => uuid,
+                _ => new_block_id(),
+            };
+            tx.prepare_cached(
+                "INSERT INTO block (uuid, page_id, parent_id, position, content, edited)
+                 VALUES (?1, ?2, ?3, ?4, ?5, iif(?6, NULL, unixepoch()))",
+            )?
+            .execute(params![
+                uuid.as_bytes(),
+                page,
+                parent,
+                position,
+                content,
+                planned.imported
+            ])?;
             out.inserted += 1;
             let id = tx.last_insert_rowid();
             index_block(tx, graph, id, content, out, lost)?;
@@ -484,6 +515,17 @@ fn index_block(
             params![block, page],
         )?;
     }
+    index_block_links(tx, block, content)
+}
+
+/// Writes the index rows for the block references in one block, which has
+/// none yet. The block a reference points at may not exist, so there is
+/// nothing to look up.
+fn index_block_links(tx: &Transaction, block: Id, content: &str) -> Result<()> {
+    for link in block_refs(content) {
+        tx.prepare_cached("INSERT OR IGNORE INTO block_link (block_id, target) VALUES (?1, ?2)")?
+            .execute(params![block, link.id.as_bytes()])?;
+    }
     Ok(())
 }
 
@@ -536,10 +578,10 @@ fn fill(
         if !written.insert(page) {
             return Err(Error::InvalidName);
         }
-        let plan: Vec<Planned> = blocks
-            .iter()
-            .map(|b| (None, b.depth, b.content.as_str()))
-            .collect();
+        let mut plan = planned(&[], blocks, 0);
+        for block in &mut plan {
+            block.imported = true;
+        }
         write_blocks(tx, graph.id, page, &[], &plan, &mut out, &mut lost)?;
     }
     // A page of only empty blocks that nothing references doesn't exist.

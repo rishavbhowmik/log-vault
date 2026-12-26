@@ -2,20 +2,23 @@
 
 use lv_core::{STATES, state_index};
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DbForm, FORM_FIRST_ROW, FORM_PATH_ROW, Screen};
-use crate::config::KeyBind;
-use crate::editor::{Column, DocLine, Editor, MARKER, Mode, NAME_MARK, Popup, TEXT_INDENT};
+use crate::config::{Config, KeyBind};
+use crate::editor::{
+    Column, DocLine, Editor, LinkBox, MARKER, Mode, NAME_MARK, Popup, TEXT_INDENT,
+};
 use crate::input::LineInput;
+use crate::links::{Link, Shown, first_line};
 use crate::options::{self, Options};
 use crate::outline::{char_width, line_of, screen_lines, width};
 use crate::search::{GUTTER, RowKind, Search};
-use crate::suggest::Suggest;
+use crate::suggest::{Offers, Suggest};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LABEL_WIDTH: u16 = 10;
@@ -167,6 +170,9 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
     let column = editor.column();
     let frame_style = |active: bool| if active { theme.accent } else { theme.border };
     let mark = |selected: bool| if selected { "▶ " } else { "  " };
+    // A task state is in the pages list too. One pointer shows the open page:
+    // in the tasks box while that has the focus, else in the pages list.
+    let in_tasks = column == Some(Column::Tasks);
     let mut cursor = None;
 
     if regions.journals_frame.width > 0 {
@@ -197,12 +203,12 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
     if regions.tasks_frame.width > 0 && regions.tasks_frame.height > 0 {
         let block = Block::bordered()
             .title(" Tasks ")
-            .border_style(frame_style(column == Some(Column::Tasks)));
+            .border_style(frame_style(in_tasks));
         frame.render_widget(block, regions.tasks_frame);
         let open = state_index(&editor.page);
         let rows = STATES.iter().zip(editor.lists.tasks).enumerate();
         let lines = rows.map(|(row, (state, count))| {
-            let name = format!("{}{state} ", mark(open == Some(row)));
+            let name = format!("{}{state} ", mark(in_tasks && open == Some(row)));
             // The count ends at the right edge, with a space before the border.
             let room = usize::from(regions.tasks.width).saturating_sub(width(&name) + 1);
             format!("{name}{count:>room$}").into()
@@ -221,7 +227,7 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
         let lines = rows.map(|(index, part)| {
             let name = &editor.lists.pages[index];
             let mark = if part.start == 0 {
-                format!("{}# ", mark(*name == editor.page))
+                format!("{}# ", mark(!in_tasks && *name == editor.page))
             } else {
                 " ".repeat(MARKER + NAME_MARK)
             };
@@ -243,7 +249,14 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
         cursor = Some(search_screen(app, search, frame));
     }
     if let Some(popup) = &editor.popup {
-        cursor = self::popup(popup, frame, theme.accent, theme.error);
+        let size = (frame.area().width, frame.area().height);
+        cursor = match (popup, editor.link_box(size)) {
+            (Popup::Links { links, selected }, Some(at)) => {
+                links_popup(links, *selected, &at, editor, frame, theme);
+                None
+            }
+            _ => self::popup(popup, frame, theme.accent, theme.error),
+        };
     }
     if let Some(options) = &app.options {
         options_screen(app, options, frame);
@@ -329,9 +342,9 @@ fn page_area(
 ) -> Option<Position> {
     let at = editor.cursor;
     // The box that is edited, or selected when moving around, stands out.
-    let editing = matches!(editor.mode, Mode::Edit | Mode::Nav(Column::Editor));
+    let in_page = matches!(editor.mode, Mode::Edit | Mode::Nav(Column::Editor));
     let border = |section: usize| {
-        let active = editing && section == at.section;
+        let active = in_page && section == at.section;
         Style::new().fg(if active { accent } else { dim })
     };
     let sides = |frame: &mut Frame, y: u16, section: usize| {
@@ -358,8 +371,8 @@ fn page_area(
                 line,
                 range,
             } => {
-                let block = &editor.sections[section].rows[row];
-                let focused = (section, row) == (at.section, at.row);
+                let block = editor.shown(section, row, range.clone());
+                let editing = editor.is_editing(section, row);
                 let (indent, room) =
                     Editor::text_room(area.width, editor.drawn_depth(section, row));
                 let x = area.x + TEXT_INDENT + u16::try_from(indent).unwrap_or(0);
@@ -367,18 +380,24 @@ fn page_area(
                 if line == 0 {
                     put(frame, area, x, y, "- ");
                 }
-                let text = &block.text[range.clone()];
+                let text = &block.text;
                 let wraps = editor.wraps(section, row);
                 // The selected part of this line, as positions in `text`.
-                let selected = editor.selection().filter(|_| focused).map(|selected| {
+                let selected = editor.selection().filter(|_| editing).map(|selected| {
                     let clamp = |p: usize| p.clamp(range.start, range.end) - range.start;
                     clamp(selected.start)..clamp(selected.end)
                 });
-                let skip = if focused && !wraps { editor.hscroll } else { 0 };
-                let mut shown = text_line(text, skip, room, selected.as_ref());
+                let skip = if editing && !wraps { editor.hscroll } else { 0 };
+                let style = |index: usize| match &selected {
+                    Some(selected) if selected.contains(&index) => {
+                        Style::new().add_modifier(Modifier::REVERSED)
+                    }
+                    _ => reference_style(&block, index, dim),
+                };
+                let mut shown = text_line(text, skip, room, style);
                 // A line cut at the edge says so.
-                if !wraps && !focused && width(text) > room {
-                    shown = text_line(text, 0, room.saturating_sub(1), None);
+                if !wraps && !editing && width(text) > room {
+                    shown = text_line(text, 0, room.saturating_sub(1), style);
                     shown.push_span("…");
                 }
                 if editor.is_finished(section, row) {
@@ -387,8 +406,9 @@ fn page_area(
                 let text_x = x + u16::try_from(MARKER).unwrap_or(0);
                 put(frame, area, text_x, y, shown);
 
-                let lines = screen_lines(&block.text, room, wraps);
-                if focused && line_of(&lines, at.at) == line {
+                let stored = &editor.sections[section].rows[row].text;
+                let lines = screen_lines(stored, room, wraps);
+                if editing && line_of(&lines, at.at) == line {
                     let column = width(&text[..at.at - range.start]);
                     if column >= skip && column - skip <= room {
                         let column = u16::try_from(column - skip).unwrap_or(0);
@@ -404,19 +424,14 @@ fn page_area(
             DocLine::TitleRest(section, part) => {
                 sides(frame, y, section);
                 let title = editor.section_title(section)[part].to_string();
-                put(
-                    frame,
-                    area,
-                    area.x + TEXT_INDENT,
-                    y,
-                    Span::styled(title, border(section)),
-                );
+                let title = Span::styled(title, border(section));
+                put(frame, area, area.x + TEXT_INDENT, y, title);
             }
             DocLine::Above { section, level } => {
                 sides(frame, y, section);
-                let (indent, shown) = above_row(editor, section, level, area.width);
+                let (indent, shown) = above_row(editor, section, level, area.width, dim);
                 let x = area.x + TEXT_INDENT + u16::try_from(indent).unwrap_or(0);
-                put(frame, area, x, y, Span::styled(shown, Style::new().fg(dim)));
+                put(frame, area, x, y, shown);
             }
             DocLine::Bottom(section) => {
                 let edge = box_edge('└', '┘', "", usize::from(area.width));
@@ -453,16 +468,36 @@ fn between_row(
 /// A block above a linked reference, as its row shows it: how far it is
 /// indented, and its first line, cut with `…` when there is more. It has
 /// no marker, so it gets that room too.
-fn above_row(editor: &Editor, section: usize, level: usize, page_width: u16) -> (usize, String) {
+fn above_row(
+    editor: &Editor,
+    section: usize,
+    level: usize,
+    page_width: u16,
+    dim: Color,
+) -> (usize, Line<'static>) {
     let (indent, room) = Editor::text_room(page_width, level);
-    let (text, more) = editor.above_line(section, level);
+    let (first, more) = editor.above_line(section, level);
+    let text = Shown::new(first, 0..first.len(), &editor.targets);
     let room = room + MARKER;
-    let shown = if more {
-        format!("{}…", clip(text, 0, room.saturating_sub(1)))
+    let style = |index| reference_style(&text, index, dim);
+    let shown = if more || width(&text.text) > room {
+        let mut shown = text_line(&text.text, 0, room.saturating_sub(1), style);
+        shown.push_span("…");
+        shown
     } else {
-        cut(text, room)
+        text_line(&text.text, 0, room, style)
     };
-    (indent, shown)
+    (indent, shown.style(Style::new().fg(dim)))
+}
+
+/// How the character at `index` of a drawn text looks: a block reference is
+/// underlined, or dim if its target is missing.
+fn reference_style(shown: &Shown, index: usize, dim: Color) -> Style {
+    match shown.reference(index) {
+        Some(true) => Style::new().add_modifier(Modifier::UNDERLINED),
+        Some(false) => Style::new().fg(dim),
+        None => Style::new(),
+    }
 }
 
 /// A row of the hierarchy list: only the last part of the name, indented
@@ -482,13 +517,14 @@ fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
         Mode::Edit => {
             let short = |key: KeyBind| key.label().replace("Ctrl-", "^");
             let task = if app.config.tasks {
-                format!(" · {} task", short(app.config.task))
+                format!(" · {} task", short(app.config.keys.task))
             } else {
                 String::new()
             };
             format!(
-                "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent{task} · ^B block · {} undo · ^Q quit",
-                short(app.config.undo)
+                "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent{task} · {} block · {} undo · ^Q quit",
+                short(app.config.keys.open_block),
+                short(app.config.keys.undo)
             )
         }
         Mode::Nav(_) => format!(
@@ -517,8 +553,9 @@ fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
     put(frame, area, area.x, area.y, line);
 }
 
-/// Draws the page names offered for the link being typed, in a box under
-/// the cursor (above it when there is no room below).
+/// Draws what is offered for the link being typed, in a box under the cursor
+/// (above it when there is no room below): page names, or the first line of
+/// each block with its page, and the hint.
 fn suggestions(
     suggest: &Suggest,
     frame: &mut Frame,
@@ -527,10 +564,33 @@ fn suggestions(
     accent: Color,
     dim: Color,
 ) {
-    let longest = suggest.names.iter().map(|name| width(name)).max();
-    let inner = longest.unwrap_or(0).clamp(12, 40);
+    if !suggest.is_shown() {
+        return;
+    }
+    let plain = Style::new();
+    let hint = suggest.hint();
+    let (rows, widest): (Vec<_>, _) = match &suggest.offers {
+        Offers::Pages(names) => {
+            let names = names.iter().map(|name| (name.as_str(), plain, ""));
+            let rows = names.chain([("+ New page", plain.fg(dim), "")]);
+            (rows.collect(), 40)
+        }
+        Offers::Blocks(found) => {
+            let blocks = found.blocks.iter();
+            let rows = blocks.map(|hit| (first_line(&hit.content), plain, &*hit.page.name));
+            let hint = hint.as_deref().map(|hint| (hint, plain.fg(dim), ""));
+            (rows.chain(hint).collect(), 60)
+        }
+    };
+    // Two columns between a block and its page.
+    let gap = |note: &str| if note.is_empty() { 0 } else { 2 };
+    let longest = rows
+        .iter()
+        .map(|(text, _, note)| width(text) + gap(note) + width(note));
+    let room = usize::from(page.width).saturating_sub(4);
+    let inner = longest.max().unwrap_or(0).clamp(12, widest).min(room);
     let box_width = u16::try_from(inner + 4).unwrap_or(0).min(page.width);
-    let box_height = u16::try_from(suggest.names.len() + 3).unwrap_or(0);
+    let box_height = u16::try_from(rows.len() + 2).unwrap_or(0);
     let below = cursor.y + 1;
     let y = if below + box_height <= page.bottom() {
         below
@@ -547,25 +607,20 @@ fn suggestions(
     let area = Rect::new(x, y, box_width, box_height);
     frame.render_widget(Clear, area);
     frame.render_widget(Block::bordered().border_style(accent), area);
-    let names = suggest.names.iter().map(|name| (cut(name, inner), None));
-    let rows = names.chain([("+ New page".to_string(), Some(dim))]);
-    for (index, (text, color)) in rows.enumerate() {
-        let chosen = index == suggest.selected;
-        let style = match color {
-            _ if chosen => Style::new().fg(accent),
-            Some(color) => Style::new().fg(color),
-            None => Style::new(),
-        };
+    let inside = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+    for (index, (text, style, note)) in rows.into_iter().enumerate() {
+        let chosen = index == suggest.selected && suggest.rows() > 0;
+        let style = if chosen { plain.fg(accent) } else { style };
         let mark = if chosen { "▶ " } else { "  " };
+        let note = cut(note, inner / 3);
+        let text = cut(text, inner.saturating_sub(gap(&note) + width(&note)));
+        let space = inner.saturating_sub(width(&text) + width(&note));
+        let line = Line::from(vec![
+            Span::styled(format!("{mark}{text}{}", " ".repeat(space)), style),
+            Span::styled(note, plain.fg(dim)),
+        ]);
         let row = u16::try_from(index + 1).unwrap_or(0);
-        let inside = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
-        put(
-            frame,
-            inside,
-            area.x + 1,
-            area.y + row,
-            Span::styled(format!("{mark}{text}"), style),
-        );
+        put(frame, inside, area.x + 1, area.y + row, line);
     }
 }
 
@@ -676,12 +731,60 @@ fn search_screen(app: &App, search: &Search, frame: &mut Frame) -> Position {
     cursor
 }
 
+/// Draws the box of links: what each one opens, and whether that is a page,
+/// a block or a web address.
+fn links_popup(
+    links: &[Link],
+    selected: usize,
+    at: &LinkBox,
+    editor: &Editor,
+    frame: &mut Frame,
+    theme: &Config,
+) {
+    frame.render_widget(Clear, at.frame);
+    let border = Block::bordered()
+        .title(" Open link ")
+        .border_style(theme.accent);
+    frame.render_widget(border, at.frame);
+    let inside = at.frame.inner(Margin::new(1, 1));
+    let dim = Style::new().fg(theme.border);
+    let left = inside.x + 1;
+    for (row, y) in at.rows.iter().zip(at.inside.y..) {
+        let link = &links[row.link];
+        let missing = matches!(link, Link::Block(id) if !editor.targets.contains_key(id));
+        let style = if row.link == selected {
+            Style::new().fg(theme.accent)
+        } else if missing {
+            dim
+        } else {
+            Style::new()
+        };
+        let mark = if row.first && row.link == selected {
+            "▸ "
+        } else {
+            "  "
+        };
+        let text = format!("{mark}{}", row.text);
+        put(frame, inside, left, y, Span::styled(text, style));
+        if row.first {
+            let kind = link.kind();
+            let length = u16::try_from(kind.len() + 1).unwrap_or(0);
+            let x = inside.right().saturating_sub(length).max(left);
+            put(frame, inside, x, y, Span::styled(kind, dim));
+        }
+    }
+    let hint = "↑↓ choose · Enter open · Esc close";
+    put(frame, inside, left, at.inside.bottom(), hint);
+}
+
 /// Draws a popup in the middle of the screen. Returns the cursor position if it has a field.
 fn popup(popup: &Popup, frame: &mut Frame, accent: Color, error_color: Color) -> Option<Position> {
     let screen = frame.area();
     let (title, height) = match popup {
         Popup::Rename { .. } => (" Rename page ", 4),
         Popup::Merge { .. } => (" Merge pages ", 5),
+        // Drawn by `links_popup`.
+        Popup::Links { .. } => return None,
     };
     let width = 46.min(screen.width);
     let area = Rect::new(
@@ -724,6 +827,7 @@ fn popup(popup: &Popup, frame: &mut Frame, accent: Color, error_color: Color) ->
             put(frame, area, x, y + 2, "y merge · n cancel");
             None
         }
+        Popup::Links { .. } => None,
     }
 }
 
@@ -752,8 +856,11 @@ fn options_screen(app: &App, options: &Options, frame: &mut Frame) {
         area.width.saturating_sub(1),
         area.height.saturating_sub(1),
     );
-    for (row, name) in options::ROWS.iter().enumerate() {
-        let y = area.y + 1 + u16::try_from(row).unwrap_or(0);
+    // On a short screen the rows scroll, so the selected one is always seen.
+    let shown = height.saturating_sub(4);
+    let first = (options.selected + 1).saturating_sub(usize::from(shown));
+    let rows = options::ROWS.iter().enumerate().skip(first);
+    for ((row, name), y) in rows.zip(area.y + 1..area.y + 1 + shown) {
         let selected = row == options.selected;
         let value = if selected && options.capture {
             "press a key…".to_string()
@@ -769,7 +876,7 @@ fn options_screen(app: &App, options: &Options, frame: &mut Frame) {
         let line = Span::styled(format!("{mark} {name:<24} {value}"), style);
         put(frame, inside, area.x + 2, y, line);
     }
-    let below = area.y + 2 + rows;
+    let below = area.y + 2 + shown;
     let (text, color) = match &options.error {
         Some(error) => (format!("✗ {error}"), theme.error),
         None if options.selected >= options::UNDO => (
@@ -816,7 +923,7 @@ fn cut(text: &str, room: usize) -> String {
 
 /// The part of `text` from screen column `skip`, at most `width` columns wide.
 fn clip(text: &str, skip: usize, width: usize) -> String {
-    text_line(text, skip, width, None)
+    text_line(text, skip, width, |_| Style::new())
         .spans
         .into_iter()
         .map(|span| span.content)
@@ -824,12 +931,12 @@ fn clip(text: &str, skip: usize, width: usize) -> String {
 }
 
 /// One row of editor text: scrolled sideways by `skip`, cut to `width`, with
-/// the `selected` part (positions in `text`) highlighted.
+/// each character in the style of its position in `text`.
 fn text_line(
     text: &str,
     skip: usize,
     width: usize,
-    selected: Option<&std::ops::Range<usize>>,
+    style: impl Fn(usize) -> Style,
 ) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut x = 0;
@@ -843,12 +950,7 @@ fn text_line(
             if x + w > skip + width {
                 break;
             }
-            let highlighted = selected.is_some_and(|range| range.contains(&index));
-            let style = if highlighted {
-                Style::new().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::new()
-            };
+            let style = style(index);
             let c = if c == '\t' { ' ' } else { c };
             match spans.last_mut() {
                 Some(span) if span.style == style => span.content.to_mut().push(c),

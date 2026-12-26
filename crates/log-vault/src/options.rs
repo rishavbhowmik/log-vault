@@ -5,7 +5,7 @@ use ratatui::style::Color;
 
 use crate::config::{COLORS, Change, Config, KeyBind, Setting, search_key};
 
-pub const ROWS: [&str; 13] = [
+pub const ROWS: [&str; 20] = [
     "Wrap blocks",
     "Wrap the focused block",
     "Wrap titles",
@@ -15,16 +15,22 @@ pub const ROWS: [&str; 13] = [
     "Border colour",
     "Error colour",
     "Task tracking",
+    "Left click asks to open",
     "Undo key",
     "Redo key",
+    "Copy key",
+    "Cut key",
+    "Paste key",
     "Task key",
+    "Open link key",
+    "Open block key",
+    "Back key",
     "Search key",
 ];
-/// The rows from here on are keys: Enter, then the new key.
-pub const UNDO: usize = 9;
-const REDO: usize = 10;
-const TASK: usize = 11;
-const SEARCH: usize = 12;
+/// The rows from here on are keys: Enter, then the new key. First those of
+/// `KeySet::slots`, in its order, then the search key.
+pub const UNDO: usize = 10;
+const SEARCH: usize = ROWS.len() - 1;
 
 #[derive(Default)]
 pub struct Options {
@@ -56,10 +62,12 @@ pub fn shown(config: &Config, row: usize) -> String {
         6 => color_name(config.border),
         7 => color_name(config.error),
         8 => yes_no(config.tasks),
-        UNDO => config.undo.label(),
-        REDO => config.redo.label(),
-        TASK => config.task.label(),
-        _ => config.search.to_string(),
+        9 => yes_no(config.left_click_asks),
+        SEARCH => config.search.to_string(),
+        _ => {
+            let mut keys = config.keys;
+            keys.slots()[row - UNDO].1.label()
+        }
     }
 }
 
@@ -125,6 +133,7 @@ impl Options {
             6 => color(&mut config.border, "border"),
             7 => color(&mut config.error, "error"),
             8 => toggle(&mut config.tasks, "tasks", "enabled"),
+            9 => toggle(&mut config.left_click_asks, "mouse", "left_click_asks"),
             _ => Outcome::Nothing,
         }
     }
@@ -153,26 +162,22 @@ impl Options {
                 }
             };
         }
-        let mut keys = [
-            (UNDO, "undo", &mut config.undo),
-            (REDO, "redo", &mut config.redo),
-            (TASK, "task", &mut config.task),
-        ];
-        let selected = self.selected;
-        let taken = |bind| {
-            keys.iter()
-                .any(|(row, _, key)| *row != selected && **key == bind)
-        };
-        match KeyBind::pressed(key) {
-            Ok(bind) if taken(bind) => {
-                self.error = Some(format!("{} is already used", bind.label()));
+        let bind = match KeyBind::pressed(key) {
+            Ok(bind) => bind,
+            Err(problem) => {
+                self.error = Some(problem);
+                return Outcome::Nothing;
             }
-            Ok(bind) => {
-                let Some((_, name, slot)) = keys.iter_mut().find(|(row, ..)| *row == selected)
-                else {
-                    return Outcome::Nothing;
-                };
-                **slot = bind;
+        };
+        // Tried on a copy, so that a key that is refused changes nothing.
+        let mut keys = config.keys;
+        let Some((name, slot)) = keys.slots().into_iter().nth(self.selected - UNDO) else {
+            return Outcome::Nothing;
+        };
+        *slot = bind;
+        match keys.checked() {
+            Ok(keys) => {
+                config.keys = keys;
                 return Outcome::Changed(Change {
                     table: "keys",
                     key: name,

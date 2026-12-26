@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use rusqlite::types::Value;
 
-use lv_core::name_key;
+use lv_core::{Uuid, name_key};
 
 use crate::{Db, Id, PageInfo, Result};
 
@@ -14,10 +14,31 @@ pub const MIN_SEARCH_CHARS: usize = 3;
 /// A block that matched a search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextHit {
-    pub block: Id,
+    pub block: Uuid,
     /// The page the block is on.
     pub page: PageInfo,
     pub content: String,
+}
+
+/// Blocks to choose from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockOffers {
+    pub blocks: Vec<TextHit>,
+    /// Only the hottest blocks were looked at, not every block of the graph.
+    pub only_hot: bool,
+}
+
+/// How many of the most linked blocks, and how many of the blocks edited
+/// last, can be hot. No other block is looked at.
+const HOT: usize = 500;
+
+/// What a block's last edit adds to its heat: up to so many days ago, this
+/// much. The first that fits counts.
+const FRESHNESS: [(u32, u32); 3] = [(1, 3), (7, 2), (30, 1)];
+
+/// Whether the index can look up `word`.
+fn is_indexed(word: &str) -> bool {
+    word.chars().count() >= MIN_SEARCH_CHARS
 }
 
 impl Db {
@@ -87,11 +108,10 @@ impl Db {
         phrase: &str,
         limit: usize,
     ) -> Result<Vec<TextHit>> {
-        let long = |word: &str| word.chars().count() >= MIN_SEARCH_CHARS;
         // Quoted, so nothing typed is read as search syntax.
         let indexed: Vec<String> = words
             .iter()
-            .filter(|word| long(word))
+            .filter(|word| is_indexed(word))
             .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
             .collect();
         if indexed.is_empty() {
@@ -103,30 +123,39 @@ impl Db {
             Value::Text(phrase.to_string()),
             Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
         ];
-        let mut short = String::new();
-        for word in words.iter().filter(|word| !long(word)) {
-            values.push(Value::Text((*word).to_string()));
-            write!(
-                short,
-                " AND instr(lower(b.content), lower(?{})) > 0",
-                values.len()
-            )
-            .ok();
-        }
-        let sql = format!(
-            "SELECT b.id, b.content, p.name, p.is_journal
-             FROM block_text JOIN block b ON b.id = block_text.rowid
-             JOIN page p ON p.id = b.page_id
-             WHERE block_text MATCH ?1 AND p.graph_id = ?2{short}
-             ORDER BY instr(lower(b.content), lower(?3)) > 0 DESC, bm25(block_text),
-                      p.is_journal DESC, CASE WHEN p.is_journal THEN p.name END DESC,
-                      p.name, b.id
-             LIMIT ?4"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let short = words.iter().filter(|word| !is_indexed(word));
+        let short = holds_words(short, &mut values);
+        self.text_hits(&text_query(&short), values)
+    }
+
+    /// Up to `limit` blocks to choose from for the words of `query`. With a
+    /// word the index can look up, every block is searched. Without one it is
+    /// the hottest blocks that contain every word, or all of them if nothing
+    /// is typed.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn offer_blocks(&self, graph: Id, query: &str, limit: usize) -> Result<BlockOffers> {
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let only_hot = !words.iter().any(|word| is_indexed(word));
+        let blocks = if only_hot {
+            let mut values = vec![
+                Value::Integer(graph),
+                Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+            ];
+            let holds = holds_words(words.iter(), &mut values);
+            self.text_hits(&hot_query(&holds), values)?
+        } else {
+            self.search_text(graph, &words, query, limit)?
+        };
+        Ok(BlockOffers { blocks, only_hot })
+    }
+
+    fn text_hits(&self, sql: &str, values: Vec<Value>) -> Result<Vec<TextHit>> {
+        let mut stmt = self.conn.prepare(sql)?;
         let hits = stmt.query_map(rusqlite::params_from_iter(values), |r| {
             Ok(TextHit {
-                block: r.get(0)?,
+                block: Uuid::from_bytes(r.get(0)?),
                 content: r.get(1)?,
                 page: PageInfo {
                     name: r.get(2)?,
@@ -138,9 +167,88 @@ impl Db {
     }
 }
 
+/// The conditions that a block holds each of `words`, by plain comparison.
+/// The words are added to `values`.
+fn holds_words<'a>(words: impl Iterator<Item = &'a &'a str>, values: &mut Vec<Value>) -> String {
+    let mut sql = String::new();
+    for word in words {
+        values.push(Value::Text((*word).to_string()));
+        let number = values.len();
+        write!(sql, " AND instr(lower(b.content), lower(?{number})) > 0").ok();
+    }
+    sql
+}
+
+/// The query for the hottest blocks. `holds` has more conditions.
+///
+/// Heat is the number of blocks that point at the block, plus its freshness.
+/// A block without any is left out. At most [`HOT`] blocks come from each
+/// side, each through its index, so not every block is read. `CROSS JOIN`
+/// fixes the order, as in [`text_query`].
+///
+/// The links are counted without looking up the graph of each one, which
+/// would take most of the time. It matters only if one export is in two
+/// graphs: then a block has the links of both.
+fn hot_query(holds: &str) -> String {
+    let mut freshness = String::new();
+    for (days, heat) in FRESHNESS {
+        write!(
+            freshness,
+            " WHEN b.edited > unixepoch() - {days} * 86400 THEN {heat}"
+        )
+        .ok();
+    }
+    format!(
+        "WITH linked (uuid, links) AS MATERIALIZED (
+             SELECT target, count(*) FROM block_link GROUP BY target
+         ),
+         hot (id) AS (
+             SELECT id FROM (
+                 SELECT b.id FROM linked l CROSS JOIN block b ON b.uuid = l.uuid
+                 CROSS JOIN page p ON p.id = b.page_id
+                 WHERE p.graph_id = ?1 ORDER BY l.links DESC LIMIT {HOT}
+             )
+             UNION
+             SELECT id FROM (
+                 SELECT b.id FROM block b CROSS JOIN page p ON p.id = b.page_id
+                 WHERE b.edited IS NOT NULL AND p.graph_id = ?1
+                 ORDER BY b.edited DESC LIMIT {HOT}
+             )
+         ),
+         warm AS (
+             SELECT b.uuid, b.content, p.name, p.is_journal, b.edited, b.id,
+                    coalesce(l.links, 0) + CASE{freshness} ELSE 0 END AS heat
+             FROM hot CROSS JOIN block b ON b.id = hot.id
+             CROSS JOIN page p ON p.id = b.page_id
+             LEFT JOIN linked l ON l.uuid = b.uuid
+             WHERE p.graph_id = ?1 AND b.content != ''{holds}
+         )
+         SELECT uuid, content, name, is_journal FROM warm WHERE heat > 0
+         ORDER BY heat DESC, edited DESC, id DESC LIMIT ?2"
+    )
+}
+
+/// The query for blocks by their text. `short` holds more conditions.
+///
+/// `CROSS JOIN` makes `SQLite` read the tables in the order written: first
+/// the search index, then only the blocks it found. Left to choose, it goes
+/// through every block of the graph and asks the index about each one.
+fn text_query(short: &str) -> String {
+    format!(
+        "SELECT b.uuid, b.content, p.name, p.is_journal
+         FROM block_text CROSS JOIN block b ON b.id = block_text.rowid
+         CROSS JOIN page p ON p.id = b.page_id
+         WHERE block_text MATCH ?1 AND p.graph_id = ?2{short}
+         ORDER BY instr(lower(b.content), lower(?3)) > 0 DESC, bm25(block_text),
+                  p.is_journal DESC, CASE WHEN p.is_journal THEN p.name END DESC,
+                  p.name, b.id
+         LIMIT ?4"
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use lv_core::parse;
+    use lv_core::{Block, parse};
 
     use super::*;
 
@@ -178,6 +286,13 @@ mod tests {
         // A short word narrows what the long ones found; alone it finds nothing.
         assert_eq!(found(&db, graph, "tea 5"), ["tea at 5"]);
         assert_eq!(found(&db, graph, "at 5"), Vec::<String>::new());
+        // The index is read first, not once for every block of the graph.
+        let plan = format!("EXPLAIN QUERY PLAN {}", text_query(""));
+        let first: String = db
+            .conn
+            .query_row(&plan, ("\"tea\"", graph, "tea", 1), |r| r.get(3))
+            .unwrap();
+        assert!(first.starts_with("SCAN block_text"), "{first}");
         // Typed text is never search syntax.
         assert_eq!(found(&db, graph, "\"coffee* OR"), Vec::<String>::new());
         // Page names: the name itself, then names that start with it, then the rest.
@@ -215,6 +330,96 @@ mod tests {
                 [],
             )
             .unwrap();
+        drop(db);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_hottest_blocks_are_offered() {
+        let path = std::env::temp_dir().join(format!("lv-heat-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Db::create(&path, "correct horse", "Personal").unwrap();
+        let graph = db.last_graph().unwrap().id;
+        let blocks = |text: &str| -> Vec<Block> {
+            let mut blocks = parse(text);
+            for block in &mut blocks {
+                block.id = Some(crate::new_block_id());
+            }
+            blocks
+        };
+        let offered = |db: &Db, graph: Id, query: &str| -> Vec<String> {
+            let offers = db.offer_blocks(graph, query, 9).unwrap();
+            assert!(offers.only_hot, "{query}");
+            offers.blocks.into_iter().map(|hit| hit.content).collect()
+        };
+        let edited = |db: &Db, text: &str| -> Option<i64> {
+            let sql = "SELECT unixepoch() - edited FROM block WHERE content = ?1";
+            db.conn.query_row(sql, [text], |r| r.get(0)).unwrap()
+        };
+
+        // An import is not an edit. Without links nothing in it is hot.
+        let work = db.create_graph("Work").unwrap();
+        let pages = [("Plan".to_string(), blocks("- plan a\n- plan b"))];
+        db.import_into(work.id, &pages).unwrap();
+        assert_eq!(edited(&db, "plan a"), None);
+        assert_eq!(offered(&db, work.id, ""), [""; 0]);
+
+        let ages = [
+            ("now", 0),
+            ("days", 3),
+            ("weeks", 20),
+            ("old", 90),
+            ("loved", 90),
+        ];
+        let names: Vec<&str> = ages.iter().map(|(name, _)| *name).collect();
+        let mut page = blocks(&format!("- {}\n-\n- end", names.join("\n- ")));
+        db.save_page(graph, "A", &page, None).unwrap();
+        assert!(edited(&db, "now").is_some_and(|age| age < 60));
+        // `loved` has four links. Two in one block count once.
+        let loved = lv_core::block_ref_text(page[4].id.unwrap());
+        let gone = lv_core::block_ref_text(crate::new_block_id());
+        let links = format!("- {loved} {loved}\n- {loved}\n- {loved}\n- {loved} {gone}");
+        db.save_page(graph, "Links", &parse(&links), None).unwrap();
+        db.conn
+            .execute("UPDATE block SET edited = unixepoch() - 90 * 86400", [])
+            .unwrap();
+        for (name, days) in ages {
+            let sql = "UPDATE block SET edited = unixepoch() - ?2 * 86400 WHERE content = ?1";
+            db.conn.execute(sql, (name, days)).unwrap();
+        }
+        // Links 4, then freshness 3, 2 and 1. No heat, no offer: `old`,
+        // `end`, the empty block, and the blocks with the links.
+        assert_eq!(offered(&db, graph, ""), ["loved", "now", "days", "weeks"]);
+        assert_eq!(offered(&db, graph, "s"), ["days", "weeks"]);
+        assert_eq!(offered(&db, graph, "O w"), ["now"]);
+        assert_eq!(offered(&db, graph, "ol"), [""; 0]);
+        // With a longer word, every block is searched.
+        let all = db.offer_blocks(graph, "o old", 9).unwrap();
+        assert_eq!((all.blocks.len(), all.only_hot), (1, false));
+
+        // Another place, and a rename, are no edits. New text is.
+        page.swap(0, 3);
+        page[1].content = "days!".into();
+        page[2].content = "[[A]] weeks".into();
+        db.save_page(graph, "A", &page, None).unwrap();
+        assert!(edited(&db, "old").is_some_and(|age| age > 80 * 86400));
+        assert!(edited(&db, "days!").is_some_and(|age| age < 60));
+        db.conn
+            .execute("UPDATE block SET edited = unixepoch() - 90 * 86400", [])
+            .unwrap();
+        db.rename_page(graph, "A", "B", false, None).unwrap();
+        assert!(edited(&db, "[[B]] weeks").is_some_and(|age| age > 80 * 86400));
+
+        // The size of the graph doesn't matter: blocks are read by an index.
+        let mut stmt = db
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", hot_query("")))
+            .unwrap();
+        let plan = stmt.query_map((graph, 9), |r| r.get::<_, String>(3));
+        let plan: Vec<String> = plan.unwrap().map(|step| step.unwrap()).collect();
+        assert!(plan.iter().any(|s| s.contains("block_edited")), "{plan:#?}");
+        assert!(!plan.iter().any(|s| s == "SCAN b"), "{plan:#?}");
+        drop(stmt);
         drop(db);
         std::fs::remove_file(&path).unwrap();
     }
