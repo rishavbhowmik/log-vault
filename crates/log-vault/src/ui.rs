@@ -9,7 +9,8 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DbForm, FORM_FIRST_ROW, FORM_PATH_ROW, Screen};
-use crate::config::{Config, KeyBind};
+use crate::bar::{Kind, busy, notice};
+use crate::config::Config;
 use crate::editor::{
     Column, DocLine, Editor, LinkBox, MARKER, Mode, NAME_MARK, Popup, TEXT_INDENT,
 };
@@ -20,7 +21,6 @@ use crate::outline::{char_width, line_of, screen_lines, width};
 use crate::search::{GUTTER, RowKind, Search};
 use crate::suggest::{Offers, Suggest};
 
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LABEL_WIDTH: u16 = 10;
 const FORM_LEFT: u16 = 3;
 
@@ -29,12 +29,6 @@ pub fn render(app: &App, frame: &mut Frame) {
         Screen::Database(form) => database(app, form, frame),
         Screen::Editor(editor) => self::editor(app, editor, frame),
     }
-}
-
-/// The spinner and what it is waiting for, if anything is running.
-fn busy(app: &App) -> Option<String> {
-    let running = app.busy.iter().find(|label| !label.is_empty());
-    running.map(|label| format!("{} {label}", SPINNER[app.ticks % SPINNER.len()]))
 }
 
 /// Draws one line of text at a row of `area`, if that row exists.
@@ -235,10 +229,16 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
         });
         list(frame, regions.pages, lines.collect(), 0);
     }
+    // What is offered while you type is drawn over a message, and so is a
+    // popup: it waits for your answer.
+    let suggesting = editor.suggest.as_ref().is_some_and(Suggest::is_shown);
     if regions.page.width > 0 {
         let at = page_area(editor, frame, regions.page, theme.accent, theme.border);
         if column.is_none() {
             cursor = at;
+        }
+        if suggesting {
+            message_box(app, frame);
         }
         if let (Some(suggest), Some(at)) = (&editor.suggest, cursor) {
             suggestions(suggest, frame, regions.page, at, theme.accent, theme.border);
@@ -247,6 +247,13 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
     status_bar(app, editor, frame, regions.status);
     if let Some(search) = &editor.search {
         cursor = Some(search_screen(app, search, frame));
+    }
+    if let Some(options) = &app.options {
+        options_screen(app, options, frame);
+        cursor = None;
+    }
+    if !suggesting {
+        message_box(app, frame);
     }
     if let Some(popup) = &editor.popup {
         let size = (frame.area().width, frame.area().height);
@@ -257,10 +264,6 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
             }
             _ => self::popup(popup, frame, theme.accent, theme.error),
         };
-    }
-    if let Some(options) = &app.options {
-        options_screen(app, options, frame);
-        cursor = None;
     }
     if let Some(cursor) = cursor.filter(|_| !editor.loading) {
         frame.set_cursor_position(cursor);
@@ -513,49 +516,50 @@ fn child_row(editor: &Editor, row: usize, room: usize, accent: Color, dim: Color
 }
 
 fn status_bar(app: &App, editor: &Editor, frame: &mut Frame, area: Rect) {
-    let hints = match editor.mode {
-        Mode::Edit => {
-            let short = |key: KeyBind| key.label().replace("Ctrl-", "^");
-            let task = if app.config.tasks {
-                format!(" · {} task", short(app.config.keys.task))
-            } else {
-                String::new()
-            };
-            format!(
-                "EDIT · Esc navigate · Enter new block · Shift-Enter new line · Tab indent{task} · {} block · {} undo · ^Q quit",
-                short(app.config.keys.open_block),
-                short(app.config.keys.undo)
-            )
-        }
-        Mode::Nav(_) => format!(
-            "NAV · ←→ column · ↑↓ move in it · Enter or Esc edit · {} search · r rename · u parent · g graphs · o options",
-            app.config.search
-        ),
-        Mode::Graphs { .. } => "GRAPHS · ↑↓ select · Enter open · r rename · Esc back".to_string(),
+    let bar = editor.bar((frame.area().width, frame.area().height));
+    let dim = Style::new().fg(app.config.border);
+    let rows = std::iter::once(bar.first).chain(bar.more);
+    for (row, y) in rows.zip(area.y..) {
+        put(frame, area, area.x + 1, y, Span::styled(row, dim));
+    }
+    let mode = Style::new().fg(app.config.accent);
+    put(
+        frame,
+        area,
+        area.x + 1,
+        area.y,
+        Span::styled(bar.mode, mode),
+    );
+}
+
+/// Draws the message box, if there is something to say.
+fn message_box(app: &App, frame: &mut Frame) {
+    let Some(notice) = notice(app, (frame.area().width, frame.area().height)) else {
+        return;
     };
-    // Background work wins over alerts: it is short-lived and must be visible.
-    let (right, color) = match (busy(app), &editor.alert) {
-        (Some(working), _) => (working, app.config.accent),
-        (None, Some(alert)) => (alert.clone(), app.config.error),
-        // Nothing to report: say which graph this is.
-        (None, None) => (editor.graph.name.clone(), app.config.border),
-    };
-    let room = usize::from(area.width).saturating_sub(right.width() + 3);
-    let left = clip(&hints, 0, room);
-    let gap = usize::from(area.width).saturating_sub(left.width() + right.width() + 2);
-    let line = Line::from(vec![
-        Span::styled(
-            format!(" {left}{}", " ".repeat(gap)),
-            Style::new().fg(app.config.border),
-        ),
-        Span::styled(right, Style::new().fg(color)),
-    ]);
-    put(frame, area, area.x, area.y, line);
+    frame.render_widget(Clear, notice.frame);
+    let border = Block::bordered().border_style(app.config.border);
+    frame.render_widget(border, notice.frame);
+    let inside = notice.frame.inner(Margin::new(2, 1));
+    for ((text, kind), y) in notice.rows.into_iter().zip(inside.y..) {
+        let color = match kind {
+            Kind::Working => app.config.accent,
+            Kind::Message => app.config.error,
+        };
+        put(
+            frame,
+            inside,
+            inside.x,
+            y,
+            Span::styled(text, Style::new().fg(color)),
+        );
+    }
 }
 
 /// Draws what is offered for the link being typed, in a box under the cursor
 /// (above it when there is no room below): page names, or the first line of
-/// each block with its page, and the hint.
+/// each block with its page, and the hint. Where it fits on neither side, it
+/// takes the larger one and shows the rows around the chosen one.
 fn suggestions(
     suggest: &Suggest,
     frame: &mut Frame,
@@ -592,13 +596,23 @@ fn suggestions(
     let box_width = u16::try_from(inner + 4).unwrap_or(0).min(page.width);
     let box_height = u16::try_from(rows.len() + 2).unwrap_or(0);
     let below = cursor.y + 1;
-    let y = if below + box_height <= page.bottom() {
-        below
-    } else if cursor.y >= page.y + box_height {
-        cursor.y - box_height
+    let room_below = page.bottom().saturating_sub(below);
+    let room_above = cursor.y.saturating_sub(page.y);
+    let (y, box_height) = if box_height <= room_below {
+        (below, box_height)
+    } else if box_height <= room_above {
+        (cursor.y - box_height, box_height)
+    } else if room_below >= room_above {
+        (below, room_below)
     } else {
-        return;
+        (page.y, room_above)
     };
+    // The borders and one row at least.
+    if box_height < 3 {
+        return;
+    }
+    let shown = usize::from(box_height - 2);
+    let first = (suggest.selected + 1).saturating_sub(shown);
     let x = cursor
         .x
         .saturating_sub(2)
@@ -608,7 +622,8 @@ fn suggestions(
     frame.render_widget(Clear, area);
     frame.render_widget(Block::bordered().border_style(accent), area);
     let inside = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
-    for (index, (text, style, note)) in rows.into_iter().enumerate() {
+    let rows = rows.into_iter().enumerate().skip(first).take(shown);
+    for (index, (text, style, note)) in rows {
         let chosen = index == suggest.selected && suggest.rows() > 0;
         let style = if chosen { plain.fg(accent) } else { style };
         let mark = if chosen { "▶ " } else { "  " };
@@ -619,7 +634,7 @@ fn suggestions(
             Span::styled(format!("{mark}{text}{}", " ".repeat(space)), style),
             Span::styled(note, plain.fg(dim)),
         ]);
-        let row = u16::try_from(index + 1).unwrap_or(0);
+        let row = u16::try_from(index - first + 1).unwrap_or(0);
         put(frame, inside, area.x + 1, area.y + row, line);
     }
 }
@@ -708,7 +723,7 @@ fn search_screen(app: &App, search: &Search, frame: &mut Frame) -> Position {
             RowKind::Name => Style::new().fg(theme.accent),
             RowKind::Text => Style::new(),
         };
-        // Headings and notes start at the edge; results after the gutter.
+        // Headings start at the edge; results and notes after the gutter.
         let x = match row.kind {
             RowKind::Heading => results.x,
             _ => results.x + u16::try_from(GUTTER).unwrap_or(0),
@@ -773,7 +788,10 @@ fn links_popup(
             put(frame, inside, x, y, Span::styled(kind, dim));
         }
     }
-    let hint = "↑↓ choose · Enter open · Esc close";
+    let hint = match links[selected] {
+        Link::Web(_) => "↑↓ choose · Enter open in browser · c copy · Esc close",
+        _ => "↑↓ choose · Enter open · Esc close",
+    };
     put(frame, inside, left, at.inside.bottom(), hint);
 }
 
@@ -921,7 +939,7 @@ fn home_as_tilde(path: &str) -> String {
 }
 
 /// `text` if it fits in `room` columns, otherwise its start and `…`.
-fn cut(text: &str, room: usize) -> String {
+pub(crate) fn cut(text: &str, room: usize) -> String {
     if width(text) <= room {
         text.to_string()
     } else {

@@ -8,11 +8,17 @@ pub const SCENARIOS: &[(&str, &str, &str)] = &[
     ("Import from Logseq", "graphs_import", "import_from_logseq"),
     (
         "Import from Logseq",
+        "graphs_import",
+        "an_import_says_what_happened",
+    ),
+    (
+        "Import from Logseq",
         "options_errors",
         "a_logseq_database_export_is_refused",
     ),
     // What is where on the screen, and the one mode key.
     ("Editor", "moving_search_mouse", "moving_around_nav_mode"),
+    ("Editor", "moving_search_mouse", "the_bottom_bar"),
     ("Writing (EDIT mode)", "start_writing", "writing"),
     ("Tasks", "tasks_pages", "tasks"),
     (

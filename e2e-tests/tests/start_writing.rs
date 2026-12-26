@@ -260,7 +260,7 @@ fn long_page_and_full_screen() {
     // The journal opens at its end, in a new block: one row of the screen
     // that shows no round.
     app.see("round 80");
-    let screenful = app.screen().matches("round ").count() + 1;
+    let screenful = app.screen().matches("- round ").count() + 1;
     assert!(
         screenful < 40,
         "the page is not long enough:\n{}",

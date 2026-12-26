@@ -244,3 +244,57 @@ fn import_from_logseq() {
         &["Second copy", "# Tree pose"],
     );
 }
+
+/// *Import from Logseq*: what you are told when the pages can't be stored,
+/// and when the config file has a mistake too.
+#[test]
+fn an_import_says_what_happened() {
+    let mut app = App::create("an_import_says_what_happened");
+    app.type_text("steady in Tree pose today");
+    app.see("steady in Tree pose today");
+    app.quit();
+    std::fs::write(app.dir().join("practice.edn"), EXPORT).unwrap();
+    let read_only = |app: &App, on: bool| {
+        let file = app.database();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+
+    // The database file can't be written to: none of the pages are kept,
+    // the database opens as it was, and the message says why.
+    read_only(&app, true);
+    app.start_import(Path::new("practice.edn"));
+    app.see("Open database");
+    app.type_text(PASSWORD);
+    app.key("Enter");
+    app.see("Import failed: ");
+    app.see("steady in Tree pose today");
+    app.pause(1500);
+    app.quit();
+    read_only(&app, false);
+    assert_eq!(app.stored_graphs(), [GRAPH]);
+
+    // A mistake in the config file: the import's message and the warning
+    // are both shown.
+    let broken = "[layout]\neditor_width_percent = 5\n";
+    std::fs::create_dir_all(app.config_file().parent().unwrap()).unwrap();
+    std::fs::write(app.config_file(), broken).unwrap();
+    app.start_import(Path::new("practice.edn"));
+    app.see("config.toml ignored");
+    app.type_text(PASSWORD);
+    app.key("Enter");
+    app.see("Imported 5 pages, 5 blocks into \"practice\"");
+    app.see("config.toml ignored");
+    app.pause(1500);
+    assert_eq!(app.stored_graphs(), [GRAPH, "practice"]);
+    // The export is not encrypted: delete it when you are done.
+    std::fs::remove_file(app.dir().join("practice.edn")).unwrap();
+
+    app.finish(
+        "practice",
+        "Tree pose",
+        "- slow breath, quiet balance",
+        &["# Tree pose", "config.toml ignored"],
+    );
+}

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use log_vault::app::{App, Event, Screen};
 use log_vault::backend::{Backend, Effect, Reply};
+use log_vault::bar::{SLOW_TICKS, notice};
 use log_vault::config::Config;
 use log_vault::editor::{Column, Editor, Mode, Popup, SAVE_AFTER_TICKS};
 use log_vault::history::Place;
@@ -31,6 +32,8 @@ struct Harness {
     path: PathBuf,
     /// The web addresses that were sent to the browser. Tests open none.
     web: Vec<String>,
+    /// The web addresses that were copied. Tests leave your clipboard alone.
+    copied: Vec<String>,
 }
 
 impl Harness {
@@ -50,6 +53,7 @@ impl Harness {
             backend,
             path,
             web: Vec::new(),
+            copied: Vec::new(),
         }
     }
 
@@ -90,11 +94,18 @@ impl Harness {
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
             for effect in self.app.update(event) {
-                if let Effect::OpenWeb { address } = effect {
-                    self.web.push(address);
-                    continue;
-                }
-                queue.push_back(Event::Reply(self.backend.handle(effect)));
+                let reply = match effect {
+                    Effect::OpenWeb { address } => {
+                        self.web.push(address);
+                        Reply::Done
+                    }
+                    Effect::CopyWeb { address } => {
+                        self.copied.push(address);
+                        Reply::Done
+                    }
+                    effect => self.backend.handle(effect),
+                };
+                queue.push_back(Event::Reply(reply));
             }
         }
     }
@@ -806,7 +817,14 @@ fn layout_mouse_and_spinner() {
         .flat_map(|_| h.app.update(Event::Tick))
         .collect();
     assert_eq!(pending.len(), 1);
-    assert!(h.screen().contains("Saving…"));
+    // Quick work would only make it flash.
+    assert!(!h.screen().contains("Saving…"), "{}", h.screen());
+    for _ in 0..SLOW_TICKS {
+        assert!(h.app.update(Event::Tick).is_empty());
+    }
+    assert!(!h.screen().contains("Saving…"), "{}", h.screen());
+    assert!(h.app.update(Event::Tick).is_empty());
+    assert!(h.screen().contains("Saving…"), "{}", h.screen());
     // Typing is not blocked meanwhile.
     h.type_text("?");
     assert!(h.sections()[0].ends_with("!?"));
@@ -1789,6 +1807,9 @@ fn undo_and_redo_cover_the_page_and_outlive_leaving_it() {
         KeyCode::Char('z'),
     );
     assert_eq!(last(&h), "\n-");
+    // A Cmd key that does nothing is not typed as its letter.
+    h.with(KeyModifiers::SUPER, KeyCode::Char('w'));
+    assert_eq!(last(&h), "\n-");
 }
 
 #[test]
@@ -2521,6 +2542,15 @@ fn links_are_suggested_while_typing() {
         h.sections()[0],
         "- [[Alice]] [[Alicia Keys]]\n- see [[Alicia Keys]] #Alice #al [[x"
     );
+
+    // A screen too low for the whole list, below the cursor or above it:
+    // the list is still drawn, with the chosen name in it.
+    h.type_text(" [[Ali");
+    for rows in [7, 6, 5] {
+        let screen = h.screen_at(80, rows);
+        assert!(screen.contains("▶ Alice"), "{rows} rows:\n{screen}");
+    }
+    assert!(!h.screen_at(80, 6).contains("+ New page"));
 }
 
 /// The page names in the list of suggestions, if it is open.
@@ -2821,4 +2851,209 @@ proptest! {
             prop_assert_eq!(shown(&h), end);
         }
     }
+}
+
+/// Runs the effects as the worker would, and gives the answers to the app.
+fn work(h: &mut Harness, effects: Vec<Effect>) {
+    for effect in effects {
+        let reply = h.backend.handle(effect);
+        let more = h.app.update(Event::Reply(reply));
+        work(h, more);
+    }
+}
+
+/// Keys pressed before the worker has answered, one after the other.
+fn press(h: &mut Harness, keys: &[KeyEvent]) -> Vec<Effect> {
+    let press = |key: &KeyEvent| h.app.update(Event::Key(*key));
+    keys.iter().flat_map(press).collect()
+}
+
+fn plain(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn letters(text: &str) -> Vec<KeyEvent> {
+    text.chars().map(|c| plain(KeyCode::Char(c))).collect()
+}
+
+fn control(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+/// Keys pressed while a page loads are used on that page. If it doesn't
+/// open, they are dropped: they were meant for it.
+#[test]
+fn keys_wait_for_the_page() {
+    // The way back, then text, then Ctrl-Q: all of it is used, and saved.
+    let mut h = Harness::in_editor();
+    h.type_text("calm [[Alice]]");
+    h.follow();
+    assert_eq!(h.editor().page, "Alice");
+    let keys = [vec![control('o')], letters(" rest"), vec![control('q')]].concat();
+    let effects = press(&mut h, &keys);
+    assert!(!h.app.quit && h.editor().page == "Alice");
+    work(&mut h, effects);
+    assert!(h.app.quit);
+    let h = h.restarted();
+    assert_eq!(h.sections()[0], "- calm [[Alice]] rest");
+
+    // The pages list ends here: nothing to open, and the keys are used.
+    let mut h = h;
+    h.open("Alice");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Right);
+    assert_eq!(h.editor().column(), Some(Column::Pages));
+    let keys = [
+        vec![plain(KeyCode::Down), plain(KeyCode::Enter)],
+        letters("note"),
+    ]
+    .concat();
+    let effects = press(&mut h, &keys);
+    work(&mut h, effects);
+    assert_eq!(h.editor().page, "Alice");
+    assert!(h.sections().concat().contains("- note"), "{}", h.screen());
+
+    // A rename that asks first: `y` was typed before the question was there.
+    h.type_text(" [[Bob]]");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('r'));
+    h.type_text(&"\x08".repeat("Alice".len()));
+    h.type_text("Bob");
+    let effects = press(&mut h, &[plain(KeyCode::Enter), plain(KeyCode::Char('y'))]);
+    work(&mut h, effects);
+    let asked = matches!(h.editor().popup, Some(Popup::Merge { .. }));
+    assert!(asked, "{}", h.screen());
+    assert!(!h.editor().loading);
+    h.key(KeyCode::Esc);
+    assert_eq!(h.editor().page, "Alice");
+}
+
+/// The bottom bar opens with `h` where you don't type, and never shows more
+/// than it has room for. The page keeps the row with the cursor in view.
+#[test]
+fn the_bar_opens_and_closes() {
+    let mut h = Harness::in_editor();
+    let rows = |h: &Harness| h.editor().regions((80, 20)).status.height;
+    h.send(Event::Resize(80, 20));
+    let blocks: Vec<String> = (1..=30).map(|n| format!("hush {n:02}")).collect();
+    // In EDIT mode `h` is a letter.
+    h.type_text(&blocks.join("\n"));
+    assert!(own(&h).ends_with("hush 30"));
+    assert_eq!(rows(&h), 1);
+    let bar = "EDIT │ Personal │ Enter new block · Esc move around";
+    assert!(h.screen().contains(bar), "{}", h.screen());
+    assert!(h.screen().contains("│ Esc then f search"));
+
+    h.key(KeyCode::Esc);
+    assert!(h.screen().contains("h shortcuts"));
+    assert!(!h.screen().contains("r rename"));
+    // The next step, wherever you are, and always the search.
+    let steps = [
+        (
+            KeyCode::Left,
+            "NAV │ Personal │ ↑↓ choose a day · Enter edit",
+        ),
+        (KeyCode::Right, "NAV │ Personal │ Enter edit · ←→ lists"),
+        (
+            KeyCode::Right,
+            "NAV │ Personal │ ↑↓ choose a page · Enter edit",
+        ),
+        (KeyCode::Left, "NAV │ Personal │ Enter edit · ←→ lists"),
+    ];
+    for (key, step) in steps {
+        h.key(key);
+        let screen = h.screen();
+        assert!(screen.contains(step), "missing {step:?} in:\n{screen}");
+        assert!(screen.contains("│ f search │ h shortcuts"), "{screen}");
+    }
+    h.key(KeyCode::Char('h'));
+    let screen = h.screen();
+    for shown in ["h hide", "r rename", "g graphs", "^Q quit", "hush 30"] {
+        assert!(screen.contains(shown), "missing {shown:?} in:\n{screen}");
+    }
+    assert!((2..=3).contains(&rows(&h)), "{screen}");
+    // It stays open in EDIT mode, with that mode's keys.
+    h.key(KeyCode::Enter);
+    let screen = h.screen();
+    for shown in ["Shift-Enter new line", "^Z undo", "hush 30"] {
+        assert!(screen.contains(shown), "missing {shown:?} in:\n{screen}");
+    }
+    // And in the graphs list, and in another graph.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('g'));
+    assert!(h.screen().contains("Esc back"), "{}", h.screen());
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    h.type_text("No.2\n");
+    assert_eq!(h.editor().graph.name, "No.2");
+    assert!(rows(&h) > 1);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('h'));
+    assert_eq!(rows(&h), 1);
+
+    // On a short screen it takes one row, on any screen three at most.
+    h.key(KeyCode::Char('h'));
+    for (size, most) in [((80, 4), 1), ((40, 8), 2), ((20, 40), 3), ((3, 2), 1)] {
+        let bar = h.editor().bar(size);
+        assert!(bar.more.len() < most, "{size:?}: {:?}", bar.more);
+        // The mode and the graph are cut by the screen, all else has room.
+        for row in bar.more.iter().chain((size.0 > 9).then_some(&bar.first)) {
+            let columns = log_vault::outline::width(row);
+            assert!(columns <= usize::from(size.0), "{size:?}: {row:?}");
+        }
+    }
+}
+
+/// A message is in a box above the bar, on three rows at most. It is never
+/// on the row you type in, and a click on it goes nowhere.
+#[test]
+fn a_message_is_shown_above_the_bar() {
+    let mut h = Harness::in_editor();
+    let size = (80, 20);
+    h.send(Event::Resize(80, 20));
+    assert!(notice(&h.app, size).is_none());
+    h.type_text("one");
+    h.ctrl('c');
+    let shown = notice(&h.app, size).unwrap();
+    assert_eq!(shown.frame.bottom(), 19);
+    assert_eq!(shown.frame.right(), 80);
+    assert!(h.screen().contains("Copied a reference to this block"));
+
+    // A click on the box does not open the page that is under it.
+    let (page, cursor) = (h.editor().page.clone(), h.editor().cursor);
+    h.click(shown.frame.x + 2, shown.frame.y + 1);
+    assert_eq!((&h.editor().page, h.editor().cursor), (&page, cursor));
+
+    // The cursor on the last rows of the screen: the box is at the top.
+    h.type_text(&"\nnext".repeat(30));
+    h.ctrl('c');
+    let shown = notice(&h.app, size).unwrap();
+    assert_eq!(shown.frame.y, 0);
+
+    // A long message: three rows, and `…`.
+    if let Screen::Editor(editor) = &mut h.app.screen {
+        editor.set_alert("a long message about a file ".repeat(20));
+    }
+    let shown = notice(&h.app, size).unwrap();
+    assert_eq!(shown.rows.len(), 3);
+    assert!(shown.rows[2].0.ends_with('…'), "{:?}", shown.rows);
+}
+
+/// `c` in the box of links copies a web address, and nothing else.
+#[test]
+fn only_a_web_address_can_be_copied_out() {
+    let mut h = Harness::in_editor();
+    h.type_text("[[Alice]] https://example.org/tree ");
+    h.ctrl(']');
+    assert!(!h.screen().contains("c copy"), "{}", h.screen());
+    h.key(KeyCode::Char('c'));
+    assert!(matches!(h.editor().popup, Some(Popup::Links { .. })));
+    assert_eq!(h.copied, [""; 0]);
+    h.key(KeyCode::Down);
+    let hint = "Enter open in browser · c copy · Esc close";
+    assert!(h.screen().contains(hint), "{}", h.screen());
+    h.key(KeyCode::Char('c'));
+    assert!(h.editor().popup.is_none());
+    assert_eq!(h.copied, ["https://example.org/tree"]);
+    assert_eq!(h.web, [""; 0]);
 }

@@ -2,8 +2,9 @@
 //! sends an [`Effect`], and gets exactly one [`Reply`] back, in order.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use lv_core::{Block, STATES, Uuid, block_refs, is_journal_name, moved, name_key};
 use lv_store::{
@@ -105,6 +106,10 @@ pub enum Effect {
     OpenWeb {
         address: String,
     },
+    /// Copy a web address to the system's clipboard.
+    CopyWeb {
+        address: String,
+    },
     /// Write one changed setting into the config file.
     SetConfig(Change),
     Quit {
@@ -132,6 +137,7 @@ impl Effect {
             Self::View { .. }
             | Self::SetConfig(_)
             | Self::OpenWeb { .. }
+            | Self::CopyWeb { .. }
             | Self::Search { .. }
             | Self::Suggest { .. }
             | Self::SuggestBlocks { .. } => "",
@@ -241,6 +247,9 @@ pub enum Reply {
     Stay,
     /// Done, with nothing to show.
     Done,
+    /// Something to say. Nothing was opened or refused, so a page that is
+    /// being opened is still on its way.
+    Note(String),
     /// A rename would land on pages that exist. `question` says which.
     /// `alone` is set when the only one is the page `new` itself.
     NeedsMerge {
@@ -423,14 +432,18 @@ impl Backend {
             }
             Effect::OpenWeb { address } => Ok(match open_web(&address) {
                 Ok(()) => Reply::Done,
-                Err(problem) => Reply::Error(format!("Can't open the browser: {problem}")),
+                Err(problem) => Reply::Note(format!("Can't open the browser: {problem}")),
             }),
+            Effect::CopyWeb { address } => Ok(Reply::Note(match copy_web(&address) {
+                Ok(()) => "Copied the address".to_string(),
+                Err(problem) => format!("Can't copy the address: {problem}"),
+            })),
             Effect::SetConfig(change) => {
                 let written = match &self.config_path {
                     Some(path) => Config::write(path, &change),
                     None => Err("Can't find where config.toml goes".into()),
                 };
-                Ok(written.map_or_else(Reply::Error, |()| Reply::Done))
+                Ok(written.map_or_else(Reply::Note, |()| Reply::Done))
             }
             Effect::Quit { leave } => {
                 if let (Some(leave), Some(db)) = (leave, self.db.as_mut()) {
@@ -460,10 +473,12 @@ impl Backend {
         match self.db()?.import_graph(&name, &pages) {
             Ok(out) => self.imported(&out, skipped),
             // Back to the form, to type another name.
-            Err(error) => {
+            Err(error @ (lv_store::Error::NameTaken | lv_store::Error::EmptyName)) => {
                 self.db = None;
                 Err(error)
             }
+            // Nothing of it was stored: the database opens as it was, and says why.
+            Err(error) => self.session_saying(format!("Import failed: {error}")),
         }
     }
 
@@ -819,6 +834,50 @@ fn open_web(address: &str) -> std::io::Result<()> {
     // It may run for as long as the browser does.
     std::thread::spawn(move || running.wait());
     Ok(())
+}
+
+/// Copies a web address to the system's clipboard, with the system's own
+/// command. The address goes in through its input, so that it is not in the
+/// list of running programs.
+fn copy_web(address: &str) -> Result<(), String> {
+    // On Linux it depends on the desktop which of the two works.
+    let commands: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
+    };
+    let mut problem = String::new();
+    for (command, arguments) in commands {
+        match give(command, arguments, address) {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => problem = format!("{command} failed ({status})"),
+            // Says more than a command that isn't there, if one was.
+            Err(_) if !problem.is_empty() => {}
+            Err(error) => problem = format!("{command}: {error}"),
+        }
+    }
+    Err(problem)
+}
+
+/// Runs a command with `text` as its input, and waits for it.
+fn give(command: &str, arguments: &[&str], text: &str) -> std::io::Result<ExitStatus> {
+    let mut running = Command::new(command)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Dropped after writing: that ends the input.
+    let written = running
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut input| input.write_all(text.as_bytes()));
+    let status = running.wait()?;
+    // A command that ended without reading says why with its status.
+    if status.success() {
+        written?;
+    }
+    Ok(status)
 }
 
 /// The text of an export file, or why it can't be read, in words for the user.

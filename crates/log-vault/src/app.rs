@@ -5,8 +5,10 @@ use std::collections::VecDeque;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::Position;
 
 use crate::backend::{Effect, IMPORTING, Reply, graph_name};
+use crate::bar::notice;
 use crate::config::Config;
 use crate::editor::{Editor, Memory, Mode};
 use crate::input::LineInput;
@@ -21,7 +23,7 @@ pub const FORM_FIRST_ROW: u16 = 6;
 
 #[allow(
     clippy::large_enum_variant,
-    reason = "events are handled one at a time, never kept in bulk"
+    reason = "only the keys pressed while a page loads are kept, and they are few"
 )]
 pub enum Event {
     Key(KeyEvent),
@@ -165,6 +167,12 @@ pub struct App {
     /// Labels of the effects still running, oldest first. Drives the spinner.
     pub busy: VecDeque<&'static str>,
     pub ticks: usize,
+    /// Ticks since the effect that is running was announced. The spinner
+    /// waits for it (`bar::SLOW_TICKS`).
+    pub working_ticks: usize,
+    /// Keys and pasted text that came while a page or graph was being
+    /// opened, oldest first. They are used there once it is open.
+    waiting: VecDeque<Event>,
     /// A message to show once at start (e.g. a broken config file).
     pub warning: Option<String>,
     /// The options screen, when it is open.
@@ -197,6 +205,8 @@ impl App {
             size: (80, 24),
             busy: VecDeque::new(),
             ticks: 0,
+            working_ticks: 0,
+            waiting: VecDeque::new(),
             warning,
             options: None,
             quit: false,
@@ -209,17 +219,68 @@ impl App {
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
         let mut fx = Vec::new();
         match event {
-            Event::Resize(width, height) => self.size = (width, height),
-            Event::Tick => {
-                self.ticks = self.ticks.wrapping_add(1);
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            Event::Key(_) | Event::Paste(_) if self.loading() && !self.quitting => {
+                self.waiting.push_back(event);
+            }
+            Event::Reply(reply) => {
+                // What was asked for did not open: the keys were meant for
+                // it, not for what is on screen now.
+                let refused = matches!(
+                    reply,
+                    Reply::Error(_)
+                        | Reply::Session(Err(_))
+                        | Reply::NotSaved { .. }
+                        | Reply::NeedsMerge { .. }
+                );
+                self.reply(reply);
+                self.use_waiting(refused, &mut fx);
+            }
+            event => self.apply(event, &mut fx),
+        }
+        self.busy.extend(fx.iter().map(Effect::label));
+        fx
+    }
+
+    /// A page or graph is being opened: keys wait for it.
+    fn loading(&self) -> bool {
+        matches!(&self.screen, Screen::Editor(editor) if editor.loading)
+    }
+
+    /// Uses the keys that waited for a page, until one of them opens the next
+    /// page. Drops them if their page was `refused`.
+    fn use_waiting(&mut self, refused: bool, fx: &mut Vec<Effect>) {
+        if refused && !self.loading() {
+            self.waiting.clear();
+        }
+        while !self.loading()
+            && let Some(event) = self.waiting.pop_front()
+        {
+            self.apply(event, fx);
+        }
+    }
+
+    fn apply(&mut self, event: Event, fx: &mut Vec<Effect>) {
+        match event {
+            Event::Resize(width, height) => {
+                self.size = (width, height);
                 if let Screen::Editor(editor) = &mut self.screen {
-                    editor.tick(self.size, &mut fx);
+                    editor.keep_cursor_visible(self.size);
                 }
             }
-            Event::Key(key) if key.kind != KeyEventKind::Release && !self.quitting => {
-                self.key(key, &mut fx);
+            Event::Tick => {
+                self.ticks = self.ticks.wrapping_add(1);
+                self.working_ticks = if self.busy.iter().any(|label| !label.is_empty()) {
+                    self.working_ticks + 1
+                } else {
+                    0
+                };
+                if let Screen::Editor(editor) = &mut self.screen {
+                    editor.tick(self.size, fx);
+                }
             }
-            Event::Mouse(mouse) if !self.quitting => self.mouse(mouse, &mut fx),
+            Event::Key(key) if !self.quitting => self.key(key, fx),
+            Event::Mouse(mouse) if !self.quitting => self.mouse(mouse, fx),
             Event::Paste(mut text)
                 if !self.quitting && !self.importing() && self.options.is_none() =>
             {
@@ -227,20 +288,18 @@ impl App {
                     // The form ignores input while the database is being opened.
                     Screen::Database(form) if self.busy.is_empty() => form.paste(&text),
                     Screen::Database(_) => {}
-                    Screen::Editor(editor) => editor.paste(&text, self.size, &mut fx),
+                    Screen::Editor(editor) => editor.paste(&text, self.size, fx),
                 }
                 // It may have been a password.
                 text.zeroize();
             }
-            Event::Reply(reply) => self.reply(reply),
-            Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => {}
+            // Replies are handled by `update`.
+            Event::Reply(_) | Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => {}
         }
-        self.busy.extend(fx.iter().map(Effect::label));
-        fx
     }
 
-    /// While an import runs, input waits, so nothing typed lands in the
-    /// wrong graph.
+    /// While an import runs, input is ignored, so nothing typed lands in
+    /// the wrong graph.
     fn importing(&self) -> bool {
         self.busy.contains(&IMPORTING)
     }
@@ -273,6 +332,7 @@ impl App {
                     // Applied at once, and written to the file at once.
                     Outcome::Changed(change) => {
                         editor.apply(&self.config);
+                        editor.keep_cursor_visible(self.size);
                         fx.push(Effect::SetConfig(change));
                     }
                 }
@@ -281,7 +341,7 @@ impl App {
             let moving = matches!(editor.mode, Mode::Nav(_))
                 && editor.popup.is_none()
                 && editor.search.is_none();
-            if moving && !editor.loading && key.code == KeyCode::Char('o') {
+            if moving && key.code == KeyCode::Char('o') {
                 self.options = Some(Options::default());
                 return;
             }
@@ -296,6 +356,16 @@ impl App {
 
     fn mouse(&mut self, mouse: MouseEvent, fx: &mut Vec<Effect>) {
         if self.importing() || self.options.is_some() {
+            return;
+        }
+        // A click on the message box does nothing: you can't see what is
+        // under it. A popup is drawn over it, and has its own clicks.
+        let at = Position::new(mouse.column, mouse.row);
+        let popup = matches!(&self.screen, Screen::Editor(editor) if editor.popup.is_some());
+        if !popup
+            && matches!(mouse.kind, MouseEventKind::Down(_))
+            && notice(self, self.size).is_some_and(|notice| notice.frame.contains(at))
+        {
             return;
         }
         match &mut self.screen {
@@ -315,7 +385,9 @@ impl App {
     }
 
     fn reply(&mut self, reply: Reply) {
-        self.busy.pop_front();
+        if self.busy.pop_front().is_some_and(|label| !label.is_empty()) {
+            self.working_ticks = 0;
+        }
         let reply = match (reply, &mut self.screen) {
             (Reply::NotSaved { key, message }, Screen::Editor(editor)) => {
                 editor.not_saved(key);
@@ -342,9 +414,12 @@ impl App {
                     Screen::Database(_) => Memory::default(),
                 };
                 let mut editor = Editor::new(*session, self.today.clone(), &self.config, memory);
-                if let Some(message) = self.warning.take().or(notice) {
-                    editor.set_alert(message);
+                // What was done first, then what is wrong with the config file.
+                let messages: Vec<String> = notice.into_iter().chain(self.warning.take()).collect();
+                if !messages.is_empty() {
+                    editor.set_alert(messages.join("\n"));
                 }
+                editor.keep_cursor_visible(self.size);
                 self.screen = Screen::Editor(Box::new(editor));
             }
             (Reply::Session(Err(message)) | Reply::Error(message), Screen::Database(form)) => {

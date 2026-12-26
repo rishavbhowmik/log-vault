@@ -76,7 +76,7 @@ impl Db {
         Ok(names.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Every journal of the graph that has text, newest first.
+    /// Every journal of the graph that has a block, newest first.
     ///
     /// # Errors
     /// Database errors.

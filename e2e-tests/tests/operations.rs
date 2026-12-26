@@ -151,12 +151,12 @@ fn resized_while_writing() {
     let mut written = SAVED.to_string();
     for (cols, rows) in [(40, 10), (12, 4), (2, 1), (COLS, ROWS)] {
         app.resize(cols, rows);
-        // Drawn at this size: the status bar ends with the graph's name, or
-        // with the part of it that has room.
-        let end = if cols < 5 { &GRAPH[..1] } else { GRAPH };
+        // Drawn at this size: the last row is the bottom bar, or the part
+        // of it that has room.
+        let bar = &"EDIT"[..usize::from(cols - 1).min(4)];
         app.wait_for(&format!("the size {cols} x {rows}"), |screen| {
             let last = screen.lines().last().unwrap_or_default();
-            last.trim_end().ends_with(end)
+            last.trim().starts_with(bar)
         });
         app.type_text("!");
         written.push('!');

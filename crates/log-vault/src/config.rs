@@ -33,7 +33,7 @@ pub const COLORS: [&str; 16] = [
 const TAKEN: &str = "qfaekjimh";
 
 /// Letters NAV mode already uses, so the search key can't be one of them.
-const NAV_LETTERS: &str = "rgou";
+const NAV_LETTERS: &str = "rgouh";
 
 /// Checks a letter for the search key: one plain letter, pressed in NAV mode.
 ///
@@ -489,6 +489,7 @@ impl Config {
     #[must_use]
     pub fn path() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|folder| !folder.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
         Some(base.join("log-vault").join("config.toml"))
@@ -501,6 +502,7 @@ impl Config {
     #[must_use]
     pub fn default_database() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|folder| !folder.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
@@ -520,19 +522,25 @@ impl Config {
         builder.create(folder)
     }
 
-    /// Loads the config file. Missing file: defaults. Broken file: defaults
-    /// plus a warning to show.
+    /// Loads the config file. Missing file: defaults. A file that can't be
+    /// read, or has a mistake: defaults plus a warning to show.
     #[must_use]
     pub fn load() -> (Self, Option<String>) {
-        let Some(text) = Self::path().and_then(|path| std::fs::read_to_string(path).ok()) else {
-            return (Self::default(), None);
+        Self::path().map_or_else(|| (Self::default(), None), |path| Self::load_from(&path))
+    }
+
+    fn load_from(path: &Path) -> (Self, Option<String>) {
+        let ignored = |problem: String| {
+            let warning = format!("config.toml ignored: {problem}");
+            (Self::default(), Some(warning))
         };
-        match Self::parse(&text) {
-            Ok(config) => (config, None),
-            Err(problem) => (
-                Self::default(),
-                Some(format!("config.toml ignored: {problem}")),
-            ),
+        match std::fs::read_to_string(path) {
+            Ok(text) => match Self::parse(&text) {
+                Ok(config) => (config, None),
+                Err(problem) => ignored(problem),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            Err(error) => ignored(error.to_string()),
         }
     }
 }
@@ -540,6 +548,27 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing file is the defaults. A file that can't be used, also one
+    /// that can't be read as text, is the defaults and a warning.
+    #[test]
+    fn a_file_that_cant_be_used_gives_a_warning() {
+        let folder = std::env::temp_dir().join(format!("lv-config-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("config.toml");
+        assert_eq!(Config::load_from(&file), (Config::default(), None));
+        std::fs::write(&file, "[tasks]\nenabled = false\n").unwrap();
+        let (config, warning) = Config::load_from(&file);
+        assert!(!config.tasks && warning.is_none());
+        for unusable in [&b"[layout]\neditor_width_percent = 5\n"[..], &[0xff, 0xfe]] {
+            std::fs::write(&file, unusable).unwrap();
+            let (config, warning) = Config::load_from(&file);
+            assert_eq!(config, Config::default());
+            let warning = warning.unwrap();
+            assert!(warning.starts_with("config.toml ignored: "), "{warning}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn parses_or_rejects() {
@@ -596,6 +625,7 @@ mod tests {
             "copi = \"alt-c\"",
             "search = \"g\"",
             "search = \"u\"",
+            "search = \"h\"",
             "search = \"ff\"",
             "search = \"F\"",
         ] {

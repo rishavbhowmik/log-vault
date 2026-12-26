@@ -173,6 +173,22 @@ fn links_to_pages_and_blocks() {
     app.gone("Open link");
     app.wait_opened(&[video]);
 
+    // c copies a web address instead. On a page or a block it does nothing.
+    app.key("Ctrl+]");
+    app.see("▸ https://example.org/tree-pose");
+    app.see("Enter open in browser · c copy");
+    app.key("Up");
+    app.see("▸ Tree pose: a wobble");
+    app.gone("c copy");
+    app.key("c");
+    app.key("Down");
+    app.see("▸ https://example.org/tree-pose");
+    assert_eq!(app.copied(), "");
+    app.key("c");
+    app.gone("Open link");
+    app.see("Copied the address");
+    assert_eq!(app.copied(), video);
+
     // Ctrl-] anywhere in the block, with the link under the cursor chosen.
     // Esc stays.
     app.key("Ctrl+]");

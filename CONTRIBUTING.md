@@ -77,7 +77,7 @@ A test checks what the manual says, not what the program happens to do. If they 
 - **the program is wrong:** fix it. If that is for later, leave the test as the manual says and mark it `#[ignore = "what is wrong"]`. Never bend a test to make it pass;
 - **the manual is wrong:** correct the manual, and the test with it.
 
-The ignored tests are the known faults. To see them, each with its GIF in the report:
+The ignored tests are the known faults (none at the moment). To see them, each with its GIF in the report:
 
 ```sh
 cargo test --manifest-path e2e-tests/Cargo.toml -- --ignored

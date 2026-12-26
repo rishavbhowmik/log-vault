@@ -20,7 +20,7 @@ fn moving_around_nav_mode() {
     // Esc: NAV mode, in the page. Left: the journals. Down: the day before,
     // which opens as you move, written or not.
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("Left");
     app.key("Down");
     app.see(&format!("▶ {}", day(1)));
@@ -34,7 +34,7 @@ fn moving_around_nav_mode() {
     app.key("Down");
     app.see(&format!("▶ {}", day(2)));
     app.key("Enter");
-    app.see("EDIT ·");
+    app.see(" EDIT ");
     app.type_text("quiet [[Tree pose]] after the class");
     app.see("after the class");
     // Ctrl-O: the way back, to the day that was open before.
@@ -44,7 +44,7 @@ fn moving_around_nav_mode() {
 
     // PageDown / PageUp: a screenful of days (27 rows on this screen).
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("Left");
     app.key("PageDown");
     app.see(&format!("▶ {}", day(28)));
@@ -99,7 +99,7 @@ fn moving_around_nav_mode() {
     app.key("Down");
     // Enter: write, in the selected box (the second linked reference).
     app.key("Enter");
-    app.see("EDIT ·");
+    app.see(" EDIT ");
     app.key("End");
     app.type_text(", steadier");
     app.see("steadier");
@@ -108,7 +108,7 @@ fn moving_around_nav_mode() {
 
     // u: the page this one is under. Tree pose is under none.
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("u");
     app.see("This page is not under another");
     // Up from the first linked reference: back into the hierarchy list.
@@ -146,7 +146,7 @@ fn moving_around_nav_mode() {
     app.see("┌ Journals");
     // Esc: write.
     app.key("Escape");
-    app.see("EDIT ·");
+    app.see(" EDIT ");
 
     app.finish(GRAPH, &day(2), written, &["calm start", "# Tree pose"]);
 }
@@ -169,19 +169,19 @@ fn search() {
     app.type_text(ENTRIES[0]);
     for (ago, entry) in (1..).zip(&ENTRIES[1..]) {
         app.key("Escape");
-        app.see("NAV ·");
+        app.see(" NAV ");
         app.key("Left");
         app.key("Down");
         app.see(&format!("▶ {}", day(ago)));
         app.key("Enter");
-        app.see("EDIT ·");
+        app.see(" EDIT ");
         app.type_text(entry);
         app.wait_stored(GRAPH, &day(ago), &format!("- {entry}"));
     }
 
     // f in NAV mode. With fewer than 3 letters, only page names are searched.
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("f");
     app.see("Type to search page names and text");
     app.type_text("ba");
@@ -272,7 +272,7 @@ fn search() {
     app.type_text("patient");
     app.see("stayed patient");
     app.key("Enter");
-    app.see("EDIT ·");
+    app.see(" EDIT ");
     app.see(&format!("┌ {} ", day(4)));
     app.type_text("very ");
     app.see("stayed very patient");
@@ -390,7 +390,7 @@ fn mouse() {
     // A terminal that keeps the right click: *Left click asks to open*, on
     // the options screen (the tenth row).
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("o");
     app.see("Left click asks to open");
     app.keys("Down", 9);
@@ -440,7 +440,7 @@ fn mouse() {
 
     // The graphs list: click *+ New graph* to name one, and a graph to open it.
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("g");
     app.see("+ New graph");
     app.click("+ New graph");
@@ -449,7 +449,7 @@ fn mouse() {
     app.gone("+ New graph");
     app.see("Teaching notes");
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("g");
     app.see("+ New graph");
     app.click("Yoga");
@@ -485,7 +485,6 @@ fn a_long_day(name: &str) -> (App, String) {
 /// *Mouse*: the wheel scrolls the journals, also away from the open day, and
 /// they stay there.
 #[test]
-#[ignore = "the journals jump back to the open day when something else is read or saved"]
 fn the_wheel_scrolls_past_the_open_day() {
     let (app, written) = a_long_day("the_wheel_scrolls_past_the_open_day");
     app.wheel(&day(5), "down", 3);
@@ -504,7 +503,6 @@ fn the_wheel_scrolls_past_the_open_day() {
 
 /// *Mouse*: the wheel scrolls what is under the pointer, and nothing else.
 #[test]
-#[ignore = "scrolling the pages list moves the page back to its cursor"]
 fn the_wheel_leaves_the_page_alone() {
     let (app, written) = a_long_day("the_wheel_leaves_the_page_alone");
     app.wheel("calm note 40", "up", 20);
@@ -517,7 +515,6 @@ fn the_wheel_leaves_the_page_alone() {
 
 /// *Mouse*: every step of the wheel counts, however fast it is turned.
 #[test]
-#[ignore = "fast wheel steps on the pages list are lost"]
 fn every_step_of_the_wheel_counts() {
     let app = App::create("every_step_of_the_wheel_counts");
     let weeks: Vec<String> = (1..=40).map(|n| format!("[[Week {n:02}]]")).collect();
@@ -532,11 +529,10 @@ fn every_step_of_the_wheel_counts() {
 
 /// *Moving around*: `↓` in the journals is the day before, each time.
 #[test]
-#[ignore = "a key pressed while a page loads is lost"]
 fn every_arrow_moves_a_day() {
     let app = App::create("every_arrow_moves_a_day");
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("Left");
     app.keys("Down", 5);
     app.see(&format!("▶ {}", day(5)));
@@ -546,7 +542,6 @@ fn every_arrow_moves_a_day() {
 /// *Writing*: what is typed right after `Ctrl-O` goes into the page it leads
 /// to.
 #[test]
-#[ignore = "text typed while a page loads is lost"]
 fn nothing_typed_is_lost_on_the_way_back() {
     let app = App::create("nothing_typed_is_lost_on_the_way_back");
     app.type_text("calm start with [[Tree pose]]");
@@ -560,6 +555,70 @@ fn nothing_typed_is_lost_on_the_way_back() {
     app.see("[[Tree pose]] and rest");
     let written = "- calm start with [[Tree pose]] and rest";
     app.finish(GRAPH, &today(), written, &["and rest"]);
+}
+
+/// *Editor*: the bottom bar, open and closed, and the messages above it.
+#[test]
+fn the_bottom_bar() {
+    let app = App::create("the_bottom_bar");
+    let last = |app: &App| {
+        let screen = app.screen();
+        screen.lines().last().unwrap_or_default().trim().to_string()
+    };
+    // The mode, the graph, and how to get to the shortcuts.
+    app.type_text("calm start. then rest.");
+    app.see("calm start. then rest.");
+    let bar = last(&app);
+    assert!(bar.starts_with("EDIT │ Yoga │ Enter new block"), "{bar}");
+    assert!(bar.ends_with("│ Esc then f search"), "{bar}");
+    app.key("Escape");
+    app.see("h shortcuts");
+    app.gone("rename");
+    // What to do next, in each column.
+    app.key("Left");
+    app.see("│ ↑↓ choose a day · Enter edit");
+    app.see("│ f search │ h shortcuts");
+    app.key("Right");
+    app.see("│ Enter edit · ←→ lists");
+
+    // `h` opens it: the shortcuts of NAV mode, then those of EDIT mode.
+    app.key("h");
+    app.see("h hide");
+    app.see("f search");
+    app.see("r rename");
+    app.see("^Q quit");
+    app.key("Enter");
+    app.see("Shift-Enter new line");
+    app.see("^Z undo");
+    app.see("^Q quit");
+    app.key("Escape");
+    app.see("h hide");
+    app.key("h");
+    app.see("h shortcuts");
+    app.gone("^Q quit");
+    // The same key in the graphs list, where `f` needs Esc first.
+    app.key("g");
+    app.see("│ Esc then f search │ h shortcuts");
+    app.key("h");
+    app.see("h hide");
+    app.see("^Q quit");
+    app.key("h");
+    app.see("h shortcuts");
+    app.key("Escape");
+    app.see("↑↓ choose a day");
+    app.key("Right");
+    app.see("Enter edit · ←→ lists");
+
+    // A message is in a box above the bar, which stays as it is.
+    app.key("u");
+    app.see("This page is not under another");
+    assert!(
+        last(&app).starts_with("NAV │ Yoga │ Enter edit"),
+        "{}",
+        app.screen()
+    );
+
+    app.finish(GRAPH, &today(), "- calm start. then rest.", &["then rest."]);
 }
 
 /// *Search*: a few results at a time, a long block cut around its first
@@ -589,7 +648,7 @@ fn more_results_and_long_blocks() {
     // A tall window, so every result has room.
     app.resize(100, 80);
     app.key("Escape");
-    app.see("NAV ·");
+    app.see(" NAV ");
     app.key("f");
     app.type_text("balance");
     app.see("↓ more pages");

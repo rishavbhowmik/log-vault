@@ -8,7 +8,7 @@ use lv_core::{
     Block, LinkForm, STATES, Uuid, block_ref_text, is_journal_name, is_valid_name, journal_date,
     moved, name_key, next_state, parent, state_index, state_of, tree, typed_link,
 };
-use lv_store::{BlockOffers, Error, GraphInfo, Id};
+use lv_store::{BlockOffers, Error, GraphInfo, Id, PageInfo};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -27,7 +27,7 @@ use crate::suggest::{MAX_OFFERS, Offers, Suggest};
 
 /// Ticks (100 ms each) without typing before an automatic save.
 pub const SAVE_AFTER_TICKS: usize = 8;
-/// Ticks an alert stays in the status bar.
+/// Ticks a message stays on screen.
 const ALERT_TICKS: usize = 60;
 /// Columns the text sits inside its section's box: the border and a space.
 pub const TEXT_INDENT: u16 = 2;
@@ -199,11 +199,13 @@ struct Remembered {
     history: History,
 }
 
-/// Per-page memory for the session: cursor and undo history. In memory
-/// only, so deleted text held for undo is gone when the app quits.
+/// What is remembered until the app quits: the cursor and undo history of
+/// each page, and whether the bottom bar is open. In memory only, so deleted text held for undo is gone when the app quits.
 #[derive(Default)]
 pub struct Memory {
     pages: HashMap<(Id, String), Remembered>,
+    /// The bottom bar shows the shortcuts.
+    pub bar_open: bool,
 }
 
 /// Where things are on screen. Shared by drawing and mouse handling.
@@ -287,6 +289,9 @@ pub struct Editor {
     /// Row 0 is the newest day.
     pub journals_top: usize,
     pub alert: Option<String>,
+    /// The top row the pages list was last scrolled to, until the backend
+    /// has loaded it. The next step of the wheel counts from here.
+    pages_top: Option<usize>,
     /// A page or graph is being opened: input waits for it.
     pub loading: bool,
     alert_ticks: usize,
@@ -298,10 +303,10 @@ pub struct Editor {
     created: HashSet<String>,
     page_percent: u16,
     pub wrap: Wrap,
-    keys: KeySet,
+    pub(crate) keys: KeySet,
     /// Task tracking is on.
-    tasks: bool,
-    search_key: char,
+    pub(crate) tasks: bool,
+    pub(crate) search_key: char,
     left_click_asks: bool,
     /// Undo steps of the open page.
     history: History,
@@ -345,6 +350,7 @@ impl Editor {
             hscroll: 0,
             journals_top: 0,
             alert: None,
+            pages_top: None,
             loading: false,
             alert_ticks: 0,
             idle_ticks: 0,
@@ -767,7 +773,8 @@ impl Editor {
 
     #[must_use]
     pub fn regions(&self, (width, height): (u16, u16)) -> Regions {
-        let body = height.saturating_sub(1);
+        let bar = u16::try_from(1 + self.bar((width, height)).more.len()).unwrap_or(1);
+        let body = height.saturating_sub(bar);
         // The journals column is as wide as a date. What it leaves is shared
         // between the page and the pages list, by the page width setting.
         let narrow = LIST_WIDTH.min(width / 4);
@@ -1150,6 +1157,8 @@ impl Editor {
             self.searched(action, fx);
         } else if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
             self.fullscreen = !self.fullscreen;
+        } else if key.code == KeyCode::Char('h') && key.modifiers.is_empty() && self.takes_h() {
+            self.memory.bar_open = !self.memory.bar_open;
         } else {
             match self.mode {
                 Mode::Edit => self.edit_key(key, size, fx),
@@ -1387,6 +1396,7 @@ impl Editor {
     fn text_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let cmd = key.modifiers.contains(KeyModifiers::SUPER);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let page_width = self.regions(size).page.width;
         let page_rows = usize::from(self.regions(size).page.height.max(1));
@@ -1450,7 +1460,7 @@ impl Editor {
                     self.move_cursor(step, false, page_width, fx);
                 }
             }
-            KeyCode::Char(c) if !ctrl && !alt => self.type_char(c),
+            KeyCode::Char(c) if !ctrl && !alt && !cmd => self.type_char(c),
             _ => {}
         }
     }
@@ -1869,6 +1879,18 @@ impl Editor {
                 let chosen = *selected;
                 self.open_link(chosen, fx);
             }
+            // Only a web address: nothing of the journal goes to the
+            // system's clipboard.
+            (Some(Popup::Links { links, selected }), KeyCode::Char('c'))
+                if key.modifiers.is_empty() =>
+            {
+                if let Link::Web(address) = &links[*selected] {
+                    fx.push(Effect::CopyWeb {
+                        address: address.clone(),
+                    });
+                    self.popup = None;
+                }
+            }
             _ => {}
         }
     }
@@ -1919,8 +1941,9 @@ impl Editor {
                     };
                     scroll(&mut self.journals_top, down, len);
                 } else if in_pages {
-                    let mut top = self.lists.pages_top;
+                    let mut top = self.pages_top.unwrap_or(self.lists.pages_top);
                     scroll(&mut top, down, self.lists.pages_total);
+                    self.pages_top = Some(top);
                     fx.push(Effect::View {
                         view: self.view.clone(),
                         pages_top: Some(top),
@@ -2119,8 +2142,54 @@ impl Editor {
 
     // ---- Scrolling -----------------------------------------------------
 
+    /// The row of the page document the cursor is on, or the selected row of
+    /// the hierarchy list.
+    fn cursor_line(&self, doc: &[DocLine], page_width: u16) -> usize {
+        let Place { section, row, at } = self.cursor;
+        let line = line_of(&self.cursor_lines(section, row, page_width), at);
+        // In NAV mode the cursor's block may have fewer rows than while it
+        // is edited: its last one then stands for the cursor's.
+        let shown = doc.iter().rposition(|l| match (l, self.child) {
+            (DocLine::Child(row), Some(child)) => *row == child,
+            (
+                DocLine::Text {
+                    section: s,
+                    row: r,
+                    line: n,
+                    ..
+                },
+                None,
+            ) => (*s, *r) == (section, row) && *n <= line,
+            _ => false,
+        });
+        shown.unwrap_or(0)
+    }
+
+    /// The screen row that is being typed in, if it is in the page or the
+    /// graphs list.
+    pub(crate) fn typing_row(&self, size: (u16, u16)) -> Option<u16> {
+        if self.popup.is_some() || self.search.is_some() {
+            return None;
+        }
+        let regions = self.regions(size);
+        let row = match &self.mode {
+            Mode::Edit => {
+                let doc = self.doc(regions.page.width);
+                let line = self.cursor_line(&doc, regions.page.width);
+                line.checked_sub(self.top)? + usize::from(regions.page.y)
+            }
+            Mode::Graphs {
+                selected,
+                input: Some(_),
+                ..
+            } => selected.checked_sub(self.journals_top)? + usize::from(regions.journals.y),
+            _ => return None,
+        };
+        u16::try_from(row).ok()
+    }
+
     /// Scrolls the page area and the lists so the cursor and the selection are in view.
-    fn keep_cursor_visible(&mut self, size: (u16, u16)) {
+    pub fn keep_cursor_visible(&mut self, size: (u16, u16)) {
         let regions = self.regions(size);
         let Place { section, row, at } = self.cursor;
         let lines = self.cursor_lines(section, row, regions.page.width);
@@ -2128,25 +2197,11 @@ impl Editor {
         // A hidden page area (full screen on a list) keeps its scroll position.
         if regions.page.width > 0 {
             let doc = self.doc(regions.page.width);
-            // In NAV mode the cursor's block may have fewer rows than while it
-            // is edited: its last one then stands for the cursor's.
-            let shown = doc.iter().rposition(|l| match (l, self.child) {
-                (DocLine::Child(row), Some(child)) => *row == child,
-                (
-                    DocLine::Text {
-                        section: s,
-                        row: r,
-                        line: n,
-                        ..
-                    },
-                    None,
-                ) => (*s, *r) == (section, row) && *n <= line,
-                _ => false,
-            });
+            let shown = self.cursor_line(&doc, regions.page.width);
             let rows = usize::from(regions.page.height);
             // No empty rows below the page while part of it is scrolled away.
             self.top = self.top.min(doc.len().saturating_sub(rows));
-            fit(&mut self.top, shown.unwrap_or(0), rows);
+            fit(&mut self.top, shown, rows);
         }
 
         // Only a block that doesn't wrap scrolls sideways.
@@ -2192,9 +2247,41 @@ impl Editor {
         self.graphs = graphs;
     }
 
+    /// The answer to a scrolled list.
+    fn set_lists(&mut self, lists: Lists) {
+        // The list may have become shorter than where the wheel went.
+        let last = lists.pages_total.saturating_sub(1);
+        if self.pages_top.map(|top| top.min(last)) == Some(lists.pages_top) {
+            self.pages_top = None;
+        }
+        self.lists = lists;
+    }
+
+    /// Says which pages a save removed.
+    fn announce_removed(&mut self, removed: Vec<PageInfo>) {
+        for page in removed {
+            // Pages that only existed during this visit vanish silently.
+            if !self.created.remove(&page.name) && !page.is_journal {
+                self.set_alert(removed_alert(&page.name));
+            }
+        }
+    }
+
     pub fn reply(&mut self, reply: Reply, size: (u16, u16)) {
+        // Only an answer to something you asked for may move the page and the
+        // lists. Saving and reading go on in the background.
+        let in_background = matches!(
+            reply,
+            Reply::Lists(_)
+                | Reply::Found { .. }
+                | Reply::Suggested { .. }
+                | Reply::Saved { .. }
+                | Reply::Note(_)
+                | Reply::Done
+        );
         match reply {
-            Reply::Lists(lists) => self.lists = lists,
+            Reply::Lists(lists) => self.set_lists(lists),
+            Reply::Note(message) => self.set_alert(message),
             Reply::Graphs(graphs) => self.set_graphs(graphs),
             Reply::Found { id, found } => {
                 if let Some(search) = &mut self.search {
@@ -2220,6 +2307,7 @@ impl Editor {
                 renamed,
             } => {
                 self.lists = lists;
+                self.pages_top = None;
                 self.set_page(page);
                 if let Some((old, new)) = renamed {
                     self.follow_rename(&old, &new);
@@ -2242,12 +2330,7 @@ impl Editor {
                 self.lists = lists;
                 self.targets = targets;
                 self.created.extend(created);
-                for page in removed {
-                    // Pages that only existed during this visit vanish silently.
-                    if !self.created.remove(&page.name) && !page.is_journal {
-                        self.set_alert(removed_alert(&page.name));
-                    }
-                }
+                self.announce_removed(removed);
             }
             Reply::NeedsMerge {
                 old,
@@ -2284,7 +2367,9 @@ impl Editor {
             // Handled by `App`, or nothing to do.
             Reply::Session(Ok(_)) | Reply::NotSaved { .. } | Reply::Bye | Reply::Done => {}
         }
-        self.keep_cursor_visible(size);
+        if !in_background {
+            self.keep_cursor_visible(size);
+        }
     }
 }
 

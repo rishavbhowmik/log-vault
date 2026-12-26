@@ -59,7 +59,8 @@ impl Db {
 
     /// Replaces the sibling subtrees rooted at `roots` (as shown in a linked
     /// reference) with `new`, whose depths are relative to the roots.
-    /// Blocks outside those subtrees keep their ids and are not written.
+    /// Blocks outside those subtrees keep their ids and their text; a later
+    /// sibling may get a new position.
     ///
     /// Returns the new top-level block ids, to use as `roots` next time.
     ///

@@ -3,9 +3,9 @@
 //! screen, and afterwards opens the database file itself.
 //!
 //! Every [`App`] has its own temp folder, which is also its home folder, so
-//! the real database and config can't be reached. No browser opens either:
-//! `open` and `xdg-open` are scripts in that folder which only note the
-//! address.
+//! the real database and config can't be reached. No browser opens and your
+//! clipboard stays as it is: the system's commands for them are scripts in
+//! that folder, which only note what they were given.
 //!
 //! A failed expectation panics with the screen, which is what a test wants.
 //! The [`report`] then shows it, with a GIF of what the program did.
@@ -111,15 +111,19 @@ impl App {
         std::fs::create_dir_all(&recorded).unwrap();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for browser in ["open", "xdg-open"] {
+        let browser = "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LV_OPENED\"\n";
+        let clipboard = "#!/bin/sh\ncat > \"$LV_COPIED\"\n";
+        for (command, script) in [
+            ("open", browser),
+            ("xdg-open", browser),
+            ("pbcopy", clipboard),
+            ("wl-copy", clipboard),
+            ("xclip", clipboard),
+        ] {
             use std::os::unix::fs::PermissionsExt;
-            let script = bin.join(browser);
-            std::fs::write(
-                &script,
-                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LV_OPENED\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = bin.join(command);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         Self {
             session: Session::new(unique),
@@ -232,6 +236,7 @@ impl App {
             ("XDG_CONFIG_HOME", folder("config")),
             ("XDG_DATA_HOME", folder("data")),
             ("LV_OPENED", folder("opened.txt")),
+            ("LV_COPIED", folder("copied.txt")),
             ("PATH", format!("{}:{built}:/usr/bin:/bin", folder("bin"))),
             ("PS1", "$ ".to_string()),
             ("BASH_SILENCE_DEPRECATION_WARNING", "1".to_string()),
@@ -262,7 +267,7 @@ impl App {
         if let Err(error) = started {
             panic!("can't start the program: {error:?}");
         }
-        // Kept in memory, and made into a GIF only if the test fails. The
+        // Kept in the `recorded` folder, and made into a GIF only if the test fails. The
         // README's GIFs are recorded in the same way, one at a time.
         if !recording_the_readme() {
             self.run(Operation::StartRecording {
@@ -522,6 +527,12 @@ impl App {
     pub fn opened(&self) -> Vec<String> {
         let noted = std::fs::read_to_string(self.dir.join("opened.txt")).unwrap_or_default();
         noted.lines().map(str::to_string).collect()
+    }
+
+    /// What the program last put on the system's clipboard.
+    #[must_use]
+    pub fn copied(&self) -> String {
+        std::fs::read_to_string(self.dir.join("copied.txt")).unwrap_or_default()
     }
 
     /// Waits until the program has asked the browser for exactly these
