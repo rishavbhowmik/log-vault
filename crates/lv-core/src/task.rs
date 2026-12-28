@@ -71,7 +71,8 @@ pub fn next_state(text: &str) -> (Range<usize>, String) {
 fn with_space(text: &str, link: Range<usize>) -> Range<usize> {
     let (before, after) = (&text[..link.start], &text[link.end..]);
     let starts_line = before.is_empty() || before.ends_with('\n');
-    if after.starts_with(' ') || (starts_line && after.starts_with('\n')) {
+    let apart = starts_line || before.ends_with([' ', '\t', '(', '[', '{']);
+    if (after.starts_with(' ') && apart) || (starts_line && after.starts_with('\n')) {
         link.start..link.end + 1
     } else if before.ends_with(' ')
         && (after.is_empty() || after.starts_with('\n') || after.starts_with(TAG_TAIL))
@@ -142,6 +143,11 @@ mod tests {
             ("a #DONE", "a"),
             ("a #DONE, b", "a, b"),
             ("a [[DONE]]b", "a b"),
+            ("a[[DONE]] b", "a b"),
+            ("a[[DONE]]b", "ab"),
+            ("([[DONE]] b)", "(b)"),
+            ("[[Alice]][[DONE]] b", "[[Alice]] b"),
+            ("a,[[DONE]] b", "a, b"),
             ("a #DONE#b", "a #b"),
             ("a #DONE\nb", "a\nb"),
             ("a\n#DONE\nb", "a\nb"),
@@ -151,6 +157,16 @@ mod tests {
     }
 
     proptest! {
+        /// Taking DONE out leaves the words around it as they were.
+        #[test]
+        fn no_words_join(before in "[aé\u{301}🙂 \n]{0,4}", after in "[aé🙂 \n]{0,4}") {
+            let words = |text: &str| -> Vec<String> {
+                text.split_whitespace().map(str::to_string).collect()
+            };
+            let left = press(&format!("{before}[[DONE]]{after}"));
+            prop_assert_eq!(words(&left), words(&format!("{before}{after}")));
+        }
+
         /// Four presses on a block that is no task go through the states and
         /// give the block back as it was.
         #[test]

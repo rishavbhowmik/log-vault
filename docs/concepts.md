@@ -465,7 +465,7 @@ A block is a task when it links to a state: one of the pages *LATER*, *TODO*, *D
 (How to use it: the manual, *Tasks*.)
 
 - A block with no state gets the plain word: `TODO buy milk`. A state that is there is changed in place and keeps its form: `#todo` becomes `#DOING`.
-- After DONE the state is taken out, so four presses on a block with no state give back its text. One space or line break goes with it: the space after it; or the line break after it, when it is alone on its line; or the space before it, when it ends its line or stands before one of `, . ; : ! ? ) ] }`. Otherwise the state goes alone. Two lines never join, and words with a space on each side of the state keep one.
+- After DONE the state is taken out, so four presses on a block with no state give back its text. One space or line break goes with it: the space after it, unless something other than a space or an opening bracket stands right before the state (`a[[DONE]] b` becomes `a b`); or the line break after it, when it is alone on its line; or the space before it, when it ends its line or stands before one of `, . ; : ! ? ) ] }`. Otherwise the state goes alone. Two lines never join, and words with a space on each side of the state keep one.
 - A block that starts with a code fence gets `TODO` on a line of its own, since on the fence's line it would break the fence.
 - The cursor stays on its character. One press is one undo step.
 - `Cmd+Enter`, Logseq's key, does the same where the terminal sends it (see *Ctrl-Z and Cmd+Z*).
