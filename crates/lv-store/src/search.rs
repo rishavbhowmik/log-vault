@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use rusqlite::types::Value;
 
-use lv_core::{Uuid, name_key};
+use lv_core::{STATES, Uuid, name_key, state_index};
 
 use crate::{Db, Id, PageInfo, Result};
 
@@ -88,6 +88,38 @@ impl Db {
         )?;
         let names = stmt.query_map([graph], |r| r.get(0))?;
         Ok(names.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Up to `limit` pages that were written in or linked to last, the latest
+    /// first. Only the [`HOT`] blocks edited last are looked at. Journals and
+    /// the task states are left out.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn recent_pages(&self, graph: Id, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH late AS (
+                 SELECT b.id, b.page_id, b.edited
+                 FROM block b CROSS JOIN page p ON p.id = b.page_id
+                 WHERE b.edited IS NOT NULL AND p.graph_id = ?1
+                 ORDER BY b.edited DESC LIMIT {HOT}
+             ),
+             named AS (
+                 SELECT page_id, edited FROM late
+                 UNION ALL
+                 SELECT r.page_id, l.edited FROM late l JOIN block_ref r ON r.block_id = l.id
+             )
+             SELECT p.name FROM named n JOIN page p ON p.id = n.page_id
+             WHERE NOT p.is_journal
+             GROUP BY p.id ORDER BY max(n.edited) DESC, p.name_key LIMIT ?2"
+        ))?;
+        // The states are taken out below, so ask for as many more.
+        let most = i64::try_from(limit + STATES.len()).unwrap_or(i64::MAX);
+        let names = stmt.query_map([graph, most], |r| r.get(0))?;
+        let mut names = names.collect::<rusqlite::Result<Vec<String>>>()?;
+        names.retain(|name| state_index(name).is_none());
+        names.truncate(limit);
+        Ok(names)
     }
 
     /// Up to `limit` blocks of the graph whose text contains every word,
@@ -332,6 +364,33 @@ mod tests {
             .unwrap();
         drop(db);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn recent_pages_were_written_in_or_linked_to_last() {
+        let path = std::env::temp_dir().join(format!("lv-recent-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Db::create(&path, "correct horse", "Personal").unwrap();
+        let graph = db.last_graph().unwrap().id;
+        let texts = [
+            ("Balance", "- one leg", 9),
+            ("Tree pose", "- both sides", 3),
+            ("2026-11-03", "- TODO try [[Mountain pose]]", 1),
+        ];
+        for (page, text, age) in texts {
+            db.save_page(graph, page, &parse(text), None).unwrap();
+            let sql = "UPDATE block SET edited = edited - ?1
+                       WHERE page_id = (SELECT id FROM page WHERE name = ?2)";
+            db.conn.execute(sql, (age, page)).unwrap();
+        }
+        // Neither the journal nor the task state it links to.
+        let recent = db.recent_pages(graph, 9).unwrap();
+        assert_eq!(recent, ["Mountain pose", "Tree pose", "Balance"]);
+        assert_eq!(db.recent_pages(graph, 1).unwrap(), ["Mountain pose"]);
+        let work = db.create_graph("Work").unwrap();
+        assert_eq!(db.recent_pages(work.id, 9).unwrap(), [""; 0]);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

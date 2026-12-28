@@ -1,0 +1,19 @@
+name: log_vault
+description: A trial of a GUI for log-vault, over its Rust code.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # The same version as in rust/Cargo.toml and the generator.
+  flutter_rust_bridge: 2.13.0
+
+dev_dependencies:
+  flutter_lints: any
+
+flutter:
+  uses-material-design: true

@@ -49,6 +49,7 @@ First start: choose a password. After that: type it. Your journal is `~/.local/s
 ## More
 
 - `docs/manual.md`: every key and setting
+- `docs/manual-gui.md`: the same for the Mac app, a trial in `gui/`
 - `docs/concepts.md`: how and why it works
 - `docs/architecture.md`: how the code is built
 - `CONTRIBUTING.md`: working on it, the tests, and what to do when one fails
