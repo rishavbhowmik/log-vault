@@ -477,5 +477,9 @@ mod tests {
         let mut page = rows("- a\n  - ");
         assert_eq!(paste(&mut page, 1, 0, "- x\n- y"), (2, 1));
         assert_eq!(text(&page), "- a\n  - x\n  - y");
+        // Part of an indented list: its blocks stay beside each other.
+        let mut page = rows("- a");
+        paste(&mut page, 0, 1, "    - x\n    - y\n      - z");
+        assert_eq!(text(&page), "- a\n- x\n- y\n  - z");
     }
 }

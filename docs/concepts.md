@@ -65,6 +65,14 @@ Too much indentation is cut to one level deeper than the block above.
 
 ```
 Text:                      Blocks:
+    - milk                 - milk
+    - eggs                 - eggs
+      - six                  - six
+```
+When the text starts with a `- ` line, that line's indentation is not counted. If a later `- ` line is further left, it is a top-level block, and the lines after it count from there. So a part copied out of an indented list keeps its shape.
+
+```
+Text:                      Blocks:
 - milk                     - milk
 -eggs                        -eggs
 ```

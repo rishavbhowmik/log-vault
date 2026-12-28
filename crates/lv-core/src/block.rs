@@ -17,20 +17,23 @@ pub struct Block {
 /// Parses page text into blocks. Never fails: any text maps to some blocks.
 ///
 /// The result is normalised: the first block has depth 0, and no block is more
-/// than one level deeper than the block before it.
+/// than one level deeper than the block before it. If the text starts with a
+/// `- ` line, that line's indentation is not counted. After a `- ` line further
+/// left, that one's is not.
 #[must_use]
 pub fn parse(text: &str) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
+    let mut base = 0; // the indentation that is not counted
     for line in text.lines() {
         let rest = line.trim_start_matches([' ', '\t']);
         if let Some(content) = bullet(rest) {
-            let indent: usize = line[..line.len() - rest.len()]
-                .chars()
-                .map(|c| if c == '\t' { 2 } else { 1 })
-                .sum();
+            let indent: usize = line[..line.len() - rest.len()].chars().map(columns).sum();
+            if blocks.is_empty() || indent < base {
+                base = indent;
+            }
             let depth = blocks
                 .last()
-                .map_or(0, |prev| (indent / 2).min(prev.depth + 1));
+                .map_or(0, |prev| ((indent - base) / 2).min(prev.depth + 1));
             blocks.push(Block {
                 id: None,
                 depth,
@@ -38,6 +41,7 @@ pub fn parse(text: &str) -> Vec<Block> {
             });
         } else if let Some(last) = blocks.last_mut() {
             last.content.push('\n');
+            let line = strip_indent(line, base);
             last.content
                 .push_str(strip_spaces(line, last.depth * 2 + 2));
         } else if !rest.is_empty() {
@@ -100,6 +104,23 @@ fn bullet(rest: &str) -> Option<&str> {
     } else {
         rest.strip_prefix("- ")
     }
+}
+
+/// How far a space or a tab indents.
+fn columns(blank: char) -> usize {
+    if blank == '\t' { 2 } else { 1 }
+}
+
+/// Removes leading spaces and tabs, up to `max` columns.
+fn strip_indent(line: &str, max: usize) -> &str {
+    let mut left = max;
+    line.trim_start_matches(|c| {
+        let blank = matches!(c, ' ' | '\t') && left > 0;
+        if blank {
+            left = left.saturating_sub(columns(c));
+        }
+        blank
+    })
 }
 
 /// Removes up to `max` leading spaces.
@@ -188,6 +209,20 @@ mod tests {
         );
         // Too deep: one level below the block above.
         assert_eq!(reopened("- standup\n      - deep"), "- standup\n  - deep");
+        // The first line is indented: its indentation counts on no line.
+        assert_eq!(
+            reopened("    - milk\n      oat\n    - eggs\n      - six"),
+            "- milk\n  oat\n- eggs\n  - six"
+        );
+        assert_eq!(
+            reopened("\t\t- milk\n\t\t  oat\n\t\t- eggs\n\t\t\t- six\n\t- tea"),
+            "- milk\n  oat\n- eggs\n  - six\n- tea"
+        );
+        // A line further left than the first: from there on, that one counts.
+        assert_eq!(
+            reopened("    - six\n  - tea\n    - green\n      hot"),
+            "- six\n- tea\n  - green\n    hot"
+        );
         // No space after "-": not a new block.
         assert_eq!(parse("- milk\n-eggs"), [block(0, "milk\n-eggs")]);
         // Blank lines between blocks are dropped.
@@ -224,6 +259,14 @@ mod tests {
         #[test]
         fn render_then_parse_is_identity(blocks in blocks()) {
             prop_assert_eq!(parse(&render(&blocks)), blocks);
+        }
+
+        /// Moved to the right as a whole, the text reads as the same blocks.
+        #[test]
+        fn indenting_all_lines_changes_nothing(blocks in blocks(), indent in "[ \t]{0,6}") {
+            let text = render(&blocks);
+            let moved: Vec<String> = text.lines().map(|line| format!("{indent}{line}")).collect();
+            prop_assert_eq!(parse(&moved.join("\n")), blocks);
         }
 
         /// Any text in any block, block markers and blank lines included.
