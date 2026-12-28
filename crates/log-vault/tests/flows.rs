@@ -1931,6 +1931,10 @@ fn long_blocks_wrap_or_scroll() {
     h.key(KeyCode::Enter);
     h.type_text("[[Zz]]");
     h.follow();
+    // On so few rows a message covers the list until it goes.
+    while h.editor().alert.is_some() {
+        h.send(Event::Tick);
+    }
     let screen = h.screen_at(60, 5);
     assert!(screen.contains("│▶ # Zz       │"), "{screen}");
     assert!(!screen.contains("fit"), "{screen}");
@@ -1962,6 +1966,7 @@ fn options_change_settings_and_keep_your_file() {
     h.key(KeyCode::Right);
     assert!(h.editor().wrap.titles);
     assert_eq!(file(&h), format!("{mine}\n[wrap]\ntitles = true\n"));
+    h.find("config.toml updated");
     for _ in 0..3 {
         h.key(KeyCode::Down);
     }

@@ -107,6 +107,8 @@ pub const SCENARIOS: &[(&str, &str, &str)] = &[
     ),
     ("Options", "options_errors", "options"),
     ("Options", "options_errors", "options_change_the_look"),
+    ("Options", "options_errors", "options_wrap_and_colours"),
+    ("Options", "options_errors", "options_keys"),
     ("Config file", "options_errors", "config_file"),
     ("Config file", "options_errors", "keys_that_are_refused"),
     ("Cmd+Z on a Mac", "options_errors", "cmd_z_on_a_mac"),

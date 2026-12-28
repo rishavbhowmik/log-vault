@@ -46,6 +46,7 @@ fn options() {
     app.see("Task tracking            yes");
     app.key("Enter");
     app.see("Task tracking            no");
+    app.see("config.toml updated");
     close_options(&app);
     app.gone(" Tasks ");
     assert!(config_text(&app).contains("enabled = false"));
@@ -409,6 +410,244 @@ fn options_change_the_look() {
         &today(),
         &format!("- {long}\n- calm after"),
         &["the morning practice", "…", "calm after"],
+    );
+}
+
+/// *Options*: wrapping of the block being typed in, of titles and of the pages
+/// list, and the accent and error colours. All show at once and are still set
+/// after a new start. A colour written by hand is left alone.
+#[test]
+fn options_wrap_and_colours() {
+    let long = "slow breathing in Mountain pose, then a long and quiet rest on \
+                the mat beside the open window";
+    let page = "Evening practice with slow breathing, Tree pose and a long rest \
+                near the open garden gate";
+    let pages = [
+        (today(), format!("- {long}")),
+        (page.to_string(), "- felt steady".to_string()),
+    ];
+    let mut app = App::with_pages("options_wrap_and_colours", &pages);
+    app.start();
+    app.unlock();
+
+    // The block being typed in is on two rows. Without wrapping it is on one,
+    // which scrolls sideways to the cursor.
+    app.key("Up");
+    app.key("End");
+    app.see("slow breathing in");
+    app.see("open window");
+    app.key("Escape");
+    app.see(" NAV ");
+    option(&app, 1, "Wrap the focused block");
+    app.key("Enter");
+    app.see(&row("Wrap the focused block", "no"));
+    close_options(&app);
+    app.key("Enter");
+    app.see(" EDIT ");
+    app.key("End");
+    app.gone("slow breathing in");
+    app.see("open window");
+
+    // A long name is cut in the title and in the pages list.
+    app.click("Evening practice");
+    app.see("felt steady");
+    app.gone("garden gate");
+    app.key("Escape");
+    app.see(" NAV ");
+    option(&app, 2, "Wrap titles");
+    app.key("Enter");
+    app.see(&row("Wrap titles", "yes"));
+    close_options(&app);
+    app.see_times("gate", 1);
+    option(&app, 3, "Wrap the pages list");
+    app.key("Enter");
+    app.see(&row("Wrap the pages list", "yes"));
+    close_options(&app);
+    app.see_times("gate", 2);
+
+    // The accent colour: the mode in the bottom bar has it.
+    let mode = |app: &App| {
+        let (x, y) = app.find(" NAV ");
+        app.cell(x + 1, y).fg
+    };
+    let before = mode(&app);
+    option(&app, 5, "Accent colour");
+    app.see(&row("Accent colour", "cyan"));
+    app.key("Left");
+    app.see(&row("Accent colour", "magenta"));
+    close_options(&app);
+    assert_ne!(mode(&app), before);
+
+    // The error colour: a message has it.
+    option(&app, 8, "Task tracking");
+    app.key("Enter");
+    app.see(&row("Task tracking", "no"));
+    close_options(&app);
+    let message = "Task tracking is off";
+    app.key("Enter");
+    app.see(" EDIT ");
+    app.key("Ctrl+T");
+    let before = app.cell_of(message).fg;
+    app.key("Escape");
+    app.see(" NAV ");
+    option(&app, 7, "Error colour");
+    app.see(&row("Error colour", "red"));
+    app.key("Right");
+    app.see(&row("Error colour", "green"));
+    close_options(&app);
+    app.key("Enter");
+    app.see(" EDIT ");
+    app.key("Ctrl+T");
+    assert_ne!(app.cell_of(message).fg, before);
+
+    // A new start: everything is as it was set. The accent colour is now one
+    // written by hand, which the screen doesn't change.
+    app.quit();
+    let config = config_text(&app).replace("\"magenta\"", "\"#ff8800\"");
+    assert!(config.contains("\"#ff8800\""), "{config}");
+    std::fs::write(app.config_file(), &config).unwrap();
+    app.start();
+    app.unlock();
+    app.key("Escape");
+    app.see(" NAV ");
+    option(&app, 5, "Accent colour");
+    for (name, value) in [
+        ("Wrap the focused block", "no"),
+        ("Wrap titles", "yes"),
+        ("Wrap the pages list", "yes"),
+        ("Accent colour", "#FF8800"),
+        ("Error colour", "green"),
+        ("Task tracking", "no"),
+    ] {
+        app.see(&row(name, value));
+    }
+    app.key("Right");
+    app.see("A custom colour is changed in");
+    app.see(&row("Accent colour", "#FF8800"));
+    close_options(&app);
+    assert_eq!(config_text(&app), config);
+
+    app.finish(GRAPH, page, "- felt steady", &["open window"]);
+}
+
+/// *Options*: a new key for every action of `[keys]` that `options` leaves
+/// out. The new key works, and the old one does nothing.
+#[test]
+fn options_keys() {
+    let app = App::create("options_keys");
+    app.key("Escape");
+    app.see(" NAV ");
+    option(&app, 10, "Undo key");
+    for (name, letter) in [
+        ("Undo key", "u"),
+        ("Redo key", "r"),
+        ("Copy key", "c"),
+        ("Cut key", "x"),
+        ("Paste key", "v"),
+        ("Task key", ""),
+        ("Open link key", "l"),
+        ("Open block key", "b"),
+        ("Back key", "o"),
+    ] {
+        app.see(&format!("▸ {name}"));
+        if !letter.is_empty() {
+            app.key("Enter");
+            app.see("press a key…");
+            app.key(&format!("Alt+{letter}"));
+            app.see(&row(name, &format!("Alt-{}", letter.to_uppercase())));
+        }
+        app.key("Down");
+    }
+    close_options(&app);
+    app.key("Enter");
+    app.see(" EDIT ");
+
+    // After each old key a letter is typed: it stands where it would if the
+    // old key had not been pressed.
+    app.type_text("calm");
+    app.key("Ctrl+Z");
+    app.type_text("1");
+    app.see("- calm1");
+    app.key("Alt+u");
+    app.gone("calm");
+    app.key("Ctrl+R");
+    app.key("Alt+r");
+    app.see("- calm1");
+
+    // Copy and paste: the old copy key leaves nothing to paste.
+    app.keys("Shift+Left", 5);
+    app.key("Ctrl+C");
+    app.key("End");
+    app.key("Alt+v");
+    app.type_text("2");
+    app.see("- calm12");
+    app.keys("Shift+Left", 6);
+    app.key("Alt+c");
+    app.key("End");
+    app.key("Ctrl+Y");
+    app.type_text(" ");
+    app.key("Alt+v");
+    app.see("- calm12 calm12");
+    // Cut.
+    app.keys("Shift+Left", 6);
+    app.key("Ctrl+X");
+    app.key("End");
+    app.type_text("3");
+    app.see("- calm12 calm123");
+    app.keys("Shift+Left", 7);
+    app.key("Alt+x");
+    app.type_text("rest");
+    app.see("- calm12 rest");
+    app.gone("calm123");
+
+    // Open the block alone, and go back.
+    app.key("Enter");
+    app.type_text("[[Tree pose]] today");
+    app.see("[[Tree pose]] today");
+    app.key("Ctrl+B");
+    app.type_text(" 4");
+    app.see("today 4");
+    app.see("- calm12 rest");
+    app.key("Alt+b");
+    app.gone("- calm12 rest");
+    app.key("Alt+o");
+    app.see("- calm12 rest");
+
+    // Open a link, and go back.
+    app.key("End");
+    app.key("Ctrl+]");
+    app.type_text("5");
+    app.see("today 45");
+    app.key("Alt+l");
+    app.see("Open link");
+    app.key("Enter");
+    app.see("┌ Tree pose");
+    app.key("Ctrl+O");
+    app.type_text("steady");
+    app.see("- steady");
+    app.see("┌ Tree pose");
+    app.key("Alt+o");
+    app.gone("┌ Tree pose");
+    app.see("- calm12 rest");
+
+    let config = config_text(&app);
+    for value in [
+        "undo = \"alt-u\"",
+        "redo = \"alt-r\"",
+        "copy = \"alt-c\"",
+        "cut = \"alt-x\"",
+        "paste = \"alt-v\"",
+        "open_link = \"alt-l\"",
+        "open_block = \"alt-b\"",
+        "back = \"alt-o\"",
+    ] {
+        assert!(config.contains(value), "{config}");
+    }
+    app.finish(
+        GRAPH,
+        &today(),
+        "- calm12 rest\n- [[Tree pose]] today 45",
+        &["- calm12 rest"],
     );
 }
 

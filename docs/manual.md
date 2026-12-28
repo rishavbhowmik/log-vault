@@ -245,7 +245,7 @@ A page with no text of its own and no references left is removed, with a message
 ### Options
 `o` in NAV mode. `↑` `↓` select a setting, `←` `→`, `Enter` or `Space` change it, `Esc` closes. To change a key: `Enter`, then Ctrl, Alt or Cmd with a letter or `]` (Cmd can have Shift too); for the search key, one plain letter.
 
-A change works at once and is written to the config file at once. Your comments and layout in that file are kept.
+A change works at once and is written to the config file at once: a message says `config.toml updated`. Your comments and layout in that file are kept.
 
 ## Config file
 `~/.config/log-vault/config.toml`, or `$XDG_CONFIG_HOME/log-vault/config.toml` (optional). Everything here can also be set on the options screen, except a colour that is not one of its 16 names.

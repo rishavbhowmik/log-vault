@@ -443,7 +443,8 @@ impl Backend {
                     Some(path) => Config::write(path, &change),
                     None => Err("Can't find where config.toml goes".into()),
                 };
-                Ok(written.map_or_else(Reply::Note, |()| Reply::Done))
+                let updated = |()| "config.toml updated".to_string();
+                Ok(Reply::Note(written.map_or_else(|problem| problem, updated)))
             }
             Effect::Quit { leave } => {
                 if let (Some(leave), Some(db)) = (leave, self.db.as_mut()) {
