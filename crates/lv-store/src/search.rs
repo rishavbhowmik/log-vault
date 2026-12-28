@@ -380,6 +380,13 @@ mod tests {
         let gone = lv_core::block_ref_text(crate::new_block_id());
         let links = format!("- {loved} {loved}\n- {loved}\n- {loved}\n- {loved} {gone}");
         db.save_page(graph, "Links", &parse(&links), None).unwrap();
+        let sql = "SELECT count(*) FROM block_link WHERE target = ?1";
+        let id = page[4].id.unwrap();
+        let count: i64 = db
+            .conn
+            .query_row(sql, [id.as_bytes()], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 4);
         db.conn
             .execute("UPDATE block SET edited = unixepoch() - 90 * 86400", [])
             .unwrap();

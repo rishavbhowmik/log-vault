@@ -2592,9 +2592,7 @@ fn blocks_are_suggested_while_typing_a_reference() {
     h.type_text("\nbuy ((");
     // Nothing typed yet: the hottest blocks. All were edited just now, so
     // the one made last comes first.
-    let mut hot = blocks_offered(&h);
-    hot.sort();
-    assert_eq!(hot, ["[[Food]]", SHOP, "milk tea"]);
+    assert_eq!(blocks_offered(&h), ["milk tea", SHOP, "[[Food]]"]);
     h.find(HINT);
     // One or two letters choose among them.
     h.type_text("mi");
