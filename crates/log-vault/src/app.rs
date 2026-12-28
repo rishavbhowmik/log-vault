@@ -10,6 +10,7 @@ use ratatui::layout::Position;
 use crate::backend::{Effect, IMPORTING, Reply, graph_name};
 use crate::bar::notice;
 use crate::config::Config;
+use crate::desktop::Work;
 use crate::editor::{Editor, Memory, Mode};
 use crate::input::LineInput;
 use crate::options::{Options, Outcome};
@@ -34,6 +35,10 @@ pub enum Event {
     /// Every 100 ms: drives the spinner, autosave and alert timeouts.
     Tick,
     Reply(Reply),
+    /// Work that is not the backend's is finished, with something to say or
+    /// not. Nothing was opened or refused, so a page that is being opened is
+    /// still on its way.
+    Did(Option<String>),
 }
 
 pub enum Screen {
@@ -215,8 +220,8 @@ impl App {
         }
     }
 
-    /// Applies one event and returns the work to hand to the backend.
-    pub fn update(&mut self, event: Event) -> Vec<Effect> {
+    /// Applies one event and returns the work to hand to the worker.
+    pub fn update(&mut self, event: Event) -> Vec<Work> {
         let mut fx = Vec::new();
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Release => {}
@@ -236,9 +241,16 @@ impl App {
                 self.reply(reply);
                 self.use_waiting(refused, &mut fx);
             }
+            Event::Did(message) => {
+                self.finished();
+                if let (Some(message), Screen::Editor(editor)) = (message, &mut self.screen) {
+                    editor.set_alert(message);
+                }
+                self.use_waiting(false, &mut fx);
+            }
             event => self.apply(event, &mut fx),
         }
-        self.busy.extend(fx.iter().map(Effect::label));
+        self.busy.extend(fx.iter().map(Work::label));
         fx
     }
 
@@ -249,7 +261,7 @@ impl App {
 
     /// Uses the keys that waited for a page, until one of them opens the next
     /// page. Drops them if their page was `refused`.
-    fn use_waiting(&mut self, refused: bool, fx: &mut Vec<Effect>) {
+    fn use_waiting(&mut self, refused: bool, fx: &mut Vec<Work>) {
         if refused && !self.loading() {
             self.waiting.clear();
         }
@@ -260,7 +272,7 @@ impl App {
         }
     }
 
-    fn apply(&mut self, event: Event, fx: &mut Vec<Effect>) {
+    fn apply(&mut self, event: Event, fx: &mut Vec<Work>) {
         match event {
             Event::Resize(width, height) => {
                 self.size = (width, height);
@@ -294,7 +306,8 @@ impl App {
                 text.zeroize();
             }
             // Replies are handled by `update`.
-            Event::Reply(_) | Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => {}
+            Event::Reply(_) | Event::Did(_) | Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => {
+            }
         }
     }
 
@@ -304,7 +317,7 @@ impl App {
         self.busy.contains(&IMPORTING)
     }
 
-    fn key(&mut self, key: KeyEvent, fx: &mut Vec<Effect>) {
+    fn key(&mut self, key: KeyEvent, fx: &mut Vec<Work>) {
         let quit_unsaved = std::mem::take(&mut self.quit_unsaved);
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
             match &mut self.screen {
@@ -313,9 +326,9 @@ impl App {
                 Screen::Editor(editor) => {
                     // Finish pending saves first; the backend answers `Bye`.
                     editor.flush(fx);
-                    fx.push(Effect::Quit {
+                    fx.push(Work::App(Effect::Quit {
                         leave: Some(editor.page.clone()),
-                    });
+                    }));
                     self.quitting = true;
                 }
             }
@@ -333,7 +346,7 @@ impl App {
                     Outcome::Changed(change) => {
                         editor.apply(&self.config);
                         editor.keep_cursor_visible(self.size);
-                        fx.push(Effect::SetConfig(change));
+                        fx.push(Work::SetConfig(change));
                     }
                 }
                 return;
@@ -348,13 +361,15 @@ impl App {
         }
         match &mut self.screen {
             // The form ignores input while the database is being opened.
-            Screen::Database(form) if self.busy.is_empty() => fx.extend(form.key(key)),
+            Screen::Database(form) if self.busy.is_empty() => {
+                fx.extend(form.key(key).map(Work::App));
+            }
             Screen::Database(_) => {}
             Screen::Editor(editor) => editor.key(key, self.size, fx),
         }
     }
 
-    fn mouse(&mut self, mouse: MouseEvent, fx: &mut Vec<Effect>) {
+    fn mouse(&mut self, mouse: MouseEvent, fx: &mut Vec<Work>) {
         if self.importing() || self.options.is_some() {
             return;
         }
@@ -384,10 +399,15 @@ impl App {
         }
     }
 
-    fn reply(&mut self, reply: Reply) {
+    /// The oldest work that was handed out is done.
+    fn finished(&mut self) {
         if self.busy.pop_front().is_some_and(|label| !label.is_empty()) {
             self.working_ticks = 0;
         }
+    }
+
+    fn reply(&mut self, reply: Reply) {
+        self.finished();
         let reply = match (reply, &mut self.screen) {
             (Reply::NotSaved { key, message }, Screen::Editor(editor)) => {
                 editor.not_saved(key);

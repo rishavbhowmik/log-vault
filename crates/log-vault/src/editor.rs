@@ -16,6 +16,7 @@ use ratatui::layout::{Margin, Position, Rect};
 
 use crate::backend::{Effect, LinkedData, Lists, PageData, Reply, Session, View};
 use crate::config::{Config, KeyBind, KeySet, Wrap};
+use crate::desktop::Work;
 use crate::history::{History, Kind, Place};
 use crate::input::LineInput;
 use crate::links::{
@@ -606,7 +607,7 @@ impl Editor {
     }
 
     /// Tells the backend which rows of the lists are in view, if that changed.
-    fn sync_view(&mut self, size: (u16, u16), fx: &mut Vec<Effect>) {
+    fn sync_view(&mut self, size: (u16, u16), fx: &mut Vec<Work>) {
         let (days, rows) = self.list_rows(size);
         let day = |row: usize| self.day_at(self.journals_top + row).unwrap_or_default();
         let view = View {
@@ -616,10 +617,10 @@ impl Editor {
         };
         if view != self.view {
             self.view.clone_from(&view);
-            fx.push(Effect::View {
+            fx.push(Work::App(Effect::View {
                 view,
                 pages_top: None,
-            });
+            }));
         }
     }
 
@@ -817,22 +818,22 @@ impl Editor {
 
     // ---- Saving --------------------------------------------------------
 
-    fn save_section(&mut self, index: usize, fx: &mut Vec<Effect>) {
+    fn save_section(&mut self, index: usize, fx: &mut Vec<Work>) {
         let section = &mut self.sections[index];
         section.dirty = false;
         let blocks = section.blocks();
-        fx.push(match &section.kind {
+        fx.push(Work::App(match &section.kind {
             SectionKind::Own => Effect::SavePage {
                 page: self.page.clone(),
                 blocks,
             },
             SectionKind::Linked { key, .. } => Effect::SaveLinked { key: *key, blocks },
-        });
+        }));
     }
 
     /// Saves what is unsaved. `leaving` the page also deletes the linked
     /// references that were emptied.
-    fn save(&mut self, leaving: bool, fx: &mut Vec<Effect>) {
+    fn save(&mut self, leaving: bool, fx: &mut Vec<Work>) {
         self.settle();
         for index in 0..self.sections.len() {
             let section = &self.sections[index];
@@ -843,12 +844,12 @@ impl Editor {
     }
 
     /// Saves everything unsaved. Used before leaving the page or quitting.
-    pub fn flush(&mut self, fx: &mut Vec<Effect>) {
+    pub fn flush(&mut self, fx: &mut Vec<Work>) {
         self.save(true, fx);
     }
 
     /// Moves the cursor to another section, saving the one it leaves.
-    fn focus_section(&mut self, to: usize, fx: &mut Vec<Effect>) {
+    fn focus_section(&mut self, to: usize, fx: &mut Vec<Work>) {
         if to != self.cursor.section {
             self.save(false, fx);
             self.cursor = Place {
@@ -860,7 +861,7 @@ impl Editor {
         }
     }
 
-    pub fn tick(&mut self, size: (u16, u16), fx: &mut Vec<Effect>) {
+    pub fn tick(&mut self, size: (u16, u16), fx: &mut Vec<Work>) {
         if self.leave_deleted_block(fx) {
             return;
         }
@@ -882,7 +883,7 @@ impl Editor {
     // ---- Navigation ----------------------------------------------------
 
     /// Opens another page: saves, then asks the backend. Input waits for the reply.
-    fn go(&mut self, name: String, remember: bool, fx: &mut Vec<Effect>) {
+    fn go(&mut self, name: String, remember: bool, fx: &mut Vec<Work>) {
         if self.shows(&name) {
             return;
         }
@@ -890,10 +891,10 @@ impl Editor {
         if remember {
             self.back.push(self.page.clone());
         }
-        fx.push(Effect::OpenPage {
+        fx.push(Work::App(Effect::OpenPage {
             name,
             leave: self.page.clone(),
-        });
+        }));
         self.loading = true;
     }
 
@@ -914,7 +915,7 @@ impl Editor {
     }
 
     /// Opens a link of the box, and closes the box.
-    fn open_link(&mut self, chosen: usize, fx: &mut Vec<Effect>) {
+    fn open_link(&mut self, chosen: usize, fx: &mut Vec<Work>) {
         let Some(Popup::Links { mut links, .. }) = self.popup.take() else {
             return;
         };
@@ -924,7 +925,7 @@ impl Editor {
             }
             Link::Page(name) => self.go(name, true, fx),
             Link::Block(id) => self.open_block(id, fx),
-            Link::Web(address) => fx.push(Effect::OpenWeb { address }),
+            Link::Web(address) => fx.push(Work::OpenWeb { address }),
         }
     }
 
@@ -988,7 +989,7 @@ impl Editor {
     }
 
     /// Opens a block view. Input waits for the reply.
-    fn open_block(&mut self, block: Uuid, fx: &mut Vec<Effect>) {
+    fn open_block(&mut self, block: Uuid, fx: &mut Vec<Work>) {
         // The block of a block view is open already.
         if self.block_view && self.sections[0].rows[0].id == block {
             self.set_alert("This block is already open".into());
@@ -999,15 +1000,15 @@ impl Editor {
         if !self.block_view {
             self.back.push(self.page.clone());
         }
-        fx.push(Effect::OpenBlock {
+        fx.push(Work::App(Effect::OpenBlock {
             block,
             leave: self.page.clone(),
-        });
+        }));
         self.loading = true;
     }
 
     /// Opens the block view of a block on screen.
-    fn open_row(&mut self, section: usize, row: usize, fx: &mut Vec<Effect>) {
+    fn open_row(&mut self, section: usize, row: usize, fx: &mut Vec<Work>) {
         let block = &self.sections[section].rows[row];
         if block.text.trim().is_empty() {
             self.set_alert("An empty block can't be opened".into());
@@ -1018,7 +1019,7 @@ impl Editor {
 
     /// Opens the whole page a linked reference is on, with the cursor in
     /// its block.
-    fn open_source(&mut self, section: usize, remember: bool, fx: &mut Vec<Effect>) {
+    fn open_source(&mut self, section: usize, remember: bool, fx: &mut Vec<Work>) {
         let SectionKind::Linked { source, .. } = &self.sections[section].kind else {
             return;
         };
@@ -1029,7 +1030,7 @@ impl Editor {
 
     /// One level out of a block view: the parent's block view, or the
     /// whole page from the top block.
-    fn zoom_out(&mut self, fx: &mut Vec<Effect>) {
+    fn zoom_out(&mut self, fx: &mut Vec<Work>) {
         match self.sections[0].above.last() {
             Some((parent, _)) => self.open_block(*parent, fx),
             None => self.open_source(0, false, fx),
@@ -1038,7 +1039,7 @@ impl Editor {
 
     /// The block of a block view may have been deleted while the view
     /// stayed (see `stayed`): the whole page opens then. `true` if it did.
-    fn leave_deleted_block(&mut self, fx: &mut Vec<Effect>) -> bool {
+    fn leave_deleted_block(&mut self, fx: &mut Vec<Work>) -> bool {
         if !std::mem::take(&mut self.gone) {
             return false;
         }
@@ -1069,7 +1070,7 @@ impl Editor {
         down: bool,
         steps: usize,
         size: (u16, u16),
-        fx: &mut Vec<Effect>,
+        fx: &mut Vec<Work>,
     ) {
         match column {
             // From state to state; below the last one is the pages list.
@@ -1133,19 +1134,19 @@ impl Editor {
         }
     }
 
-    fn step_page(&mut self, by: isize, fx: &mut Vec<Effect>) {
+    fn step_page(&mut self, by: isize, fx: &mut Vec<Work>) {
         self.flush(fx);
         self.back.push(self.page.clone());
-        fx.push(Effect::StepPage {
+        fx.push(Work::App(Effect::StepPage {
             by,
             leave: self.page.clone(),
-        });
+        }));
         self.loading = true;
     }
 
     // ---- Keys ----------------------------------------------------------
 
-    pub fn key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
+    pub fn key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Work>) {
         if self.loading || self.leave_deleted_block(fx) {
             return;
         }
@@ -1176,7 +1177,7 @@ impl Editor {
 
     /// A key in EDIT mode. While suggestions are open, the arrows, Enter,
     /// Tab and Esc are theirs; typing goes on and the list follows.
-    fn edit_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
+    fn edit_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Work>) {
         let cmd_enter = key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SUPER;
         if cmd_enter || self.keys.task.matches(key) {
             self.suggest = None;
@@ -1198,7 +1199,7 @@ impl Editor {
 
     /// A key in EDIT mode that is not for the suggestions: it changes the
     /// text or moves the cursor, and the suggestions follow.
-    fn write_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
+    fn write_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Work>) {
         self.text_key(key, size, fx);
         let plain = !key
             .modifiers
@@ -1234,7 +1235,7 @@ impl Editor {
     }
 
     /// Opens, updates or closes the suggestions for the link at the cursor.
-    fn suggest_for_cursor(&mut self, fx: &mut Vec<Effect>) {
+    fn suggest_for_cursor(&mut self, fx: &mut Vec<Work>) {
         let Some(typed) = typed_link(&self.row().text, self.cursor.at) else {
             self.suggest = None;
             return;
@@ -1259,12 +1260,12 @@ impl Editor {
         });
         if ask {
             let id = self.asked;
-            fx.push(if block {
+            fx.push(Work::App(if block {
                 let inside = self.row().id;
                 Effect::SuggestBlocks { id, query, inside }
             } else {
                 Effect::Suggest { id, query }
-            });
+            }));
         }
     }
 
@@ -1298,7 +1299,7 @@ impl Editor {
     // ---- Search --------------------------------------------------------
 
     /// Does what a key on the search screen asked for.
-    fn searched(&mut self, action: Action, fx: &mut Vec<Effect>) {
+    fn searched(&mut self, action: Action, fx: &mut Vec<Work>) {
         match action {
             Action::Nothing => {}
             Action::Close => self.search = None,
@@ -1306,12 +1307,12 @@ impl Editor {
                 self.asked += 1;
                 if let Some(search) = &mut self.search {
                     search.waiting = self.asked;
-                    fx.push(Effect::Search {
+                    fx.push(Work::App(Effect::Search {
                         id: self.asked,
                         query: search.query().to_string(),
                         pages: search.pages,
                         text: search.text,
-                    });
+                    }));
                 }
             }
             Action::Open(name) => {
@@ -1358,7 +1359,7 @@ impl Editor {
 
     /// The keys that can be changed, and the built-in Cmd+Z and Cmd+Shift+Z
     /// after them. `false` if `key` is none of them.
-    fn set_key(&mut self, key: KeyEvent, fx: &mut Vec<Effect>) -> bool {
+    fn set_key(&mut self, key: KeyEvent, fx: &mut Vec<Work>) -> bool {
         let keys = self.keys;
         if keys.cut.matches(key) {
             self.copy(true);
@@ -1393,7 +1394,7 @@ impl Editor {
         true
     }
 
-    fn text_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
+    fn text_key(&mut self, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Work>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let cmd = key.modifiers.contains(KeyModifiers::SUPER);
@@ -1537,7 +1538,7 @@ impl Editor {
 
     /// Text pasted into the terminal: into the name field that is open, or
     /// into the block being edited. Moving around, a paste does nothing.
-    pub fn paste(&mut self, text: &str, size: (u16, u16), fx: &mut Vec<Effect>) {
+    pub fn paste(&mut self, text: &str, size: (u16, u16), fx: &mut Vec<Work>) {
         if self.loading || self.leave_deleted_block(fx) {
             return;
         }
@@ -1614,7 +1615,7 @@ impl Editor {
 
     /// Moves the cursor one step. With `select`, it extends the selection
     /// and stays inside the block.
-    fn move_cursor(&mut self, to: KeyCode, select: bool, page_width: u16, fx: &mut Vec<Effect>) {
+    fn move_cursor(&mut self, to: KeyCode, select: bool, page_width: u16, fx: &mut Vec<Work>) {
         self.settle();
         self.anchor = match (select, self.anchor) {
             (true, None) => Some(self.cursor.at),
@@ -1668,7 +1669,7 @@ impl Editor {
     /// Moves to the start of the block above or below, crossing from one
     /// section to the next so the page reads as one document. `false` at
     /// the ends of the page.
-    fn other_block(&mut self, down: bool, fx: &mut Vec<Effect>) -> bool {
+    fn other_block(&mut self, down: bool, fx: &mut Vec<Work>) -> bool {
         let Place { section, row, .. } = self.cursor;
         if down && row + 1 < self.sections[section].rows.len() {
             self.cursor.row += 1;
@@ -1686,7 +1687,7 @@ impl Editor {
         true
     }
 
-    fn nav_key(&mut self, column: Column, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
+    fn nav_key(&mut self, column: Column, key: KeyEvent, size: (u16, u16), fx: &mut Vec<Work>) {
         let down = matches!(key.code, KeyCode::Down | KeyCode::PageDown);
         match key.code {
             KeyCode::Left => {
@@ -1753,7 +1754,7 @@ impl Editor {
         }
     }
 
-    fn graphs_key(&mut self, key: KeyEvent, fx: &mut Vec<Effect>) {
+    fn graphs_key(&mut self, key: KeyEvent, fx: &mut Vec<Work>) {
         let count = self.graphs.len();
         let Mode::Graphs {
             selected,
@@ -1775,14 +1776,14 @@ impl Editor {
                     } else if self.graphs.iter().any(taken) {
                         *error = Some(Error::NameTaken.to_string());
                     } else if let Some(id) = renamed {
-                        fx.push(Effect::RenameGraph { id, name });
+                        fx.push(Work::App(Effect::RenameGraph { id, name }));
                         self.loading = true;
                     } else {
                         self.flush(fx);
-                        fx.push(Effect::CreateGraph {
+                        fx.push(Work::App(Effect::CreateGraph {
                             name,
                             leave: self.page.clone(),
-                        });
+                        }));
                         self.loading = true;
                     }
                 }
@@ -1807,7 +1808,7 @@ impl Editor {
     }
 
     /// Opens the selected graph, or starts the "+ New graph" field.
-    fn activate_graph(&mut self, fx: &mut Vec<Effect>) {
+    fn activate_graph(&mut self, fx: &mut Vec<Work>) {
         let Mode::Graphs {
             selected, input, ..
         } = &mut self.mode
@@ -1820,16 +1821,16 @@ impl Editor {
             Some(graph) => {
                 let id = graph.id;
                 self.flush(fx);
-                fx.push(Effect::OpenGraph {
+                fx.push(Work::App(Effect::OpenGraph {
                     id,
                     leave: self.page.clone(),
-                });
+                }));
                 self.loading = true;
             }
         }
     }
 
-    fn popup_key(&mut self, key: KeyEvent, fx: &mut Vec<Effect>) {
+    fn popup_key(&mut self, key: KeyEvent, fx: &mut Vec<Work>) {
         match (&mut self.popup, key.code) {
             (_, KeyCode::Esc) | (Some(Popup::Merge { .. }), KeyCode::Char('n')) => {
                 self.popup = None;
@@ -1851,11 +1852,11 @@ impl Editor {
                     *error = Some(problem);
                 } else {
                     self.flush(fx);
-                    fx.push(Effect::Rename {
+                    fx.push(Work::App(Effect::Rename {
                         old: self.page.clone(),
                         new,
                         merge: false,
-                    });
+                    }));
                     self.loading = true;
                 }
             }
@@ -1864,11 +1865,11 @@ impl Editor {
                 input.key(key);
             }
             (Some(Popup::Merge { old, new, .. }), KeyCode::Char('y')) => {
-                fx.push(Effect::Rename {
+                fx.push(Work::App(Effect::Rename {
                     old: old.clone(),
                     new: new.clone(),
                     merge: true,
-                });
+                }));
                 self.popup = None;
                 self.loading = true;
             }
@@ -1885,7 +1886,7 @@ impl Editor {
                 if key.modifiers.is_empty() =>
             {
                 if let Link::Web(address) = &links[*selected] {
-                    fx.push(Effect::CopyWeb {
+                    fx.push(Work::CopyWeb {
                         address: address.clone(),
                     });
                     self.popup = None;
@@ -1897,7 +1898,7 @@ impl Editor {
 
     // ---- Mouse ---------------------------------------------------------
 
-    pub fn mouse(&mut self, mouse: MouseEvent, size: (u16, u16), fx: &mut Vec<Effect>) {
+    pub fn mouse(&mut self, mouse: MouseEvent, size: (u16, u16), fx: &mut Vec<Work>) {
         if self.loading || self.search.is_some() {
             return;
         }
@@ -1944,10 +1945,10 @@ impl Editor {
                     let mut top = self.pages_top.unwrap_or(self.lists.pages_top);
                     scroll(&mut top, down, self.lists.pages_total);
                     self.pages_top = Some(top);
-                    fx.push(Effect::View {
+                    fx.push(Work::App(Effect::View {
                         view: self.view.clone(),
                         pages_top: Some(top),
-                    });
+                    }));
                 } else if in_page {
                     let len = self.doc(regions.page.width).len();
                     scroll(&mut self.top, down, len);
@@ -2012,7 +2013,7 @@ impl Editor {
 
     /// The mouse while the box of links is open: a click on a row opens that
     /// link, a click outside closes the box, and the wheel moves the choice.
-    fn link_box_mouse(&mut self, mouse: MouseEvent, links: &LinkBox, fx: &mut Vec<Effect>) {
+    fn link_box_mouse(&mut self, mouse: MouseEvent, links: &LinkBox, fx: &mut Vec<Work>) {
         let at = Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollDown => self.choose_link(true),
@@ -2076,13 +2077,7 @@ impl Editor {
     /// A left click in the page area. On a row of the hierarchy list, a part
     /// of a title, a row above a linked reference or the `- ` of a block it
     /// opens that page or block. In the text it puts the cursor there.
-    fn click_page(
-        &mut self,
-        mouse: MouseEvent,
-        page: Rect,
-        size: (u16, u16),
-        fx: &mut Vec<Effect>,
-    ) {
+    fn click_page(&mut self, mouse: MouseEvent, page: Rect, size: (u16, u16), fx: &mut Vec<Work>) {
         let width = page.width;
         let clicked = self.top + usize::from(mouse.row - page.y);
         let column = usize::from(mouse.column - page.x);
@@ -2272,16 +2267,10 @@ impl Editor {
         // lists. Saving and reading go on in the background.
         let in_background = matches!(
             reply,
-            Reply::Lists(_)
-                | Reply::Found { .. }
-                | Reply::Suggested { .. }
-                | Reply::Saved { .. }
-                | Reply::Note(_)
-                | Reply::Done
+            Reply::Lists(_) | Reply::Found { .. } | Reply::Suggested { .. } | Reply::Saved { .. }
         );
         match reply {
             Reply::Lists(lists) => self.set_lists(lists),
-            Reply::Note(message) => self.set_alert(message),
             Reply::Graphs(graphs) => self.set_graphs(graphs),
             Reply::Found { id, found } => {
                 if let Some(search) = &mut self.search {
@@ -2365,7 +2354,7 @@ impl Editor {
                 }
             }
             // Handled by `App`, or nothing to do.
-            Reply::Session(Ok(_)) | Reply::NotSaved { .. } | Reply::Bye | Reply::Done => {}
+            Reply::Session(Ok(_)) | Reply::NotSaved { .. } | Reply::Bye => {}
         }
         if !in_background {
             self.keep_cursor_visible(size);

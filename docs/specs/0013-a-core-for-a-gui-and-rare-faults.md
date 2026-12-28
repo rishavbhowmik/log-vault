@@ -1,6 +1,6 @@
 # 0013 — A core a GUI can use, and the rare faults
 
-Status: partly built. Done: sections 3 and 4, faults 1 and 2, the tests of the option settings and two weak tests of section 7. Dropped: fault 9. The rest is still a list to decide from, and section 8 a proposal to discuss.
+Status: partly built. Done: sections 3 and 4, faults 1 and 2, the tests of the option settings and two weak tests of section 7. Dropped: fault 9. The rest is still a list to decide from, and of section 8 the split is decided but nothing is built.
 
 Contents: 1 Where this comes from · 2 Already decided · 3 Sentences still not exact · 4 Not said in the documents · 5 Code faults · 6 The rule map · 7 Tests · 8 A core a GUI can use
 
@@ -175,9 +175,12 @@ Faults 1 and 2 are fixed, 9 is dropped, the others are open. A fix that changes 
 ### Your words
 - "0014 should talk about entire GUI because, then we can also support images. normal people can use it too."
 - "but that also means in 0013 we need to make out database interface so clean that its easier to make a gui of this tui"
+- The editor, history, options, bottom bar and key handling are handled by the GUI's own frontend: "any kind of user input or things to render. it has to be re-written, obviously."
+- "our process of rendering indentation could be very different", and the indent in the GUI app "will not be raw text, in my opinion".
+- To the split below: "yes, record it."
 
 ### Goal
-A second program, the GUI of spec 0014, uses the same code as the terminal app for everything that is not drawing and input. Both then behave the same: one rule, one place, also across two apps.
+A second program, the GUI of spec 0014, shares the rules and the data with the terminal app: what changes the blocks, and what reads and writes the database. Input and drawing are written for each app. The toolkit of the GUI is not final, so nothing here depends on one.
 
 ### What is there now
 | Part | Where | Tied to the terminal? |
@@ -191,25 +194,46 @@ A second program, the GUI of spec 0014, uses the same code as the terminal app f
 | Settings | `log-vault`, `config.rs` | A little: the colours are the terminal's type |
 | Search screen, options screen, the bar, drawing | `search.rs`, `options.rs`, `bar.rs`, `ui.rs` | Yes |
 
-So the database side is clean already. What a GUI can't reuse today is the editor, and that is where most rules of behaviour live.
+No SQL is in the terminal app: every query is in `lv-store`. The search screen is tied to the terminal only in its input and its rows.
 
-### Proposal, in three steps
-Each step leaves the terminal app working and all tests passing. No behaviour changes.
+### Decided: who does what
+| Job | Where |
+|---|---|
+| Input: keys, clicks, touch, the cursor, selecting | Each app |
+| Drawing: indentation, wrapping, scrolling, the bar, the options and search screens | Each app |
+| Undo history, and the editor's state | Each app |
+| **Changing the tree of blocks:** indent, outdent, join, a new block below, a typed `- `, paste | Shared, Rust |
+| Text rules: blocks, links, tasks, names | Shared, Rust (`lv-core`) |
+| Opening, saving, renaming, searching, importing | Shared, Rust |
 
-1. **A new crate `lv-app`, without `ratatui`.** Move into it the worker (`backend.rs`: `Effect`, `Reply`, `Session`), `outline.rs`, `history.rs`, `links.rs`, `suggest.rs`, and the parts of search and settings that are not drawing. The terminal app calls it. This is moving files, and it makes the compiler prove that these parts need no terminal.
-   - **New crate to name:** `lv-app` is ours. It adds no outside dependency.
-2. **Actions in place of keys.** Today the editor asks "which key was pressed?". Split it in two:
-   - the terminal app turns a key or a click into an **action**: `NewBlock`, `Indent`, `Undo`, `MoveCursor(Down)`, `OpenLink`, `Rename`, `OpenPage(name)`…
-   - the editor in `lv-app` takes actions and gives back effects, as it does now.
-   A GUI turns its own keys, clicks and menus into the same actions. The key map stays in the terminal app; the GUI has its own.
-3. **Screen sizes out of the editor.** Today the editor knows rows and columns (where a line wraps, how many rows a page key moves, what a click at x, y hits). A GUI counts in pixels. The editor should ask the front end for "the row above on screen" and "what is at this point", or work in whole lines and let the front end do the rest.
-   - This is the hardest step. It should be designed only when spec 0014 says which kind of GUI it is.
+- **Indentation is a number, not text.** A block in memory has an id, a `depth` (0, 1, 2…) and its text. The database stores its parent and its position, not the depth. Each app draws a depth its own way. Spaces count only in pasted or imported text, which is read once into depths.
+- **Why the tree changes are shared:** they decide which block keeps its id and where children go, and block references depend on the ids. Written twice, the same paste could give different blocks in the two apps.
+- **How the GUI uses them:** it keeps the list of blocks and draws it. For a change of the tree it gives the list to Rust and gets the changed list back. Typing inside a block needs no call until it is saved, apart from suggestions.
+
+### To build: a new crate `lv-app`, without `ratatui`
+It is ours, and adds no outside dependency. It mostly moves code. The terminal app calls it, no behaviour changes, and all tests keep passing. The compiler then proves that these parts need no terminal.
+
+| File in `log-vault` | Moves | Stays in the terminal app |
+|---|---|---|
+| `backend.rs` | The worker: open, save, rename, search, import | Writing `config.toml`: it holds the terminal's keys and colours |
+| `outline.rs` | `Row`, `rows_from_blocks`, `blocks_from_rows`, `same_blocks`, `subtree_end`, `open_below`, `join_up`, `indent`, `outdent`, `marker`, `paste` | Screen columns and lines: `char_width`, `width`, `screen_lines`, `line_of`, `position_at` |
+| `search.rs` | `Found`, `journal_matches`, `date_in_words`, `find_all` | Keys, the chosen item, rows, `cut` |
+| `links.rs`, `suggest.rs` | What has nothing to do with screen columns | The rest |
+| `history.rs` | Nothing | All of it |
+
+### Dropped
+The earlier steps 2 (actions in place of keys) and 3 (screen sizes out of the editor). They were for sharing the editor, and each app has its own now.
+
+**The price:** what `editor.rs` decides beyond the tree, such as when a page is saved, is written again for the GUI. If a rule there turns out to be needed by both, it moves to the shared part.
+
+### To watch
+- **Positions in text** are bytes in Rust. A GUI may count in other units, so they must be converted where the two meet, or the cursor lands wrong after `é` or an emoji.
+- **Speed:** a change of the tree copies the page's blocks to Rust and back. Not measured. Measure it on a very long page.
 
 ### What it means for the faults above
-- The copies in section 6, and fault 13 (a typed `- ` decided in the editor again), are the kind of thing a second front end would copy a third time. They should be merged into their owners before step 2.
-- Faults 3 and 4 of section 5 (errors while a page opens, the quit path) are in the code that step 2 moves. Fixing them first is cheaper than fixing them twice.
+- The copies in section 6, and fault 13 (a typed `- ` decided in the editor again), are what a second app would copy a third time. Merge them into their owners before the GUI starts.
+- Faults 3 and 4 of section 5 (errors while a page opens, the quit path) no longer depend on this work.
 
 ### Questions
-1. **Is step 1 alone worth doing now,** before the GUI is decided? I recommend yes: it is small, changes no behaviour, and shows what is really shared.
-2. **Steps 2 and 3:** do them before the GUI starts, or together with its first screen? I recommend together: an interface designed without its second user is usually wrong.
-3. **The rule map** would get a row for the boundary: "nothing in `lv-app` knows the terminal". The compiler keeps it, since the crate has no `ratatui`.
+1. **Build `lv-app` now,** before the GUI is final? I recommend yes: it is small, and it helps with any toolkit.
+2. **The rule map** would get a row for the boundary: "nothing in `lv-app` knows the terminal". The compiler keeps it, since the crate has no `ratatui`.

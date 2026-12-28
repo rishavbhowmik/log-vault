@@ -3,7 +3,7 @@
 //! Three threads, connected by channels (the UI thread never waits on I/O):
 //! - main: owns the state, handles events, draws
 //! - input: reads keys and mouse from the terminal
-//! - worker: runs database work, one effect at a time, in order
+//! - worker: does database and other slow work, one thing at a time, in order
 
 use std::ffi::OsString;
 use std::io::stdout;
@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, eyre};
 use log_vault::app::{App, Event};
-use log_vault::backend::{Backend, Effect, read_export};
+use log_vault::backend::{Backend, read_export};
 use log_vault::config::{Config, KeyBind};
+use log_vault::desktop::{self, Work};
 use log_vault::ui;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -88,7 +89,7 @@ fn main() -> Result<()> {
     }));
 
     let (events_tx, events) = mpsc::channel::<Event>();
-    let (effects, effects_rx) = mpsc::channel::<Effect>();
+    let (effects, effects_rx) = mpsc::channel::<Work>();
     let worker = start_worker(today, events_tx.clone(), effects_rx);
 
     // Whatever fails, the terminal is given back below.
@@ -161,18 +162,15 @@ fn arguments(
     Some((import, database))
 }
 
-/// The thread that does the database work, one effect at a time, until the
-/// sender of the effects is gone.
-fn start_worker(
-    today: String,
-    replies: Sender<Event>,
-    effects: Receiver<Effect>,
-) -> JoinHandle<()> {
+/// The thread that does the work, one thing at a time, until the sender of
+/// the work is gone.
+fn start_worker(today: String, replies: Sender<Event>, effects: Receiver<Work>) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut backend = Backend::new(today);
-        backend.config_path = Config::path();
-        for effect in effects {
-            if replies.send(Event::Reply(backend.handle(effect))).is_err() {
+        let config_path = Config::path();
+        for work in effects {
+            let done = desktop::run(work, &mut backend, config_path.as_deref());
+            if replies.send(done).is_err() {
                 break;
             }
         }
@@ -184,7 +182,7 @@ fn run(
     mut app: App,
     events_tx: Sender<Event>,
     events: &Receiver<Event>,
-    effects: &Sender<Effect>,
+    effects: &Sender<Work>,
     worker: &JoinHandle<()>,
 ) -> Result<()> {
     thread::spawn(move || {

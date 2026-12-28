@@ -2,9 +2,7 @@
 //! sends an [`Effect`], and gets exactly one [`Reply`] back, in order.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
 
 use lv_core::{Block, STATES, Uuid, block_refs, is_journal_name, moved, name_key};
 use lv_store::{
@@ -12,7 +10,6 @@ use lv_store::{
 };
 use zeroize::Zeroizing;
 
-use crate::config::{Change, Config};
 use crate::links::{PREVIEW_ROWS, Targets};
 use crate::search::{Found, journal_matches};
 use crate::suggest::{MAX_OFFERS, Offers};
@@ -102,16 +99,6 @@ pub enum Effect {
         query: String,
         inside: Uuid,
     },
-    /// Open a web address in the browser.
-    OpenWeb {
-        address: String,
-    },
-    /// Copy a web address to the system's clipboard.
-    CopyWeb {
-        address: String,
-    },
-    /// Write one changed setting into the config file.
-    SetConfig(Change),
     Quit {
         leave: Option<String>,
     },
@@ -135,9 +122,6 @@ impl Effect {
             Self::OpenBlock { .. } => "Opening block…",
             // Too quick and too frequent to announce.
             Self::View { .. }
-            | Self::SetConfig(_)
-            | Self::OpenWeb { .. }
-            | Self::CopyWeb { .. }
             | Self::Search { .. }
             | Self::Suggest { .. }
             | Self::SuggestBlocks { .. } => "",
@@ -245,11 +229,6 @@ pub enum Reply {
     Graphs(Vec<GraphInfo>),
     /// Answer to [`Effect::StepPage`] when there is no page to step to.
     Stay,
-    /// Done, with nothing to show.
-    Done,
-    /// Something to say. Nothing was opened or refused, so a page that is
-    /// being opened is still on its way.
-    Note(String),
     /// A rename would land on pages that exist. `question` says which.
     /// `alone` is set when the only one is the page `new` itself.
     NeedsMerge {
@@ -286,8 +265,6 @@ pub struct Backend {
     next_key: u64,
     view: View,
     pages_top: usize,
-    /// The config file the options screen writes to.
-    pub config_path: Option<PathBuf>,
 }
 
 impl Backend {
@@ -304,7 +281,6 @@ impl Backend {
             next_key: 0,
             view: View::default(),
             pages_top: 0,
-            config_path: None,
         }
     }
 
@@ -429,22 +405,6 @@ impl Backend {
             Effect::SuggestBlocks { id, query, inside } => {
                 let offers = Offers::Blocks(self.find_blocks(&query, inside)?);
                 Ok(Reply::Suggested { id, offers })
-            }
-            Effect::OpenWeb { address } => Ok(match open_web(&address) {
-                Ok(()) => Reply::Done,
-                Err(problem) => Reply::Note(format!("Can't open the browser: {problem}")),
-            }),
-            Effect::CopyWeb { address } => Ok(Reply::Note(match copy_web(&address) {
-                Ok(()) => "Copied the address".to_string(),
-                Err(problem) => format!("Can't copy the address: {problem}"),
-            })),
-            Effect::SetConfig(change) => {
-                let written = match &self.config_path {
-                    Some(path) => Config::write(path, &change),
-                    None => Err("Can't find where config.toml goes".into()),
-                };
-                let updated = |()| "config.toml updated".to_string();
-                Ok(Reply::Note(written.map_or_else(|problem| problem, updated)))
             }
             Effect::Quit { leave } => {
                 if let (Some(leave), Some(db)) = (leave, self.db.as_mut()) {
@@ -816,69 +776,6 @@ impl Backend {
             renamed: None,
         })
     }
-}
-
-/// Opens a web address in the browser, with the system's own command. Only
-/// the address leaves the app. It is passed as it is, not through a shell.
-fn open_web(address: &str) -> std::io::Result<()> {
-    let command = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let mut running = Command::new(command)
-        .arg(address)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // It may run for as long as the browser does.
-    std::thread::spawn(move || running.wait());
-    Ok(())
-}
-
-/// Copies a web address to the system's clipboard, with the system's own
-/// command. The address goes in through its input, so that it is not in the
-/// list of running programs.
-fn copy_web(address: &str) -> Result<(), String> {
-    // On Linux it depends on the desktop which of the two works.
-    let commands: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("pbcopy", &[])]
-    } else {
-        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
-    };
-    let mut problem = String::new();
-    for (command, arguments) in commands {
-        match give(command, arguments, address) {
-            Ok(status) if status.success() => return Ok(()),
-            Ok(status) => problem = format!("{command} failed ({status})"),
-            // Says more than a command that isn't there, if one was.
-            Err(_) if !problem.is_empty() => {}
-            Err(error) => problem = format!("{command}: {error}"),
-        }
-    }
-    Err(problem)
-}
-
-/// Runs a command with `text` as its input, and waits for it.
-fn give(command: &str, arguments: &[&str], text: &str) -> std::io::Result<ExitStatus> {
-    let mut running = Command::new(command)
-        .args(arguments)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // Dropped after writing: that ends the input.
-    let written = running
-        .stdin
-        .take()
-        .map_or(Ok(()), |mut input| input.write_all(text.as_bytes()));
-    let status = running.wait()?;
-    // A command that ended without reading says why with its status.
-    if status.success() {
-        written?;
-    }
-    Ok(status)
 }
 
 /// The text of an export file, or why it can't be read, in words for the user.

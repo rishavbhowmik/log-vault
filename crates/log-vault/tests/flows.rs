@@ -10,6 +10,7 @@ use log_vault::app::{App, Event, Screen};
 use log_vault::backend::{Backend, Effect, Reply};
 use log_vault::bar::{SLOW_TICKS, notice};
 use log_vault::config::Config;
+use log_vault::desktop::{self, Work};
 use log_vault::editor::{Column, Editor, Mode, Popup, SAVE_AFTER_TICKS};
 use log_vault::history::Place;
 use log_vault::suggest::Offers;
@@ -46,8 +47,7 @@ impl Harness {
     fn importing(path: PathBuf, import: Option<String>) -> Self {
         let (text, exists) = (path.to_string_lossy().into_owned(), path.exists());
         let app = App::new(Config::default(), None, TODAY.into(), text, exists, import);
-        let mut backend = Backend::new(TODAY.into());
-        backend.config_path = Some(path.with_extension("toml"));
+        let backend = Backend::new(TODAY.into());
         Self {
             app,
             backend,
@@ -93,21 +93,27 @@ impl Harness {
     fn send(&mut self, event: Event) {
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
-            for effect in self.app.update(event) {
-                let reply = match effect {
-                    Effect::OpenWeb { address } => {
+            for work in self.app.update(event) {
+                let done = match work {
+                    Work::OpenWeb { address } => {
                         self.web.push(address);
-                        Reply::Done
+                        Event::Did(None)
                     }
-                    Effect::CopyWeb { address } => {
+                    Work::CopyWeb { address } => {
                         self.copied.push(address);
-                        Reply::Done
+                        Event::Did(None)
                     }
-                    effect => self.backend.handle(effect),
+                    work => self.run(work),
                 };
-                queue.push_back(Event::Reply(reply));
+                queue.push_back(done);
             }
         }
+    }
+
+    /// Does the work as the worker thread would.
+    fn run(&mut self, work: Work) -> Event {
+        let config = self.config_file();
+        desktop::run(work, &mut self.backend, Some(&config))
     }
 
     fn key(&mut self, code: KeyCode) {
@@ -2857,16 +2863,16 @@ proptest! {
 }
 
 /// Runs the effects as the worker would, and gives the answers to the app.
-fn work(h: &mut Harness, effects: Vec<Effect>) {
+fn work(h: &mut Harness, effects: Vec<Work>) {
     for effect in effects {
-        let reply = h.backend.handle(effect);
-        let more = h.app.update(Event::Reply(reply));
+        let done = h.run(effect);
+        let more = h.app.update(done);
         work(h, more);
     }
 }
 
 /// Keys pressed before the worker has answered, one after the other.
-fn press(h: &mut Harness, keys: &[KeyEvent]) -> Vec<Effect> {
+fn press(h: &mut Harness, keys: &[KeyEvent]) -> Vec<Work> {
     let press = |key: &KeyEvent| h.app.update(Event::Key(*key));
     keys.iter().flat_map(press).collect()
 }
