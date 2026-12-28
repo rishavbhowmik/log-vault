@@ -39,7 +39,7 @@ A different file: `log-vault <path>`. Its folder must exist.
 Only exports from Logseq file graphs work for now. What exactly is converted: `docs/concepts.md`, *Import: bringing a Logseq graph in*.
 
 ## Editor
-Left: journals, one row per day, from today back; days with nothing written are dim. Middle: the open page. Right: how many tasks are in each state (when task tracking is on and the window is tall enough), then all other pages, A→Z, each name after a `#`. Bottom: the mode, the graph, what you can do next, and how to search.
+Left: journals, one row per day, from today back; days with no text and no link to them are dim. Middle: the open page. Right: how many tasks are in each state (when task tracking is on and the window is tall enough), then all other pages, A→Z, each name after a `#`. Bottom: the mode, the graph, what you can do next, and how to search.
 
 ```
  NAV │ Yoga │ ↑↓ choose a day · Enter edit     │ f search │ h shortcuts
@@ -48,7 +48,7 @@ Left: journals, one row per day, from today back; days with nothing written are 
 - **`^` in the bar is the Ctrl key:** `^Q` is `Ctrl-Q`.
 - **`Esc then f search`** is shown where `f` alone doesn't search: in EDIT and in the graphs list.
 - **In a narrow window** the bar drops the next steps first, then the search. `…` in the open bar means some shortcuts are left out.
-- **Messages are in a box above the bar,** for 6 seconds. If something takes longer than a moment, the box shows a spinner and what it is doing. If you type where the box would be, it is at the top of the screen.
+- **Messages are in a box above the bar,** for 6 seconds. If something takes longer than a moment, the box shows a spinner and what it is doing. If you type where the box would be, it is at the top of the screen, unless it would cover that row there too.
 
 `Esc` switches between writing (EDIT) and moving around (NAV). In NAV, `Enter` also goes to EDIT, except on a row of the hierarchy list (see *Hierarchy*). In NAV the arrow keys take you anywhere.
 
@@ -82,6 +82,7 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 - Typing `[[Name]]` or `#Name` creates the page *Name* and links the block to it. A name with spaces as a tag: `#[[Rust book]]`.
 - Typing `- ` at the start of a later line of a block makes that line and the lines after it a new block below.
 - Pasting from your terminal puts the lines into the block you are in. From the first pasted line that starts with `- `, the rest becomes blocks.
+- Pasting or typing over selected text is two undo steps: the new text, then the removed text.
 - Empty blocks at the end of a page are not kept.
 - A journal opens with the cursor in a new block at its end. A page visited since the app started opens where you left it, if it and its linked references are unchanged since then.
 - Undo is kept per page until you quit, also when you leave the page and come back. If the page was changed from somewhere else in between, its undo steps are dropped; undo with no steps left then says so, once.
@@ -117,7 +118,7 @@ Type `[[` or `#` and a small list of page names opens, under the cursor, or abov
 ### Links to pages and blocks
 `[[Name]]` and `#Name` link to a page. `((id))` links to one block, on any page of the graph. A web address, `https://…`, is a link too.
 
-- **To link to a block,** type `((`. A list opens with up to 6 blocks, each with its page: blocks that are linked to, or were edited in the last 30 days. Type words of the block to narrow it. Once a word has 3 letters, all blocks are searched. The keys are those of *Suggestions while typing a link*.
+- **To link to a block,** type `((`. A list opens with up to 6 blocks, each with its page: blocks that are linked to, or were edited in the last 30 days. Type words of the block to narrow it. Once a word has 3 characters, all blocks are searched. The keys are those of *Suggestions while typing a link*. When only the hint row is shown, `Enter` starts a new block.
 - **Or copy it:** in EDIT, `Ctrl-C` in that block with nothing selected, then `Ctrl-Y` where you want the link.
 - It is shown as the first line of that block, underlined, in the space `((id))` takes. While you write in the block you see `((id))`; `Esc` turns it back into text.
 - If that block is deleted, `((id))` is shown dim.
@@ -187,6 +188,8 @@ The screen has three columns: journals, the page, pages. `Esc` starts you in the
 | `h` | show / hide the shortcuts in the bottom bar |
 | `Ctrl-F` | full screen on / off |
 
+`o`, `u`, `g` and `r` do the same with Ctrl or Alt held: in NAV, `Ctrl-O` opens the options.
+
 **Writing on a past day:** `Esc`, `←`, `↓` until you reach the day, `Enter`, write. A day you leave empty is not kept.
 
 The lists load only the rows you can see. The arrows still reach every page, and every day up to today. A later day opens by a link, or by search once it has text.
@@ -204,9 +207,9 @@ The lists load only the rows you can see. The arrows still reach every page, and
 | `Esc` | close |
 
 - **Pages:** names that contain every word you typed, in any order: `amazon` and `amazon orders` both find *Orders from amazon*. The name itself comes first, then names that start with what you typed.
-- **Journals** are found by their date, as written or in words: `2026-11-03`, `2026-11`, `nov 3`, `3 nov`, `november`, `tue`. Only journals with text.
-- **Text:** blocks that contain every word you typed, in any order. Words of 3 or more letters match in any case. Parts of words count: `ffee` finds `coffee`. Blocks with the words side by side come first.
-- Text search needs a word of 3 or more letters. With fewer, only page names are searched.
+- **Journals** are found by their date, as written or in words: `2026-11-03`, `2026-11`, `nov 3`, `3 nov`, `november`, `tue`. Only journals with at least one block. Pages fill the list first: with 3 or more matching pages, journals come after `↓ more pages`.
+- **Text:** blocks that contain every word you typed, in any order. Words of 3 or more characters match in any case. Parts of words count: `ffee` finds `coffee`. Blocks that hold the query word for word as you typed it come first.
+- Text search needs a word of 3 or more characters. With fewer, only page names are searched.
 - Up to 3 rows of each block are shown, around the first match. What matches is highlighted.
 - Typos are not matched: `Alcie` does not find `Alice`.
 
@@ -284,7 +287,7 @@ error  = "red"
 ```
 - Text that is not wrapped is cut with `…`. The block you are typing in scrolls sideways instead.
 - Every action in `[keys]` needs its own key. With Ctrl, letters that do something else (like `q`, `f`, `k`) can't be used.
-- A mistake in the file, or a file that can't be read: all settings are the defaults and a one-line warning is shown, under the import's message if you just imported. The options screen writes to such a file only if the change corrects the mistake: a new value in place of the wrong one. Any other change applies until you quit, and the file has to be fixed first.
+- A mistake in the file, or a file that can't be read: all settings are the defaults and a one-line warning is shown, under the import's message if you just imported. The options screen writes to such a file only if the change corrects the mistake: a new value in place of the wrong one. Any other change applies until you quit, and the file has to be fixed first. When a change corrects the mistake, the file's other settings apply from the next start.
 
 ### Cmd+Z on a Mac
 `Cmd+Z` undoes and `Cmd+Shift+Z` redoes, on top of the keys set in `[keys]`, unless `[keys]` gives that key to another action. Nothing to set up in log-vault.
@@ -332,8 +335,10 @@ Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, n
 | `Task tracking is off` | You pressed the task key while *Task tracking* is off. Turn it on in the options (`o` in NAV). |
 | `A task state can't be renamed` | *LATER*, *TODO*, *DOING* and *DONE* keep their names. |
 | `That folder doesn't exist` | Only with `log-vault <path>`: create the folder first. |
-| `Couldn't save: …` | A save failed, e.g. because the disk is full. Your text is still on the screen, and the app stays on this page until it is saved. It tries again each time you pause after typing or try to leave. |
+| `Couldn't save: …` | A save failed, e.g. because the disk is full. Your text is still on the screen, and the app stays on this page until it is saved. It tries again each time you pause after typing or try to leave; a linked reference you emptied, only when you leave. |
 | `Couldn't save: … Ctrl-Q again quits without saving` | Saving failed while quitting. Press `Ctrl-Q` again to quit and lose the unsaved text, or any other key to stay. |
+| `Database error: …`, `File error: …` | Reading or writing the database or a file failed. The rest of the line is the system's own reason. |
+| `That no longer exists` | The page, block or graph was removed in the meantime. |
 | `Import failed: …` | The import file was read, but its pages could not be stored. None are kept. |
 | `Can't read <file>: …` | The import file is missing, can't be opened, or is not a text file. On macOS, terminal apps may be blocked from Downloads, Desktop and Documents: move the file, or allow your terminal in System Settings → Privacy & Security → Files and Folders. |
 | `Not EDN: line 3, column 7: …` | The import file is damaged or isn't an EDN file. |

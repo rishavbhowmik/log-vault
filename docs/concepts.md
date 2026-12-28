@@ -112,7 +112,7 @@ log-vault has its own small text editor. A ready-made one (`tui-textarea`) was u
 | A line that is not wrapped | scrolls sideways with the cursor | from its start, cut with `…` |
 | Selected text | marked | not marked |
 
-A page keeps its cursor in NAV mode, so `Enter` goes on where you were, with the same selection. In NAV the cursor's block is drawn like any other, but its box has the highlighted border while you are on the page column, and the page scrolls to keep its row in view.
+A page keeps its cursor in NAV mode, so `Enter` goes on where you were, with the same selection. In NAV the cursor's block is drawn like any other, but its box has the highlighted border while you are on the page column, and the page scrolls to keep its row in view. With a row of the hierarchy list selected, it keeps that row in view.
 
 If the two wrap settings differ, a block can take more or fewer rows when it starts or stops being edited, and the rows below it move.
 
@@ -211,13 +211,13 @@ Block after:    - top x
 | Key | Rule |
 |---|---|
 | `Backspace` / `Delete` | One character before / after the cursor; at a block's edge, a join (above). |
-| `Ctrl-K` | From the cursor to the end of the line. At the end of a line, the line break, so the next line joins this one. At the end of a block, nothing. |
+| `Ctrl-K` | From the cursor to the end of the line. At the end of a line, the line break, so the next line joins this one. At the end of a block, nothing. Selected text makes no difference: it is not deleted, and the cursor counts. |
 
 ### Undo and redo, step by step
 (Why it is built this way: *Undo and redo*, below.)
 - **A run of edits is one step:** several characters typed in a row, or several presses of `Backspace`.
 - **A run ends** when you pause for about 0.8 seconds, move the cursor (keys or mouse), move into another box, change from typing to deleting or back, or leave the page.
-- **Changes to the blocks are one step each:** `Enter`, `Tab`, `Shift+Tab`, a join. With no text selected, so are a typed `- `, a paste and a line break.
+- **Changes to the blocks are one step each:** `Enter`, `Tab`, `Shift+Tab`, a join. With no text selected, so are a typed `- `, a paste and a line break. With text selected, removing it is a step of its own.
 - **A step holds** only the blocks that changed, as they were and as they became, and the cursor before and after. Unchanged blocks before and after the change are not copied.
 - **Undo** puts the old blocks back and the cursor where it was before the edit. **Redo** puts the new blocks back and the cursor where it was after.
 - **A new edit after an undo** clears what could be redone.
@@ -235,14 +235,14 @@ Block after:    - top x
 ## References: how pages come to exist
 
 - Writing `[[Alice]]` in a block and saving creates the page *Alice* if it doesn't exist.
-- **A link opens at `[[` and closes at the first `]]`.** The name is what is between them, without the white space at its ends: `[[ abc]]` links to *abc*. Writing and saving leave that space in the text.
+- **A link opens at `[[` and closes at the first `]]`.** The name is what is between them, without the white space at its ends: `[[ abc]]` links to *abc*. Writing and saving leave that space in the text; the task key writes a state's link again without it.
 - **A page name** in a link, a tag, a rename or an import: not empty, no white space at its ends, no line break, no `[[` or `]]`, not starting with `[` and not ending with `]`. Length is not limited.
   - A single `[` or `]` inside is fine: `[[a]b]]`, `[[todo [x] list]]`. So is a dot at the end: `[[v1.]]`.
   - Why not at the ends: `[see [[Rust]]]` must link to *Rust*, not to *Rust]*. So every allowed name reads back as itself from `[[name]]`.
   - `[[[Go]]` links to *Go*: of a run of `[`, the last two open the link.
 - **What is not a link is plain text:** `[[]]`, `[[ ]]`, `[[x` with no `]]` after it, `[[ [abc]]`.
 - **One kind of link has no `[[ ]]` or `#`:** a task state as the first word of a block, `TODO buy milk` (see *Tasks*).
-- **Code is not read:** `[[ ]]` inside `` `inline code` `` or a ```` ``` ```` fenced code block is not a reference. A single `` ` `` with no second one on the line is not code.
+- **Code is not read:** `[[ ]]` inside `` `inline code` `` or a ```` ``` ```` fenced code block is not a reference. After a ```` ``` ```` line that is never closed, the rest of the block is code. A single `` ` `` with no second one on the line is not code.
 - `[[2026-12-01]]` references that day's journal and creates it if needed, also for a future date.
 
 ### Names ignore case
@@ -287,7 +287,7 @@ A page link (`[[x]]`, `#x`, or a task word such as `TODO`) opens its page.
 - **On screen** it stays as written.
 - **It is not in the reference index.** It doesn't point at anything in the graph.
 - **In the box of links** `Enter` opens the browser, and `c` only copies the address. Opening a page already tells the site your network address, your browser, and the time. With the copy you decide where to open it, or whether at all.
-- **Opened:** the browser gets the address, and may keep it in its history. Nothing else is sent, and nothing before you choose it in the box.
+- **Opened:** the browser gets the address, and may keep it in its history. Nothing else is sent, and nothing before you choose it in the box. The system's command gets the address as an argument, so it is in the list of running programs for a moment.
 - **Copied:** the address is on the system clipboard. The system's own command puts it there: `pbcopy` on a Mac, `wl-copy` or else `xclip` on Linux. It gets the address as its input, not as an argument, so the address is not in the list of running programs.
 - **`c` does nothing on a page or a block:** nothing else of the journal goes to that clipboard.
 
@@ -589,7 +589,7 @@ log-vault keeps **everything in one SQLCipher file**, and SQLCipher encrypts all
 - **The password is never stored.** A wrong password fails to decrypt the file; the app can't tell it apart from a file that isn't a log-vault database, and says so.
 - **Permissions:** the file is created readable only by you (`0600`). When the app makes the default folder, it makes it openable only by you (`0700`). A folder you name yourself (`log-vault <path>`) is left as it is.
 - **Temporary data** of SQLite is kept in memory, not in temp files. The short-lived rollback file SQLite writes next to the database during a write is encrypted too.
-- **Our copies of the password are wiped from memory after use.** Password fields are our own small input, not the text editor, which keeps undo copies.
+- **Our copies of the password are wiped from memory after use.** Password fields are our own small input, not the text editor, which keeps undo copies. The database library also gets the password, in the text of a command. The app can't wipe that text.
 - **The only other file the app writes is `config.toml`,** which holds settings only (see *Settings*). Even "which graph did I use last" is stored inside the database.
 
 ### The tables
@@ -697,6 +697,7 @@ file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name +
 | `WAITING`, `CANCELED`, `SCHEDULED:` | The same text | log-vault doesn't understand these yet. |
 | Empty blocks without children | Dropped | Logseq leaves many behind. |
 | Page name that is not allowed here (`[[`, `]]`, `[` first, `]` last), also inside a property value | Its `[` `]` become `(` `)`; a line break becomes a space | A name that is allowed, such as `a]b`, is kept as written. |
+| A page with no name entry at all | Left out; the message then ends `, 2 pages skipped (no name)` | There is no name to keep it under. |
 | A page with an empty name | `Untitled`, `Untitled (2)`, … | Skipping names the export already uses. |
 | A page referenced but never written | Exists while something references it | The normal page rule. |
 

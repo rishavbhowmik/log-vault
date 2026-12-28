@@ -1,6 +1,6 @@
 # 0013 — A core a GUI can use, and the rare faults
 
-Status: nothing here is decided or built. Section 8 is a proposal to discuss; sections 2 to 7 are a list to decide from.
+Status: partly built. Done: sections 3 and 4, faults 1 and 2, the tests of the option settings and two weak tests of section 7. Dropped: fault 9. The rest is still a list to decide from, and section 8 a proposal to discuss.
 
 Contents: 1 Where this comes from · 2 Already decided · 3 Sentences still not exact · 4 Not said in the documents · 5 Code faults · 6 The rule map · 7 Tests · 8 A core a GUI can use
 
@@ -22,12 +22,12 @@ Contents: 1 Where this comes from · 2 Already decided · 3 Sentences still not 
 | Pasting or typing over selected text is two undo steps (`editor.rs:1531`) | "if yes & chaging this needs more code, then no need" |
 | A window about 20 columns wide | "20column experience is not concern for us" |
 
-Neither of the first two is said in the documents yet (see section 3).
+The documents say the first two now.
 
 ---
 
 ## 3. Sentences still not exact
-Found after the documents were corrected. All small. **Rec.: correct them all in one change; no code is touched.**
+**Done: all 13 are corrected.** Found after the documents were corrected the first time. In entry 3 only the documents changed: the program's own hint still says "letters".
 
 | # | Where | It says | The code |
 |---|---|---|---|
@@ -48,7 +48,7 @@ Found after the documents were corrected. All small. **Rec.: correct them all in
 ---
 
 ## 4. Not said in the documents
-What a user or a contributor could be surprised by. **Rec.: add 1 to 6, one sentence each.**
+What a user or a contributor could be surprised by. **Done: all 8 are in the documents.**
 
 | # | What | Evidence | Where it belongs |
 |---|---|---|---|
@@ -64,20 +64,20 @@ What a user or a contributor could be surprised by. **Rec.: add 1 to 6, one sent
 ---
 
 ## 5. Code faults
-None is fixed. "Changes what you see" means a fix needs your yes.
+Faults 1 and 2 are fixed, 9 is dropped, the others are open. A fix that changes what you see needs your yes.
 
 ### Worth a look
 | # | Fault | Evidence | Rec. |
 |---|---|---|---|
-| 1 | **Indented lines nest wrongly when pasted.** The first block is always depth 0, so pasting `    - a` and `    - b` makes `b` a child of `a`. A user meets it when copying part of an indented list | `lv-core block.rs:27` | Fix: take the first block's indentation as the base |
-| 2 | **`a[[DONE]] b` and `a[[DONE]]b` become `ab`** when the task key takes DONE off. The comment and the concepts say two words never join | `lv-core task.rs:74` | Fix: keep one space |
+| 1 | **Indented lines nest wrongly when pasted.** The first block is always depth 0, so pasting `    - a` and `    - b` makes `b` a child of `a`. A user meets it when copying part of an indented list | `lv-core block.rs:27` | **Fixed** that way |
+| 2 | **`a[[DONE]] b` and `a[[DONE]]b` become `ab`** when the task key takes DONE off. The comment and the concepts say two words never join | `lv-core task.rs:74` | **Fixed** for `a[[DONE]] b`, which gives `a b`. `a[[DONE]]b` still gives `ab`: the concepts say so, and there was never a space between the two |
 | 3 | **An error while a page opens ends the wait.** Any error reply (a failed search or list read) makes the editor think the page didn't open: waiting keys are dropped, and text typed before the page arrives can be lost. Needs a database error at that moment | `editor.rs:2348`, `app.rs:229` | Fix: only the reply to the page open ends the wait |
 | 4 | **Quitting when something fails.** Every error is shown as `Couldn't save: … Ctrl-Q again quits without saving`, also when it was not a save. A second error replaces that message with one that doesn't offer the way out. A linked reference whose block is gone holds the first `Ctrl-Q` back with `That no longer exists`. After a failed quit an emptied box can stay over a deleted block | `app.rs:396`, `app.rs:426` | Look at the quit path as a whole, once |
 | 5 | **The parent of `a]/b` is `a]`,** which is not an allowed name, but `u`, a click on the title or the hierarchy list open it, and text written there is saved. A debug build stops on it; a release build keeps a page no link can name | `editor.rs:1722`, `lv-store write.rs:44` | Fix: refuse to open a name that is not allowed |
-| 6 | **A rename field for a name longer than 512 bytes opens empty** | `input.rs:23` | Fix: cut the text, don't drop it |
+| 6 | **A rename field for a name longer than 512 bytes opens empty** | `input.rs:23` | Open. Not by cutting the text, as I first said: `Enter` would then rename the page to the cut name |
 | 7 | **A database made by a newer log-vault is called "older"** and you are told to create a new one. Can't happen until a later schema number exists | `lv-store lib.rs:285` | Fix the text when the number next changes |
 | 8 | **A journal format can be outvoted on import.** Names already written `YYYY-MM-DD` vote too. If a file has more of them than real journal names (`Dec 6th, 2026`), the real journals stay normal pages | `lv-import logseq.rs:118`, `dates.rs:203` | Your call; may be intended |
-| 9 | **Heat counts links from all graphs.** A block of an export imported twice has the links of both copies | `lv-store search.rs`, the heat query | Fix: filter by graph |
+| 9 | **Heat counts links from all graphs.** A block of an export imported twice has the links of both copies | `lv-store search.rs`, the heat query | **Dropped, not a fault.** The concepts say it, and the code says why: looking up the graph of each link would take most of the time |
 
 ### Text and blocks, rare input
 | # | Fault | Evidence |
@@ -123,6 +123,13 @@ None is fixed. "Changes what you see" means a fix needs your yes.
 | 36 | If the app is killed after a save emptied the open page, the empty page row stays until that page is opened and left again | `lv-store write.rs:540` |
 | 37 | On Linux with no clipboard command, the message names only `wl-copy` | `backend.rs:848` |
 
+### Found while testing the options screen
+| # | Fault | Evidence |
+|---|---|---|
+| 40 | The options screen cuts its own message: `A custom colour is changed in config.tom`. The box is two columns too narrow for it. It is shown when nothing is written. Open | `ui.rs:906` |
+
+**Your answer while we discussed it:** "when ever you are updating the config.toml Just say config.toml updated". **Done:** every change that is written shows `config.toml updated` in the message box.
+
 ### No effect on what you see
 | # | Fault | Evidence |
 |---|---|---|
@@ -154,21 +161,11 @@ None is fixed. "Changes what you see" means a fix needs your yes.
 - **Where the data goes.** The `HOME` fallback, an empty `XDG_DATA_HOME` and a `~/` path have no test. The fix for the empty variable in spec 0012 is untested.
 - **Search in other languages.** Block text is tested in English only; page names with `Ω`.
 
-**End-to-end tests of the options screen** (your words: "We need e2e test cases for option settings."). The screen has 20 settings. Eight are changed there by a test: wrap blocks, page width, border colour, task tracking, left click asks, task key, search key, and the redo key (only that a wrong key is refused). Twelve are not:
-
-| Setting | What a test should see |
-|---|---|
-| Wrap the focused block | The block being typed in goes on to the next row, or scrolls sideways |
-| Wrap titles | A long page name in the box title is wrapped, or cut with `…` |
-| Wrap the pages list | A long name in the list is wrapped, or cut with `…` |
-| Accent colour, Error colour | The colour on the screen changes at once |
-| Undo, Copy, Cut, Paste, Open link, Open block, Back key | The new key works and the old one doesn't |
-
-Also: the redo key changed to a key that is allowed; a changed setting is still there after quitting and starting again; a colour written by hand (`"#rrggbb"`) is not changed on the screen, and it says so.
+**End-to-end tests of the options screen** (your words: "We need e2e test cases for option settings."). **Done.** All 20 settings are changed there by a test now: `options_wrap_and_colours` and `options_keys` cover the twelve that were missing, an allowed redo key, a new start, and a colour written by hand.
 
 **Weaker than their comment:**
-- `lv-store search.rs`, `the_hottest_blocks_are_offered`: says "two in one block count once" and never checks the count.
-- `flows.rs`, `blocks_are_suggested_while_typing_a_reference`: says "the one made last comes first" and sorts the list before comparing.
+- `lv-store search.rs`, `the_hottest_blocks_are_offered`: said "two in one block count once" and never checked the count. **Done.**
+- `flows.rs`, `blocks_are_suggested_while_typing_a_reference`: said "the one made last comes first" and sorted the list before comparing. **Done.**
 - The closing check of the end-to-end tests looks only for blocks of 8 bytes or more, of one page.
 
 ---
