@@ -3,14 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lv_core::{
-    Block, Uuid, block_refs, is_journal_name, is_under, is_valid_name, moved, name_key, ref_spans,
-    rewrite_refs, state_index,
+    Block, Uuid, block_refs, file_refs, is_journal_name, is_under, is_valid_name, moved, name_key,
+    ref_spans, rewrite_refs, state_index,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use crate::file::import_files;
 use crate::{
-    Db, Error, GraphInfo, Id, ImportOutcome, Outcome, PageInfo, Result, StoredBlock, block_id,
-    block_page, children, graph_name, load_blocks, new_block_id, page_id, page_named, subtree_end,
+    Db, Error, GraphInfo, Id, ImportOutcome, NewFile, Outcome, PageInfo, Result, StoredBlock,
+    block_id, block_page, children, graph_name, load_blocks, new_block_id, page_id, page_named,
+    subtree_end,
 };
 
 /// A block to store.
@@ -258,8 +260,8 @@ impl Db {
         Ok(out)
     }
 
-    /// Writes `pages` (name and blocks) into a new graph called `name`. Never
-    /// touches an existing graph. All or nothing: on any error the database
+    /// Writes `pages` (name and blocks), and the `files` they point at, into a
+    /// new graph called `name`. Never touches an existing graph. All or nothing: on any error the database
     /// is as it was.
     ///
     /// Pages without blocks are not stored; references create pages as usual.
@@ -267,10 +269,12 @@ impl Db {
     /// # Errors
     /// `NameTaken` if a graph has that name. `EmptyName` for an empty graph name.
     /// `InvalidName` for a page name that is not allowed, or the same page twice.
+    /// `Io` or `NotAFile` for a file that can't be read.
     pub fn import_graph(
         &mut self,
         name: &str,
         pages: &[(String, Vec<Block>)],
+        files: &[NewFile],
     ) -> Result<ImportOutcome> {
         let tx = self.conn.transaction()?;
         let name = graph_name(&tx, name, None)?;
@@ -279,7 +283,7 @@ impl Db {
             id: tx.last_insert_rowid(),
             name: name.to_string(),
         };
-        let out = fill(&tx, graph, pages)?;
+        let out = fill(&tx, graph, pages, files)?;
         tx.commit()?;
         self.debug_check(out.graph.id, None);
         Ok(out)
@@ -291,10 +295,12 @@ impl Db {
     /// # Errors
     /// `NotFound` if there is no such graph, `NotEmpty` if it has pages.
     /// `InvalidName` for a page name that is not allowed, or the same page twice.
+    /// `Io` or `NotAFile` for a file that can't be read.
     pub fn import_into(
         &mut self,
         graph: Id,
         pages: &[(String, Vec<Block>)],
+        files: &[NewFile],
     ) -> Result<ImportOutcome> {
         let tx = self.conn.transaction()?;
         let name: Option<String> = tx
@@ -310,7 +316,7 @@ impl Db {
         )? {
             return Err(Error::NotEmpty);
         }
-        let out = fill(&tx, GraphInfo { id: graph, name }, pages)?;
+        let out = fill(&tx, GraphInfo { id: graph, name }, pages, files)?;
         tx.commit()?;
         self.debug_check(graph, None);
         Ok(out)
@@ -433,8 +439,10 @@ fn write_blocks(
                 out.updated += 1;
             }
             if before.content != content {
-                tx.prepare_cached("DELETE FROM block_link WHERE block_id = ?1")?
-                    .execute([before.id])?;
+                for index in ["block_link", "block_file"] {
+                    tx.prepare_cached(&format!("DELETE FROM {index} WHERE block_id = ?1"))?
+                        .execute([before.id])?;
+                }
                 index_block(tx, graph, before.id, content, out, lost)?;
             }
             before.id
@@ -519,13 +527,19 @@ fn index_block(
     index_block_links(tx, block, content)
 }
 
-/// Writes the index rows for the block references in one block, which has
-/// none yet. The block a reference points at may not exist, so there is
-/// nothing to look up.
+/// Writes the index rows for the block and file references in one block,
+/// which has none yet. What a reference points at may not exist, so there
+/// is nothing to look up.
 fn index_block_links(tx: &Transaction, block: Id, content: &str) -> Result<()> {
     for link in block_refs(content) {
         tx.prepare_cached("INSERT OR IGNORE INTO block_link (block_id, target) VALUES (?1, ?2)")?
             .execute(params![block, link.id.as_bytes()])?;
+    }
+    for file in file_refs(content) {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO block_file (block_id, file_uuid) VALUES (?1, ?2)",
+        )?
+        .execute(params![block, file.id.as_bytes()])?;
     }
     Ok(())
 }
@@ -559,12 +573,15 @@ fn sweep(
     Ok(())
 }
 
-/// Writes imported `pages` into the empty graph `graph`.
+/// Writes imported `pages`, and the `files` they point at, into the empty
+/// graph `graph`.
 fn fill(
     tx: &Transaction,
     graph: GraphInfo,
     pages: &[(String, Vec<Block>)],
+    files: &[NewFile],
 ) -> Result<ImportOutcome> {
+    import_files(tx, graph.id, files)?;
     let mut out = Outcome::default();
     let mut written = BTreeSet::new();
     let mut lost = BTreeSet::new();
@@ -599,5 +616,6 @@ fn fill(
         graph,
         pages,
         blocks,
+        files: files.len(),
     })
 }

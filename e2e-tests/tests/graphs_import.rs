@@ -245,6 +245,159 @@ fn import_from_logseq() {
     );
 }
 
+/// The files of the small Logseq graph used below.
+const FILES: [&str; 3] = [
+    "assets/tree-pose_1796515200000_0.png",
+    "assets/week_plan_1796515200001_0.pdf",
+    "assets/breath_1796515200002_0.csv",
+];
+
+/// The program with the small Logseq graph just imported. Its folder is
+/// deleted again.
+#[track_caller]
+fn with_files(name: &str) -> App {
+    let mut app = App::new(name);
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/lv-import/tests/graph");
+    let graph = app.dir().join("logseq");
+    std::fs::create_dir_all(graph.join("assets")).unwrap();
+    for file in ["practice.edn"].iter().chain(&FILES) {
+        std::fs::copy(from.join(file), graph.join(file)).unwrap();
+    }
+    app.start_import(Path::new("logseq/practice.edn"));
+    app.see("[ practice ");
+    for _ in 0..2 {
+        app.type_text(PASSWORD);
+        app.key("Enter");
+    }
+    app.key("Enter");
+    // One file that the export links to is not in the folder.
+    app.see("Imported 2 pages, 5 blocks, 3 files into \"practice\", 1 file not found");
+    // The folder is not encrypted: delete it when you are done.
+    std::fs::remove_dir_all(&graph).unwrap();
+    app
+}
+
+/// *Import from Logseq*: the files in `assets` beside the export come in too,
+/// and can be linked to.
+#[test]
+fn an_import_brings_files() {
+    let app = with_files("an_import_brings_files");
+    // Search finds a block by the name of its file. The text of a link is
+    // shown, or the name of the file, underlined.
+    app.key("Escape");
+    app.see(" NAV ");
+    app.key("f");
+    app.type_text("week_plan");
+    app.see("the plan: week plan and breath.csv");
+    app.key("Enter");
+    app.see("┌ 2026-12-06");
+    app.key("Escape");
+    app.see(" NAV ");
+    app.see("Tree pose today tree-pose.png calm");
+    assert!(app.cell_of("tree-pose.png").underline);
+    assert!(app.cell_of("breath.csv").underline);
+    // One that is not there stays as Logseq wrote it.
+    app.see("lost ![old.jpg](../assets/old");
+
+    // Link to a file again, with your own words.
+    app.click("# Tree pose");
+    app.see("same picture again slow breath");
+    app.click("slow breath");
+    app.see(" EDIT ");
+    app.key("End");
+    app.key("Enter");
+    app.type_text("for Monday: [my plan]((file:pla");
+    app.see("▶ week_plan.pdf");
+    app.key("Enter");
+    app.key("Escape");
+    app.see("for Monday: my plan");
+    assert!(app.cell_of("my plan").underline);
+
+    // The ids were made by the program: take them from the file.
+    let journal = app.stored("practice", "2026-12-06");
+    let id = |text: &str| {
+        let start = journal.find(&format!("[{text}](")).unwrap() + text.len() + 2;
+        journal[start..]
+            .split_inclusive("))")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let page = format!(
+        "- same picture again [slow breath]{}\n- for Monday: [my plan]{}",
+        id("tree-pose.png"),
+        id("week plan"),
+    );
+    app.wait_stored("practice", "Tree pose", &page);
+    // Nothing of a file is readable outside the database.
+    for text in ["day,minutes", "Week plan: Mountain pose"] {
+        app.nowhere_in_plain_text(text);
+    }
+    app.finish("practice", "Tree pose", &page, &["# Tree pose"]);
+}
+
+/// *Files list*: every file with its size, day and blocks; the way to its
+/// blocks; and deleting one.
+#[test]
+fn files_list() {
+    let app = with_files("files_list");
+    let journal = app.stored("practice", "2026-12-06");
+    app.key("Escape");
+    app.see(" NAV ");
+    app.key("l");
+    app.see(" Files ");
+    for text in ["tree-pose.png", "130 bytes", "in 2 blocks"] {
+        app.see(text);
+    }
+    app.see("week_plan.pdf");
+    app.see("breath.csv");
+    // The files are stored in the order the blocks name them: the last first.
+    app.key("PageDown");
+    app.see("▶ tree-pose.png");
+    app.key("PageUp");
+    app.gone("▶ tree-pose.png");
+
+    // Enter: the blocks that hold the chosen file.
+    app.key("PageDown");
+    app.key("Enter");
+    app.see(" Search ");
+    app.see("Tree pose today tree-pose.png calm");
+    app.see("same picture again slow breath");
+    app.key("Escape");
+    app.gone(" Search ");
+
+    // d asks before it deletes: n keeps the file, y deletes it.
+    app.key("l");
+    app.see(" Files ");
+    app.key("PageDown");
+    app.key("d");
+    app.see("Delete \"tree-pose.png\"?");
+    app.see("2 blocks point at it. This can't be undone.");
+    app.key("n");
+    app.gone("Delete \"tree-pose.png\"?");
+    app.see("▶ tree-pose.png");
+    app.key("d");
+    app.see("Delete \"tree-pose.png\"?");
+    app.key("y");
+    app.see("Deleted \"tree-pose.png\"");
+    app.gone("130 bytes");
+    app.see("week_plan.pdf");
+    app.key("Escape");
+    app.gone(" Files ");
+
+    // The text of the blocks stays, with a link that is dim now.
+    app.click("# Tree pose");
+    app.see("same picture again slow breath");
+    app.see(" NAV ");
+    assert!(!app.cell_of("slow breath").underline);
+    app.key("l");
+    app.see("week_plan.pdf");
+    app.gone("130 bytes");
+    app.key("Escape");
+    app.gone(" Files ");
+    app.finish("practice", "2026-12-06", &journal, &["# Tree pose"]);
+}
+
 /// *Import from Logseq*: what you are told when the pages can't be stored,
 /// and when the config file has a mistake too.
 #[test]

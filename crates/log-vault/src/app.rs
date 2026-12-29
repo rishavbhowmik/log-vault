@@ -353,7 +353,7 @@ impl App {
             }
             let moving = matches!(editor.mode, Mode::Nav(_))
                 && editor.popup.is_none()
-                && editor.search.is_none();
+                && !editor.is_covered();
             if moving && key.code == KeyCode::Char('o') {
                 self.options = Some(Options::default());
                 return;

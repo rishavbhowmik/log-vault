@@ -30,10 +30,11 @@ A different file: `log-vault <path>`. Its folder must exist.
 - **A database exists:** the form asks for the password and the graph name. The import always goes into a **new graph**; your other graphs are not touched. A name another graph has is refused (`That name is already used`): type another one and the password again.
 - Logseq journals (`Dec 6th, 2026`) become log-vault journals (`2026-12-06`), and references to them follow.
 - Logseq tasks stay tasks: `TODO buy milk` comes in as it is. `NOW` as the first word of a block becomes `DOING`.
+- **Images and other files** come in too, if the `.edn` file is in the folder of your Logseq graph, beside the folder `assets`. Put it there before step 2. A block then shows the text of the link, or the name of the file, underlined. The message counts them: `Imported 312 pages, 4,210 blocks, 25 files into "notes"`. It ends `, 2 files not found` if some are not in `assets`; their links stay as Logseq wrote them.
 - **A file that can't be read:** the program says why and ends, before it asks for the password.
 - **A file that can't be converted:** nothing is written, and the message says why. A new database is not created; an existing one opens as it was.
-- **Storing the pages fails:** none are kept, and a message says `Import failed: …`. An existing database opens as it was. A database that was just being created stays, with its first graph empty.
-- The `.edn` file is not encrypted. Delete it when you are done.
+- **Storing the pages or files fails:** none are kept, and a message says `Import failed: …`. An existing database opens as it was. A database that was just being created stays, with its first graph empty.
+- The `.edn` file is not encrypted, and neither is the folder `assets`. Delete the `.edn` file when you are done; delete the folder only when you no longer use Logseq.
 - **A database at another place:** `log-vault --import <file.edn> <path>`.
 
 Only exports from Logseq file graphs work for now. What exactly is converted: `docs/concepts.md`, *Import: bringing a Logseq graph in*.
@@ -57,7 +58,7 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 
 | Key | Action |
 |---|---|
-| `Enter` | a new block below |
+| `Enter` | a new block below. In a nested block that is still empty: one level up, unless another block of its level comes after it |
 | `Shift+Enter` | a new line in the same block (also `Alt+Enter` or `Ctrl-J`, if your terminal can't tell `Shift+Enter` from `Enter`) |
 | `Tab` / `Shift+Tab` | the block and its children one level deeper / back |
 | `Backspace` at the start of a block | join it to the block above |
@@ -122,6 +123,8 @@ Type `[[` or `#` and a small list of page names opens, under the cursor, or abov
 - **Or copy it:** in EDIT, `Ctrl-C` in that block with nothing selected, then `Ctrl-Y` where you want the link.
 - It is shown as the first line of that block, underlined, in the space `((id))` takes. While you write in the block you see `((id))`; `Esc` turns it back into text.
 - If that block is deleted, `((id))` is shown dim.
+- **To give a link your own words,** write them in `[ ]` right before it: `[my teacher]((Alicia Keys))` links to a page, `[how I started]((id))` to a block. After `[text]((` a list opens with pages and blocks. Only the text is shown, underlined, until you write in that block. The text can't have `[` or `]`.
+- **Files** come in with an import from Logseq, or are added in the Mac app (`docs/manual-gui.md`, *Files*). To see or delete them: *Files list*. To link to one, type `((file:`. A list opens with up to 6 files, each with the day it was added: first those that many blocks use or that were added in the last 30 days. Type any part of the name to narrow it. `[the plan]((file:` does the same for a link with your own words. Here a block shows the name of its file, underlined, in the space `((file:id))` takes. While you write in the block you see `((file:id))`. If the file was deleted, that is shown dim. The box of links doesn't list files.
 
 **To open a link,** right-click it, or in EDIT press `Ctrl-]` anywhere in the block. A box shows the links of the block, with up to 3 rows of a linked block:
 
@@ -184,11 +187,12 @@ The screen has three columns: journals, the page, pages. `Esc` starts you in the
 | `r` | rename the open page (not journals) |
 | `u` | the page this one is under (`a/b` → `a`). If there is none, a message says so. In a block view: one level out |
 | `g` | graphs list |
+| `l` | files list |
 | `o` | options |
 | `h` | show / hide the shortcuts in the bottom bar |
 | `Ctrl-F` | full screen on / off |
 
-`o`, `u`, `g` and `r` do the same with Ctrl or Alt held: in NAV, `Ctrl-O` opens the options.
+`o`, `u`, `g`, `l` and `r` do the same with Ctrl or Alt held: in NAV, `Ctrl-O` opens the options.
 
 **Writing on a past day:** `Esc`, `←`, `↓` until you reach the day, `Enter`, write. A day you leave empty is not kept.
 
@@ -208,7 +212,7 @@ The lists load only the rows you can see. The arrows still reach every page, and
 
 - **Pages:** names that contain every word you typed, in any order: `amazon` and `amazon orders` both find *Orders from amazon*. The name itself comes first, then names that start with what you typed.
 - **Journals** are found by their date, as written or in words: `2026-11-03`, `2026-11`, `nov 3`, `3 nov`, `november`, `tue`. Only journals with at least one block. Pages fill the list first: with 3 or more matching pages, journals come after `↓ more pages`.
-- **Text:** blocks that contain every word you typed, in any order. Words of 3 or more characters match in any case. Parts of words count: `ffee` finds `coffee`. Blocks that hold the query word for word as you typed it come first.
+- **Text:** blocks that contain every word you typed, in any order. Words of 3 or more characters match in any case. Parts of words count: `ffee` finds `coffee`. Blocks that hold the query word for word as you typed it come first. Before them come blocks with a file whose name contains every word.
 - Text search needs a word of 3 or more characters. With fewer, only page names are searched.
 - Up to 3 rows of each block are shown, around the first match. What matches is highlighted.
 - Typos are not matched: `Alcie` does not find `Alice`.
@@ -222,6 +226,18 @@ The lists load only the rows you can see. The arrows still reach every page, and
 | `r` | rename the selected graph: change the name, `Enter` to keep it, `Esc` to cancel |
 | `h` | show / hide the shortcuts in the bottom bar |
 | `Esc` | back to journals |
+
+### Files list
+`l` in NAV mode lists every file of the graph you are in, the last added first. Each row has its size, the day it was added, and how many blocks point at it.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓`, `PageUp` / `PageDown` | choose a file: one, or 10 at a time |
+| `Enter` | search for the blocks that hold it |
+| `d` | delete it: `y` deletes, `n` or `Esc` cancels. This can't be undone |
+| `Esc` | close |
+
+A file stays until you delete it here (or in the Mac app). The blocks that point at it are not changed: they show `((file:id))` dim. You can't open a file yet.
 
 ### Rename and merge
 1. Open the page. In NAV mode, press `r`.
@@ -278,7 +294,7 @@ task = "ctrl-t"               # the block's next task state
 open_link = "ctrl-]"          # a list of the block's links, to open one
 open_block = "ctrl-b"         # the block alone
 back = "ctrl-o"               # the previous page
-search = "f"                  # one letter, pressed in NAV mode. Not r, g, o, u or h
+search = "f"                  # one letter, pressed in NAV mode. Not r, g, o, u, h or l
 
 [theme]
 accent = "cyan"               # a color name, "#rrggbb", "0" to "255" or "reset"

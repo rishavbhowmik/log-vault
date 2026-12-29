@@ -33,7 +33,7 @@ pub const COLORS: [&str; 16] = [
 const TAKEN: &str = "qfaekjimh";
 
 /// Letters NAV mode already uses, so the search key can't be one of them.
-const NAV_LETTERS: &str = "rgouh";
+const NAV_LETTERS: &str = "rgouhl";
 
 /// Checks a letter for the search key: one plain letter, pressed in NAV mode.
 ///
@@ -626,6 +626,7 @@ mod tests {
             "search = \"g\"",
             "search = \"u\"",
             "search = \"h\"",
+            "search = \"l\"",
             "search = \"ff\"",
             "search = \"F\"",
         ] {

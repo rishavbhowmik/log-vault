@@ -1,13 +1,15 @@
 //! The links in a block: which one is at a position, which ones the block
-//! offers to open, and how block references are drawn. A reference `((id))`
-//! is drawn as the first line of its target, in the columns the reference
-//! itself takes. So the rows of a block are the same either way, and a place
-//! on screen is a place in the stored text.
+//! offers to open, and how references are drawn. A reference to a block,
+//! `((id))`, is drawn as the first line of that block, and one to a file,
+//! `((file:id))`, as its name, in the columns the reference itself takes. So
+//! the rows of a block are the same either way. A link with its own text,
+//! `[text]((…))`, is drawn as that text alone.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use lv_core::{Uuid, block_ref_text, block_refs, name_key, ref_spans, web_links};
+use lv_core::{Uuid, block_ref_text, block_refs, file_refs, name_key, ref_spans, web_links};
 
 use crate::outline::{char_width, screen_lines, width};
 
@@ -15,8 +17,8 @@ use crate::outline::{char_width, screen_lines, width};
 pub const PREVIEW_ROWS: usize = 3;
 
 /// The start of every block that is referred to on screen: enough lines for
-/// the box, and one more to tell that there are more. An id that is not in
-/// it has no block, or an empty one.
+/// the box, and one more to tell that there are more. And the name of every
+/// file. An id that is not in it has no block or file, or an empty block.
 pub type Targets = HashMap<Uuid, String>;
 
 /// What a link opens.
@@ -166,7 +168,7 @@ pub fn first_line(text: &str) -> &str {
     text.trim().lines().next().unwrap_or_default().trim_end()
 }
 
-/// What a block reference shows: the first line of its target, in exactly
+/// What a reference shows: the first line of its target, in exactly
 /// `room` columns. A short one is centred, a long one is cut with `…`.
 fn label(target: &str, room: usize) -> String {
     let line = first_line(target);
@@ -180,11 +182,118 @@ fn label(target: &str, room: usize) -> String {
     format!("{}{text}{}", " ".repeat(left), " ".repeat(free - left))
 }
 
-/// One row of a block as it is drawn. It is as wide as the stored text.
+/// A block's text as it is drawn while it is not edited: a link with its own
+/// text, `[text]((…))`, is only that text. The rows of the block are the rows
+/// of this. References without a text are still in it as written, so that
+/// what they show doesn't move the rows: see [`Drawn::row`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drawn<'a> {
+    pub text: Cow<'a, str>,
+    links: Vec<DrawnLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DrawnLink {
+    /// Where it is in the drawn text, and in the stored one.
+    drawn: Range<usize>,
+    stored: Range<usize>,
+    /// Where its own text is in the stored one.
+    label: Option<Range<usize>>,
+    /// The block or the file. A page is always there.
+    target: Option<Uuid>,
+}
+
+impl<'a> Drawn<'a> {
+    #[must_use]
+    pub fn new(stored: &'a str) -> Self {
+        let mut drawn = Self {
+            text: Cow::Borrowed(stored),
+            links: Vec::new(),
+        };
+        // Nearly every block: nothing to look for.
+        if !stored.contains("((") {
+            return drawn;
+        }
+        let pages = ref_spans(stored).into_iter();
+        let pages = pages.filter(|r| r.label.is_some());
+        let pages = pages.map(|r| (r.range, r.label, None));
+        let blocks = block_refs(stored).into_iter();
+        let blocks = blocks.map(|r| (r.range, r.label, Some(r.id)));
+        let files = file_refs(stored).into_iter();
+        let files = files.map(|r| (r.range, r.label, Some(r.id)));
+        let mut found: Vec<_> = pages.chain(blocks).chain(files).collect();
+        found.sort_by_key(|(range, ..)| range.start);
+        let mut text = String::new();
+        let mut done = 0;
+        for (range, label, target) in found {
+            text.push_str(&stored[done..range.start]);
+            done = range.end;
+            let start = text.len();
+            text.push_str(&stored[label.clone().unwrap_or(range.clone())]);
+            drawn.links.push(DrawnLink {
+                drawn: start..text.len(),
+                stored: range,
+                label,
+                target,
+            });
+        }
+        text.push_str(&stored[done..]);
+        drawn.text = Cow::Owned(text);
+        drawn
+    }
+
+    /// The place in the stored text of the character drawn at `at`.
+    #[must_use]
+    pub fn stored(&self, at: usize) -> usize {
+        match self.links.iter().rfind(|link| link.drawn.start <= at) {
+            None => at,
+            Some(link) if at < link.drawn.end => {
+                let start = link.label.as_ref().unwrap_or(&link.stored).start;
+                start + (at - link.drawn.start)
+            }
+            Some(link) => link.stored.end + (at - link.drawn.end),
+        }
+    }
+
+    /// The part `row` of the text, with what its block and file references
+    /// show. One that has no target stays as written. In a narrow box a
+    /// reference can be on two rows: each has its part of what is shown.
+    #[must_use]
+    pub fn row(&self, row: Range<usize>, targets: &Targets) -> Shown {
+        let mut shown = Shown::as_stored("");
+        let mut done = row.start;
+        for link in &self.links {
+            let whole = &link.drawn;
+            let part = whole.start.max(row.start)..whole.end.min(row.end);
+            if part.is_empty() {
+                continue;
+            }
+            shown.text.push_str(&self.text[done..part.start]);
+            done = part.end;
+            let start = shown.text.len();
+            let target = link.target.map(|id| targets.get(&id));
+            if let (Some(Some(target)), None) = (target, &link.label) {
+                // A reference has one column for each byte.
+                let label = label(target, whole.len());
+                let columns = part.start - whole.start..part.end - whole.start;
+                shown.text.push_str(&columns_of(&label, columns));
+            } else {
+                shown.text.push_str(&self.text[part]);
+            }
+            let found = target.is_none_or(|target| target.is_some());
+            shown.parts.push((start..shown.text.len(), found));
+        }
+        shown.text.push_str(&self.text[done..row.end]);
+        shown
+    }
+}
+
+/// One row of a block as it is on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shown {
     pub text: String,
-    /// The parts that are block references, and whether each has a target.
+    /// The parts that are references or links with their own text, and
+    /// whether each has a target.
     parts: Vec<(Range<usize>, bool)>,
 }
 
@@ -198,43 +307,7 @@ impl Shown {
         }
     }
 
-    /// The part `row` of a block's text, with what its block references
-    /// show. One that has no target stays as written. In a narrow box a
-    /// reference can be on two rows: each has its part of what is shown.
-    #[must_use]
-    pub fn new(text: &str, row: Range<usize>, targets: &Targets) -> Self {
-        // Nearly every row: nothing to look for.
-        if !text.contains("((") {
-            return Self::as_stored(&text[row]);
-        }
-        let mut shown = Self::as_stored("");
-        let mut done = row.start;
-        for found in block_refs(text) {
-            let part = found.range.start.max(row.start)..found.range.end.min(row.end);
-            if part.is_empty() {
-                continue;
-            }
-            shown.text.push_str(&text[done..part.start]);
-            done = part.end;
-            let start = shown.text.len();
-            let target = targets.get(&found.id);
-            if let Some(target) = target {
-                // A reference has one column for each byte.
-                let label = label(target, found.range.len());
-                let columns = part.start - found.range.start..part.end - found.range.start;
-                shown.text.push_str(&columns_of(&label, columns));
-            } else {
-                shown.text.push_str(&text[part]);
-            }
-            shown
-                .parts
-                .push((start..shown.text.len(), target.is_some()));
-        }
-        shown.text.push_str(&text[done..row.end]);
-        shown
-    }
-
-    /// Whether the character at `at` is part of a block reference, and if
+    /// Whether the character at `at` is part of such a link, and if
     /// so, whether that has a target.
     #[must_use]
     pub fn reference(&self, at: usize) -> Option<bool> {
@@ -288,7 +361,7 @@ mod tests {
         ] {
             let targets = Targets::from([(id(A), target.to_string())]);
             let text = format!("é (({A})) z");
-            let row = |row: Range<usize>| Shown::new(&text, row, &targets);
+            let row = |row: Range<usize>| Drawn::new(&text).row(row, &targets);
             let whole = row(0..text.len());
             assert_eq!(whole.text, format!("é {expected} z"));
             assert_eq!(whole.reference("é ".len()), Some(true));
@@ -306,11 +379,33 @@ mod tests {
         // No target: as written. A target's own references are not filled in.
         let targets = Targets::from([(id(A), format!("(({B}))"))]);
         let text = format!("(({B}))(({A}))");
-        let shown = Shown::new(&text, 0..text.len(), &targets);
+        let shown = Drawn::new(&text).row(0..text.len(), &targets);
         assert_eq!(shown.text, format!("(({B}))(({B}))"));
         assert_eq!(
             (shown.reference(39), shown.reference(40)),
             (Some(false), Some(true))
+        );
+    }
+
+    #[test]
+    fn a_link_with_its_own_text_is_drawn_as_that() {
+        let stored = format!("é [my é]((P)) (({A})) [b](({B})) z");
+        let drawn = Drawn::new(&stored);
+        assert_eq!(drawn.text, format!("é my é (({A})) b z"));
+        // Every character drawn is that character in the stored text.
+        for (at, c) in drawn.text.char_indices() {
+            assert!(stored[drawn.stored(at)..].starts_with(c), "{at}");
+        }
+        assert_eq!(drawn.stored(drawn.text.len()), stored.len());
+        let place = |text: &str| drawn.stored(drawn.text.find(text).unwrap());
+        assert_eq!(link_at(&stored, place("my")), Some(Link::Page("P".into())));
+        assert_eq!(link_at(&stored, place("b z")), Some(Link::Block(id(B))));
+
+        let row = drawn.row(0..drawn.text.len(), &Targets::new());
+        let found = |text: &str| row.reference(row.text.find(text).unwrap());
+        assert_eq!(
+            [found("my"), found("(("), found("b z"), found(" z")],
+            [Some(true), Some(false), Some(false), None]
         );
     }
 

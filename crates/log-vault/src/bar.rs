@@ -63,7 +63,7 @@ impl Editor {
     /// Whether `h` opens and closes the bar now. Where you can type, it is a letter.
     pub(crate) fn takes_h(&self) -> bool {
         let moving = matches!(self.mode, Mode::Nav(_) | Mode::Graphs { input: None, .. });
-        moving && self.popup.is_none() && self.search.is_none()
+        moving && self.popup.is_none() && !self.is_covered()
     }
 
     /// The bottom bar on a screen of this size. Where it is narrow, the next
@@ -85,8 +85,8 @@ impl Editor {
             bar,
             all,
         } = self.shortcuts();
-        // A popup and the search screen say their own keys.
-        let covered = self.popup.is_some() || self.search.is_some();
+        // A popup, the search screen and the files list say their own keys.
+        let covered = self.popup.is_some() || self.is_covered();
         let both = [search.as_str(), bar].map(|part| match part {
             "" => String::new(),
             part => format!("{PART}{part}"),
@@ -183,6 +183,7 @@ impl Editor {
                     "r rename",
                     "u parent",
                     "g graphs",
+                    "l files",
                     "o options",
                     "^F full screen",
                     "^Q quit",

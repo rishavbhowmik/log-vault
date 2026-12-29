@@ -1,6 +1,6 @@
 use lv_core::{Uuid, block_refs, is_valid_name, parse, render, stored_form};
 use lv_edn::{Name, Value};
-use lv_import::logseq::read;
+use lv_import::logseq::{file_name, link_files, read};
 use lv_import::{ImportError, Imported};
 use proptest::prelude::*;
 
@@ -115,12 +115,129 @@ fn properties_nesting_and_logseq_markup() {
     let imported = read(include_str!("../../lv-edn/tests/file-graph.edn")).unwrap();
     let text = "\
 - tags:: [[notes]]
-- TODO Read #rust [label]([[Page]]) ((99999999-9999-4999-8999-999999999999))
+- TODO Read #rust [label]((Page)) ((99999999-9999-4999-8999-999999999999))
   SCHEDULED: <2026-12-06 Sun>
   owner:: [[Rishav]]
   - Child
 - Next sibling";
     assert_eq!(pages(&imported), [("Demo", text.to_string())]);
+}
+
+#[test]
+fn links_with_their_own_text() {
+    const ID: &str = "6b15846e-7042-4fae-a3b3-ab01d6725f89";
+    let text =
+        format!("[é]([[Yoga]]) [b]((({ID}))) [c]([[a))]]) ![i]([[d]]) [e]([[f]] g) `[h]([[i]])`");
+    let read =
+        format!("- [é]((Yoga)) [b](({ID})) [c]([[a))]]) ![i]([[d]]) [e]([[f]] g) `[h]([[i]])`");
+    assert_eq!(import(&[("A", &[&text])]), [page("A", &read)]);
+}
+
+/// A file is stored under an id: Logseq's link by path becomes ours.
+#[test]
+fn links_to_files() {
+    const ID: &str = "6b33664a-0e5c-4164-ba33-663186efd67e";
+    let id = Uuid::try_parse(ID).unwrap();
+    // `there.*` exists. What the text becomes, and the paths asked for.
+    let linked = |text: &str| {
+        let mut imported = read(&export(&[("A", &[text])])).unwrap();
+        let mut asked = Vec::new();
+        link_files(&mut imported.pages, |path| {
+            asked.push(path.to_string());
+            path.contains("there").then_some(id)
+        });
+        let page = &imported.pages[0];
+        assert_eq!(stored_form(&page.blocks), page.blocks, "{text}");
+        (page.blocks[0].content.replace(ID, "ID"), asked.join(" "))
+    };
+    // The line of a real export.
+    let real = "This is how we can add images ![i2.jpg](../assets/there_1798530634613_0.jpg)";
+    let ours = "This is how we can add images [i2.jpg]((file:ID))";
+    let path = "there_1798530634613_0.jpg";
+    assert_eq!(linked(real), (ours.to_string(), path.to_string()));
+    for (written, read, asked) in [
+        // An image, any other file, no text of its own, a resized image.
+        ("![é](../assets/there.png)!", "[é]((file:ID))!", "there.png"),
+        (
+            "[a b](../assets/there.pdf)",
+            "[a b]((file:ID))",
+            "there.pdf",
+        ),
+        (
+            "x ![](../assets/there.csv) y",
+            "x ((file:ID)) y",
+            "there.csv",
+        ),
+        (
+            "![a](../assets/there.png){:height 3, :width 4} b",
+            "[a]((file:ID)) b",
+            "there.png",
+        ),
+        (
+            "![a](../assets/there.png){b}",
+            "[a]((file:ID)){b}",
+            "there.png",
+        ),
+        // A text that ours can't have: the name of the file is shown.
+        ("![a [1]](../assets/there.png)", "((file:ID))", "there.png"),
+        // Brackets and folders in the path.
+        (
+            "([a](../assets/x/there (1).png))",
+            "([a]((file:ID)))",
+            "x/there (1).png",
+        ),
+        // Two in a block, on two lines, and one beside a page link.
+        (
+            "![a](../assets/there.1)[[B]]\n![b](../assets/there.2)",
+            "[a]((file:ID))[[B]]\n[b]((file:ID))",
+            "there.2 there.1",
+        ),
+        // One that is gone stays; the others don't wait for it.
+        (
+            "![a](../assets/gone.png) ![b](../assets/there.png)",
+            "![a](../assets/gone.png) [b]((file:ID))",
+            "there.png gone.png",
+        ),
+    ] {
+        assert_eq!(linked(written), (read.to_string(), asked.to_string()));
+    }
+    // Not links to a file in `assets`: nothing is asked for.
+    for text in [
+        "`![a](../assets/there.png)`",
+        "```\n![a](../assets/there.png)\n```",
+        "![a](../assets/../there.png)",
+        "![a](../assets//there.png)",
+        "![a](../assets/)",
+        "![a](https://x.org/there.png)",
+        "a](../assets/there.png)",
+        "[a\nb](../assets/there.png)",
+        "![a](../assets/there.png",
+        "![a](../assets/there.png\n)",
+        "../assets/there.png",
+    ] {
+        assert_eq!(linked(text), (text.to_string(), String::new()));
+    }
+}
+
+#[test]
+fn files_get_their_names_back() {
+    for (path, name) in [
+        ("i2_1798530634613_0.jpg", "i2.jpg"),
+        (
+            "week_plan_1798530634613_12.tar.gz",
+            "week_plan_1798530634613_12.tar.gz",
+        ),
+        ("x/week_plan_1798530634613_12.pdf", "week_plan.pdf"),
+        ("notes_1798530634613_0", "notes"),
+        // Not Logseq's: too short a time, no number, no name before it.
+        ("plan_2026_1.pdf", "plan_2026_1.pdf"),
+        ("plan_1798530634613.pdf", "plan_1798530634613.pdf"),
+        ("_1798530634613_0.pdf", "_1798530634613_0.pdf"),
+        ("1798530634613_0.pdf", "1798530634613_0.pdf"),
+        (".hidden", ".hidden"),
+    ] {
+        assert_eq!(file_name(path), name);
+    }
 }
 
 #[test]

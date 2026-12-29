@@ -1,5 +1,6 @@
 //! Text search over every block of a graph, through the search index.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use rusqlite::types::Value;
@@ -17,6 +18,7 @@ pub struct TextHit {
     pub block: Uuid,
     /// The page the block is on.
     pub page: PageInfo,
+    /// Its text, to show: see [`Db::text_to_read`].
     pub content: String,
 }
 
@@ -32,9 +34,9 @@ pub struct BlockOffers {
 /// last, can be hot. No other block is looked at.
 const HOT: usize = 500;
 
-/// What a block's last edit adds to its heat: up to so many days ago, this
+/// What a block's last edit, or the day a file was added, adds to its heat: up to so many days ago, this
 /// much. The first that fits counts.
-const FRESHNESS: [(u32, u32); 3] = [(1, 3), (7, 2), (30, 1)];
+pub(crate) const FRESHNESS: [(u32, u32); 3] = [(1, 3), (7, 2), (30, 1)];
 
 /// Whether the index can look up `word`.
 fn is_indexed(word: &str) -> bool {
@@ -131,6 +133,8 @@ impl Db {
     /// index finds those, and shorter words then narrow the result.
     /// Without one, nothing is found.
     ///
+    /// Before them come the blocks that hold a file whose name has every word.
+    ///
     /// # Errors
     /// Database errors.
     pub fn search_text(
@@ -156,8 +160,23 @@ impl Db {
             Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
         ];
         let short = words.iter().filter(|word| !is_indexed(word));
-        let short = holds_words(short, &mut values);
-        self.text_hits(&text_query(&short), values)
+        let short = holds_words("b.content", short, &mut values);
+        let in_text = self.text_hits(graph, &text_query(&short), values)?;
+
+        let mut values = vec![
+            Value::Integer(graph),
+            Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+        ];
+        let holds = holds_words("f.name", words.iter(), &mut values);
+        let mut hits = self.text_hits(graph, &file_query(&holds), values)?;
+        let first: HashSet<Uuid> = hits.iter().map(|hit| hit.block).collect();
+        hits.extend(
+            in_text
+                .into_iter()
+                .filter(|hit| !first.contains(&hit.block)),
+        );
+        hits.truncate(limit);
+        Ok(hits)
     }
 
     /// Up to `limit` blocks to choose from for the words of `query`. With a
@@ -175,15 +194,15 @@ impl Db {
                 Value::Integer(graph),
                 Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
             ];
-            let holds = holds_words(words.iter(), &mut values);
-            self.text_hits(&hot_query(&holds), values)?
+            let holds = holds_words("b.content", words.iter(), &mut values);
+            self.text_hits(graph, &hot_query(&holds), values)?
         } else {
             self.search_text(graph, &words, query, limit)?
         };
         Ok(BlockOffers { blocks, only_hot })
     }
 
-    fn text_hits(&self, sql: &str, values: Vec<Value>) -> Result<Vec<TextHit>> {
+    fn text_hits(&self, graph: Id, sql: &str, values: Vec<Value>) -> Result<Vec<TextHit>> {
         let mut stmt = self.conn.prepare(sql)?;
         let hits = stmt.query_map(rusqlite::params_from_iter(values), |r| {
             Ok(TextHit {
@@ -195,18 +214,26 @@ impl Db {
                 },
             })
         })?;
-        Ok(hits.collect::<rusqlite::Result<_>>()?)
+        let mut hits = hits.collect::<rusqlite::Result<Vec<TextHit>>>()?;
+        for hit in &mut hits {
+            hit.content = self.text_to_read(graph, std::mem::take(&mut hit.content))?;
+        }
+        Ok(hits)
     }
 }
 
-/// The conditions that a block holds each of `words`, by plain comparison.
+/// The conditions that `column` holds each of `words`, by plain comparison.
 /// The words are added to `values`.
-fn holds_words<'a>(words: impl Iterator<Item = &'a &'a str>, values: &mut Vec<Value>) -> String {
+fn holds_words<'a>(
+    column: &str,
+    words: impl Iterator<Item = &'a &'a str>,
+    values: &mut Vec<Value>,
+) -> String {
     let mut sql = String::new();
     for word in words {
         values.push(Value::Text((*word).to_string()));
         let number = values.len();
-        write!(sql, " AND instr(lower(b.content), lower(?{number})) > 0").ok();
+        write!(sql, " AND instr(lower({column}), lower(?{number})) > 0").ok();
     }
     sql
 }
@@ -275,6 +302,19 @@ fn text_query(short: &str) -> String {
                   p.is_journal DESC, CASE WHEN p.is_journal THEN p.name END DESC,
                   p.name, b.id
          LIMIT ?4"
+    )
+}
+
+/// The query for blocks by the names of the files in them, the file added
+/// last first. `holds` has the conditions on the name.
+fn file_query(holds: &str) -> String {
+    format!(
+        "SELECT b.uuid, b.content, p.name, p.is_journal
+         FROM file f CROSS JOIN block_file l ON l.file_uuid = f.uuid
+         CROSS JOIN block b ON b.id = l.block_id
+         CROSS JOIN page p ON p.id = b.page_id
+         WHERE f.graph_id = ?1 AND p.graph_id = ?1{holds}
+         GROUP BY b.id ORDER BY max(f.id) DESC, b.id LIMIT ?2"
     )
 }
 
@@ -419,7 +459,7 @@ mod tests {
         // An import is not an edit. Without links nothing in it is hot.
         let work = db.create_graph("Work").unwrap();
         let pages = [("Plan".to_string(), blocks("- plan a\n- plan b"))];
-        db.import_into(work.id, &pages).unwrap();
+        db.import_into(work.id, &pages, &[]).unwrap();
         assert_eq!(edited(&db, "plan a"), None);
         assert_eq!(offered(&db, work.id, ""), [""; 0]);
 

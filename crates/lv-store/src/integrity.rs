@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use lv_core::{Uuid, block_refs, extract_refs, is_journal_name, is_valid_name, name_key};
+use lv_core::{
+    Uuid, block_refs, extract_refs, file_refs, is_journal_name, is_valid_name, name_key,
+};
 
 use crate::{Db, Id, load_blocks};
 
@@ -38,6 +40,10 @@ impl Db {
         )?;
         if crossing {
             return Ok(Err("a reference crosses graphs".into()));
+        }
+
+        if let Some(problem) = self.check_files(graph)? {
+            return Ok(Err(problem));
         }
 
         let pages: Vec<(Id, String, bool, String)> = conn
@@ -90,18 +96,28 @@ impl Db {
                 if !ids.insert(block.uuid) {
                     return Ok(Err(format!("two blocks have the id {}", block.uuid)));
                 }
-                // The index of block references equals what the text says.
-                let written: BTreeSet<Uuid> =
-                    block_refs(&block.content).iter().map(|r| r.id).collect();
-                let linked: BTreeSet<Uuid> = conn
-                    .prepare_cached("SELECT target FROM block_link WHERE block_id = ?1")?
-                    .query_map([block.id], |r| r.get(0).map(Uuid::from_bytes))?
-                    .collect::<rusqlite::Result<_>>()?;
-                if linked != written {
-                    return Ok(Err(format!(
-                        "the block references of block {} of \"{name}\" are out of date",
-                        block.id
-                    )));
+                // The index of block and file references equals what the
+                // text says.
+                let blocks = block_refs(&block.content).iter().map(|r| r.id).collect();
+                let files = file_refs(&block.content).iter().map(|r| r.id).collect();
+                let written: [(&str, BTreeSet<Uuid>); 2] = [
+                    ("SELECT target FROM block_link WHERE block_id = ?1", blocks),
+                    (
+                        "SELECT file_uuid FROM block_file WHERE block_id = ?1",
+                        files,
+                    ),
+                ];
+                for (indexed, written) in written {
+                    let indexed: BTreeSet<Uuid> = conn
+                        .prepare_cached(indexed)?
+                        .query_map([block.id], |r| r.get(0).map(Uuid::from_bytes))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    if indexed != written {
+                        return Ok(Err(format!(
+                            "the (( )) references of block {} of \"{name}\" are out of date",
+                            block.id
+                        )));
+                    }
                 }
 
                 let mut expected = BTreeSet::new();

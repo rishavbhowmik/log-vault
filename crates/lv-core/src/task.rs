@@ -22,6 +22,7 @@ pub(crate) fn plain_state(text: &str) -> Option<RefSpan> {
     let word = text.split(char::is_whitespace).next()?;
     STATES.contains(&word).then(|| RefSpan {
         range: 0..word.len(),
+        label: None,
         name: word.to_string(),
     })
 }

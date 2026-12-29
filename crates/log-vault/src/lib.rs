@@ -14,6 +14,7 @@ pub mod bar;
 pub mod config;
 pub mod desktop;
 pub mod editor;
+pub mod files;
 pub mod history;
 pub mod input;
 pub mod links;

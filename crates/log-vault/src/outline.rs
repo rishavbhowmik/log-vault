@@ -195,7 +195,21 @@ fn tidy(rows: &mut [Row]) {
     }
 }
 
-/// Enter: a new empty block on the row right below. If `row` has children
+/// Enter: in a nested block without text, with no sibling after it, the block
+/// goes one level up, with its children. Anywhere else [`open_below`]. A
+/// block with a later sibling stays: one level up it would take that one over
+/// as a child. Returns the row to write in.
+pub fn enter(rows: &mut Vec<Row>, row: usize) -> usize {
+    let depth = rows[row].depth;
+    let next = rows.get(subtree_end(rows, row));
+    let last = next.is_none_or(|next| next.depth < depth);
+    if rows[row].text.trim().is_empty() && last && outdent(rows, row) {
+        return row;
+    }
+    open_below(rows, row)
+}
+
+/// A new empty block on the row right below. If `row` has children
 /// that is its first child, otherwise its next sibling. Returns the new row.
 pub fn open_below(rows: &mut Vec<Row>, row: usize) -> usize {
     let depth = rows[row].depth;
@@ -425,6 +439,39 @@ mod tests {
         // Without: the next sibling.
         assert_eq!(open_below(&mut page, 3), 4);
         assert_eq!(page[4].depth, 0);
+    }
+
+    #[test]
+    fn enter_in_an_empty_block_goes_up_a_level() {
+        let depths = |rows: &[Row]| rows.iter().map(|r| r.depth).collect::<Vec<_>>();
+        let mut page = rows("- a\n  - b\n    - c\n    - ");
+        let id = page[3].id;
+        // Up to the top level it is the same block. Then a new one.
+        for depth in [1, 0] {
+            assert_eq!(enter(&mut page, 3), 3);
+            assert_eq!((page.len(), page[3].id, page[3].depth), (4, id, depth));
+        }
+        assert_eq!(enter(&mut page, 3), 4);
+        assert_eq!(depths(&page), [0, 1, 2, 0, 0]);
+
+        // With a sibling after it, it stays, and so does the sibling.
+        let mut page = rows("- a\n  - \n  - b");
+        assert_eq!(enter(&mut page, 1), 2);
+        assert_eq!(depths(&page), [0, 1, 1, 1]);
+        // A block after it that is not a sibling doesn't matter.
+        let mut page = rows("- a\n  - b\n    - \n  - c");
+        assert_eq!(enter(&mut page, 2), 2);
+        assert_eq!(depths(&page), [0, 1, 1, 1]);
+        // Its children go along.
+        let mut page = rows("- a\n  - \n    - b\n- c");
+        assert_eq!(enter(&mut page, 1), 1);
+        assert_eq!(depths(&page), [0, 0, 1, 0]);
+        // White space is no text. Text is.
+        page[2].text = " \n".into();
+        assert_eq!((enter(&mut page, 2), page[2].depth), (2, 0));
+        let mut page = rows("- a\n  - b");
+        assert_eq!(enter(&mut page, 1), 2);
+        assert_eq!(depths(&page), [0, 1, 1]);
     }
 
     #[test]

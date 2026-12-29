@@ -14,12 +14,13 @@ use crate::config::Config;
 use crate::editor::{
     Column, DocLine, Editor, LinkBox, MARKER, Mode, NAME_MARK, Popup, TEXT_INDENT,
 };
+use crate::files::{self, FileList};
 use crate::input::LineInput;
-use crate::links::{Link, Shown, first_line};
+use crate::links::{Drawn, Link, Shown, first_line};
 use crate::options::{self, Options};
 use crate::outline::{char_width, line_of, screen_lines, width};
 use crate::search::{GUTTER, RowKind, Search};
-use crate::suggest::{Offers, Suggest};
+use crate::suggest::{Offers, Suggest, day_added};
 
 const LABEL_WIDTH: u16 = 10;
 const FORM_LEFT: u16 = 3;
@@ -245,13 +246,7 @@ fn editor(app: &App, editor: &Editor, frame: &mut Frame) {
         }
     }
     status_bar(app, editor, frame, regions.status);
-    if let Some(search) = &editor.search {
-        cursor = Some(search_screen(app, search, frame));
-    }
-    if let Some(options) = &app.options {
-        options_screen(app, options, frame);
-        cursor = None;
-    }
+    cursor = screens_over_page(app, editor, frame, cursor);
     if !suggesting {
         message_box(app, frame);
     }
@@ -410,8 +405,7 @@ fn page_area(
                 put(frame, area, text_x, y, shown);
 
                 let stored = &editor.sections[section].rows[row].text;
-                let lines = screen_lines(stored, room, wraps);
-                if editing && line_of(&lines, at.at) == line {
+                if editing && line_of(&screen_lines(stored, room, wraps), at.at) == line {
                     let column = width(&text[..at.at - range.start]);
                     if column >= skip && column - skip <= room {
                         let column = u16::try_from(column - skip).unwrap_or(0);
@@ -480,7 +474,8 @@ fn above_row(
 ) -> (usize, Line<'static>) {
     let (indent, room) = Editor::text_room(page_width, level);
     let (first, more) = editor.above_line(section, level);
-    let text = Shown::new(first, 0..first.len(), &editor.targets);
+    let text = Drawn::new(first);
+    let text = text.row(0..text.text.len(), &editor.targets);
     let room = room + MARKER;
     let style = |index| reference_style(&text, index, dim);
     let shown = if more || width(&text.text) > room {
@@ -493,8 +488,8 @@ fn above_row(
     (indent, shown.style(Style::new().fg(dim)))
 }
 
-/// How the character at `index` of a drawn text looks: a block reference is
-/// underlined, or dim if its target is missing.
+/// How the character at `index` of a drawn text looks: a reference, or a
+/// link with its own text, is underlined, or dim if its target is missing.
 fn reference_style(shown: &Shown, index: usize, dim: Color) -> Style {
     match shown.reference(index) {
         Some(true) => Style::new().add_modifier(Modifier::UNDERLINED),
@@ -558,7 +553,8 @@ fn message_box(app: &App, frame: &mut Frame) {
 
 /// Draws what is offered for the link being typed, in a box under the cursor
 /// (above it when there is no room below): page names, or the first line of
-/// each block with its page, and the hint. Where it fits on neither side, it
+/// each block with its page and the hint, or both, or files with the day they were
+/// added. Where it fits on neither side, it
 /// takes the larger one and shows the rows around the chosen one.
 fn suggestions(
     suggest: &Suggest,
@@ -573,26 +569,43 @@ fn suggestions(
     }
     let plain = Style::new();
     let hint = suggest.hint();
-    let (rows, widest): (Vec<_>, _) = match &suggest.offers {
+    let said = hint.as_deref().map(|hint| (hint, plain.fg(dim), ""));
+    let days: Vec<String> = match &suggest.offers {
+        Offers::Files(files) => files.iter().map(day_added).collect(),
+        _ => Vec::new(),
+    };
+    // The rows, and how wide the box is: at least, and at most.
+    let (rows, least, most): (Vec<_>, _, _) = match &suggest.offers {
         Offers::Pages(names) => {
             let names = names.iter().map(|name| (name.as_str(), plain, ""));
             let rows = names.chain([("+ New page", plain.fg(dim), "")]);
-            (rows.collect(), 40)
+            (rows.collect(), 12, 40)
         }
         Offers::Blocks(found) => {
             let blocks = found.blocks.iter();
             let rows = blocks.map(|hit| (first_line(&hit.content), plain, &*hit.page.name));
-            let hint = hint.as_deref().map(|hint| (hint, plain.fg(dim), ""));
-            (rows.chain(hint).collect(), 60)
+            (rows.chain(said).collect(), 12, 60)
+        }
+        Offers::Targets(names, found) => {
+            let names = names.iter().map(|name| (name.as_str(), plain, "page"));
+            let blocks = found.blocks.iter();
+            let blocks = blocks.map(|hit| (first_line(&hit.content), plain, &*hit.page.name));
+            (names.chain(blocks).chain(said).collect(), 12, 60)
+        }
+        Offers::Files(files) => {
+            let rows = files.iter().zip(&days);
+            let rows = rows.map(|(file, day)| (file.name.as_str(), plain, day.as_str()));
+            // A third of it is as wide as a date.
+            (rows.collect(), 30, 60)
         }
     };
-    // Two columns between a block and its page.
+    // Two columns between a row and its note.
     let gap = |note: &str| if note.is_empty() { 0 } else { 2 };
     let longest = rows
         .iter()
         .map(|(text, _, note)| width(text) + gap(note) + width(note));
     let room = usize::from(page.width).saturating_sub(4);
-    let inner = longest.max().unwrap_or(0).clamp(12, widest).min(room);
+    let inner = longest.max().unwrap_or(0).clamp(least, most).min(room);
     let box_width = u16::try_from(inner + 4).unwrap_or(0).min(page.width);
     let box_height = u16::try_from(rows.len() + 2).unwrap_or(0);
     let below = cursor.y + 1;
@@ -653,9 +666,36 @@ fn gutter(row: usize, rows: usize) -> &'static str {
     }
 }
 
-/// Draws the search screen over the editor. Returns where the cursor belongs.
-fn search_screen(app: &App, search: &Search, frame: &mut Frame) -> Position {
-    let theme = &app.config;
+/// Draws the search screen, the files list or the options, if one is open.
+/// Returns where the cursor is then; `cursor` is where it is without them.
+fn screens_over_page(
+    app: &App,
+    editor: &Editor,
+    frame: &mut Frame,
+    mut cursor: Option<Position>,
+) -> Option<Position> {
+    if let Some(search) = &editor.search {
+        cursor = Some(search_screen(app, search, frame));
+    }
+    if let Some(files) = &editor.files {
+        files_screen(app, files, frame);
+        cursor = None;
+    }
+    if let Some(options) = &app.options {
+        options_screen(app, options, frame);
+        cursor = None;
+    }
+    cursor
+}
+
+/// The empty box of a screen over the page, with the `keys` it has. Returns
+/// the room inside.
+fn screen_over_page(
+    title: &'static str,
+    keys: &'static str,
+    accent: Color,
+    frame: &mut Frame,
+) -> Rect {
     let screen = frame.area();
     let width = screen
         .width
@@ -670,16 +710,74 @@ fn search_screen(app: &App, search: &Search, frame: &mut Frame) -> Position {
     );
     frame.render_widget(Clear, area);
     let block = Block::bordered()
-        .title(" Search ")
-        .title_bottom(" ↑↓ choose · Enter open · Esc close ")
-        .border_style(theme.accent);
+        .title(title)
+        .title_bottom(keys)
+        .border_style(accent);
     frame.render_widget(block, area);
-    let inside = Rect::new(
+    Rect::new(
         area.x + 2,
         area.y + 1,
         area.width.saturating_sub(4),
         area.height.saturating_sub(2),
-    );
+    )
+}
+
+/// Draws the files list: a row for each file, with its size, the day it was
+/// added and how many blocks point at it. The question before a delete takes
+/// the last rows.
+fn files_screen(app: &App, list: &FileList, frame: &mut Frame) {
+    let theme = &app.config;
+    let keys = if list.asking {
+        " y delete · n cancel "
+    } else {
+        " ↑↓ choose · Enter find blocks · d delete · Esc close "
+    };
+    let inside = screen_over_page(" Files ", keys, theme.accent, frame);
+    let dim = Style::new().fg(theme.border);
+    if list.files.is_empty() {
+        let note = "No files yet. A Logseq import brings its files in.";
+        put(frame, inside, inside.x, inside.y, Span::styled(note, dim));
+        return;
+    }
+    let question = list.question();
+    let room = usize::from(inside.width);
+    let taken = question.as_ref().map_or(0, |lines| lines.len() + 1);
+    let shown = usize::from(inside.height).saturating_sub(taken).max(1);
+    // Scrolled just far enough to show the chosen file.
+    let top = (list.selected + 1).saturating_sub(shown);
+    for (index, file) in list.files.iter().enumerate().skip(top).take(shown) {
+        let y = inside.y + u16::try_from(index - top).unwrap_or(0);
+        // In a narrow window the name comes first.
+        let about = files::about(file);
+        let beside = room.saturating_sub(MARKER + width(&about) + 2);
+        let (about, beside) = if beside < 12 {
+            (String::new(), room.saturating_sub(MARKER))
+        } else {
+            (about, beside)
+        };
+        let name = cut(&file.name, beside);
+        let gap = " ".repeat(room.saturating_sub(MARKER + width(&name) + width(&about)));
+        let mark = if index == list.selected { "▶ " } else { "  " };
+        let line = Line::from(vec![
+            Span::styled(mark, theme.accent),
+            Span::raw(name),
+            Span::styled(format!("{gap}{about}"), dim),
+        ]);
+        put(frame, inside, inside.x, y, line);
+    }
+    let rows = shown.min(list.files.len());
+    let below = inside.y + u16::try_from(rows + 1).unwrap_or(0);
+    for (y, line) in (below..).zip(question.iter().flatten()) {
+        let line = Span::styled(cut(line, room), theme.error);
+        put(frame, inside, inside.x, y, line);
+    }
+}
+
+/// Draws the search screen over the editor. Returns where the cursor belongs.
+fn search_screen(app: &App, search: &Search, frame: &mut Frame) -> Position {
+    let theme = &app.config;
+    let keys = " ↑↓ choose · Enter open · Esc close ";
+    let inside = screen_over_page(" Search ", keys, theme.accent, frame);
 
     // The query, scrolled sideways so the cursor stays in view.
     let room = usize::from(inside.width.saturating_sub(2));

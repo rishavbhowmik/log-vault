@@ -1,0 +1,42 @@
+{:version 1,
+ :blocks
+ ({:block/id #uuid "6b33663f-aa23-4813-a758-49e923000001",
+   :block/page-name "Dec 6th, 2026",
+   :block/properties nil,
+   :block/format :markdown,
+   :block/children
+   ({:block/id #uuid "6b33664a-0e5c-4164-ba33-663186000001",
+     :block/properties nil,
+     :block/format :markdown,
+     :block/children [],
+     :block/content
+     "Tree pose today ![tree-pose.png](../assets/tree-pose_1796515200000_0.png){:height 120, :width 160} calm"}
+    {:block/id #uuid "6b33664a-0e5c-4164-ba33-663186000002",
+     :block/properties nil,
+     :block/format :markdown,
+     :block/children [],
+     :block/content
+     "the plan: [week plan](../assets/week_plan_1796515200001_0.pdf) and ![](../assets/breath_1796515200002_0.csv)"}
+    {:block/id #uuid "6b33664a-0e5c-4164-ba33-663186000003",
+     :block/properties nil,
+     :block/format :markdown,
+     :block/children [],
+     :block/content
+     "lost ![old.jpg](../assets/old_1796515200003_0.jpg)"}
+    {:block/id #uuid "6b33664a-0e5c-4164-ba33-663186000004",
+     :block/properties nil,
+     :block/format :markdown,
+     :block/children [],
+     :block/content
+     "written like `![a](../assets/tree-pose_1796515200000_0.png)`"})}
+  {:block/id #uuid "6b33663f-aa23-4813-a758-49e923000002",
+   :block/page-name "Tree pose",
+   :block/properties nil,
+   :block/format :markdown,
+   :block/children
+   ({:block/id #uuid "6b33664a-0e5c-4164-ba33-663186000006",
+     :block/properties nil,
+     :block/format :markdown,
+     :block/children [],
+     :block/content
+     "same picture again ![slow breath](../assets/tree-pose_1796515200000_0.png)"})})}

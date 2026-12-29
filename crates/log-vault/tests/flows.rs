@@ -2468,6 +2468,498 @@ fn a_reference_above_a_linked_block_is_filled_in() {
     assert_eq!(opened(&h), (true, "- milk".into()));
 }
 
+/// `[text]((…))`: only the text is drawn, and it opens a page or a block.
+#[test]
+fn a_link_can_have_its_own_text() {
+    let mut h = Harness::in_editor();
+    h.type_text("[[Tree pose]]\nkeep the tree foot off the knee\n");
+    h.wait_for_save();
+    let foot = h.editor().sections[0].rows[1].id;
+
+    // Pages first, then blocks. With nothing typed, the hottest blocks.
+    h.type_text("my [balance]((");
+    assert!(h.screen().contains("▶ keep the tree"), "{}", h.screen());
+    h.type_text("tree");
+    let screen = h.screen();
+    assert!(screen.contains("▶ Tree pose"), "{screen}");
+    assert!(screen.contains("  keep the tree foot"), "{screen}");
+    h.key(KeyCode::Enter);
+    h.type_text(" and [the foot]((tree foot");
+    h.key(KeyCode::Enter);
+    let written = format!("my [balance]((Tree pose)) and [the foot](({foot}))");
+    assert_eq!(h.editor().sections[0].rows[2].text, written);
+
+    // Moving around, only the texts are there, underlined.
+    h.key(KeyCode::Esc);
+    let (x, y, _) = h.find("my balance and the foot");
+    let lines: Vec<bool> = [0, 3, 9, 10, 15]
+        .map(|at| underlined(&h, (x + at, y)))
+        .into();
+    assert_eq!(lines, [false, true, true, false, true]);
+
+    // A click puts the cursor at the same letter of what is stored.
+    h.click_on("the foot", 4);
+    assert_eq!(h.editor().cursor.at, written.find("foot]").unwrap());
+    h.key(KeyCode::Esc);
+    h.right_click_on("the foot", 7);
+    h.key(KeyCode::Enter);
+    assert_eq!(
+        opened(&h),
+        (true, "- keep the tree foot off the knee".into())
+    );
+    h.key(KeyCode::Char('u'));
+    h.right_click_on("balance", 0);
+    h.key(KeyCode::Enter);
+    assert_eq!(h.editor().page, "Tree pose");
+    // It is a linked reference there, and is drawn the same.
+    h.find("my balance and the foot");
+
+    // Search shows the text too, and finds it by the name of the page.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('f'));
+    h.type_text("my tree pose");
+    h.find("my balance and the foot");
+}
+
+/// Files are added in the Mac app. Here their names are shown.
+#[test]
+fn a_file_is_shown_by_its_name() {
+    let mut h = Harness::in_editor();
+    h.type_text("first");
+    h.wait_for_save();
+    let from = h.path.with_extension("dropped");
+    std::fs::write(&from, "plan").unwrap();
+    let db = std::sync::Mutex::new(Db::open(&h.path, PASSWORD).unwrap());
+    let graph = db.lock().unwrap().last_graph().unwrap().id;
+    let file = lv_store::add_file(&db, graph, "Yoga plan.pdf", &from).unwrap();
+    std::fs::remove_file(&from).unwrap();
+    drop(db);
+    let written = lv_core::file_ref_text(file);
+    h.type_text(&format!("\nsee {written}\nlast"));
+
+    // By name while the cursor is elsewhere, as written with it.
+    h.wait_for_save();
+    let (x, y, _) = h.find("Yoga plan.pdf");
+    assert!(underlined(&h, (x, y)), "{}", h.screen());
+    h.key(KeyCode::Up);
+    // In this narrow window it takes two rows.
+    let start = &written[..20];
+    assert!(h.screen().contains(start), "{}", h.screen());
+    h.key(KeyCode::Down);
+
+    // `((file:` offers files, each with its day. Enter writes the reference.
+    h.type_text(" ((file:");
+    let day = log_vault::suggest::day_added(
+        &Db::open(&h.path, PASSWORD).unwrap().files(graph).unwrap()[0],
+    );
+    assert!(h.screen().contains("▶ Yoga plan.pdf"), "{}", h.screen());
+    let (_, _, color) = h.find(&day);
+    assert_eq!(color, h.app.config.border);
+    h.type_text("x");
+    assert!(!h.screen().contains(&day), "{}", h.screen());
+    h.type_text("\x08pl");
+    h.key(KeyCode::Enter);
+    let rows = &h.editor().sections[0].rows;
+    assert!(rows.last().unwrap().text.ends_with(&format!(" {written}")));
+    h.ctrl('z');
+    for _ in 0.." ((file:pl".len() {
+        h.key(KeyCode::Backspace);
+    }
+
+    // Search finds the block by it.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('f'));
+    h.type_text("yoga plan");
+    assert!(h.screen().contains("see Yoga plan.pdf"), "{}", h.screen());
+    h.key(KeyCode::Esc);
+
+    // Deleted, it is shown as written, dim.
+    let mut db = Db::open(&h.path, PASSWORD).unwrap();
+    db.delete_file(graph, file).unwrap();
+    drop(db);
+    let h = h.restarted();
+    let (_, _, color) = h.find(start);
+    assert_eq!(color, h.app.config.border);
+}
+
+/// A small Logseq graph: `practice.edn`, and `assets` with an image, a PDF
+/// and a table.
+const GRAPH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../lv-import/tests/graph");
+
+/// That graph, imported into a new database.
+fn practice() -> Harness {
+    let file = format!("{GRAPH}/practice.edn");
+    let mut h = Harness::importing(Harness::new_path(), Some(file));
+    h.type_text(&format!("{PASSWORD}\t{PASSWORD}\t\n"));
+    h
+}
+
+/// The stored files of the open graph, by name.
+fn stored_files(h: &Harness) -> Vec<lv_store::FileInfo> {
+    let db = Db::open(&h.path, PASSWORD).unwrap();
+    let mut files = db.files(h.editor().graph.id).unwrap();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    files
+}
+
+/// The reference to the stored file called `name`.
+fn file_link(h: &Harness, name: &str) -> String {
+    let files = stored_files(h);
+    let file = files.iter().find(|file| file.name == name).unwrap();
+    lv_core::file_ref_text(file.id)
+}
+
+/// Links to files in `assets` come in as references, and the files with them.
+#[test]
+fn an_import_stores_the_files_it_links_to() {
+    let mut h = practice();
+    assert_eq!(
+        h.editor().alert.as_deref(),
+        Some("Imported 2 pages, 5 blocks, 3 files into \"practice\", 1 file not found")
+    );
+    // Under the names they had. The picture, linked twice, is one file.
+    let sizes = |name: &str| std::fs::metadata(format!("{GRAPH}/assets/{name}")).unwrap();
+    let size = |name: &str| i64::try_from(sizes(name).len()).unwrap();
+    let files = stored_files(&h);
+    let files: Vec<_> = files.iter().map(|f| (&*f.name, f.size, f.blocks)).collect();
+    assert_eq!(
+        files,
+        [
+            ("breath.csv", size("breath_1796515200002_0.csv"), 1),
+            ("tree-pose.png", size("tree-pose_1796515200000_0.png"), 2),
+            ("week_plan.pdf", size("week_plan_1796515200001_0.pdf"), 1),
+        ]
+    );
+    let [breath, tree, plan] =
+        ["breath.csv", "tree-pose.png", "week_plan.pdf"].map(|name| file_link(&h, name));
+    // What is not there, and what is in code, stays as it was written.
+    let journal = format!(
+        "- Tree pose today [tree-pose.png]{tree} calm\n\
+         - the plan: [week plan]{plan} and {breath}\n\
+         - lost ![old.jpg](../assets/old_1796515200003_0.jpg)\n\
+         - written like `![a](../assets/tree-pose_1796515200000_0.png)`"
+    );
+    assert_eq!(h.sections()[0], journal);
+
+    // On screen: the text of a link, or the name of the file.
+    h.key(KeyCode::Esc);
+    h.find("Tree pose today tree-pose.png calm");
+    for text in ["tree-pose.png calm", "week plan and", "breath.csv"] {
+        let (x, y, _) = h.find(text);
+        assert!(underlined(&h, (x, y)), "{text}");
+    }
+
+    // They are found by name, also through the text of a link.
+    h.key(KeyCode::Char('f'));
+    h.type_text("week_plan");
+    h.find("the plan: week plan and breath.csv");
+    h.key(KeyCode::Esc);
+    h.open("Tree pose");
+    assert_eq!(
+        h.sections()[0],
+        format!("- same picture again [slow breath]{tree}")
+    );
+    h.key(KeyCode::Esc);
+    h.find("same picture again slow breath");
+
+    // Opening, changing and saving a page keeps the links whole.
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::End);
+    h.type_text(", and once more");
+    h.wait_for_save();
+    let h = h.restarted();
+    assert_eq!(stored_files(&h)[1].blocks, 2);
+}
+
+/// Without the folder `assets` beside it, an export still comes in.
+#[test]
+fn an_import_without_its_files_keeps_the_links_as_written() {
+    let folder = Harness::new_path().with_extension("graph");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("practice.edn");
+    std::fs::copy(format!("{GRAPH}/practice.edn"), &file).unwrap();
+    // A folder is not a file.
+    std::fs::create_dir_all(folder.join("assets/breath_1796515200002_0.csv")).unwrap();
+    // Into a database that exists.
+    let mut made = Harness::in_editor();
+    made.ctrl('q');
+    let file = file.to_string_lossy().into_owned();
+    let mut h = Harness::importing(made.path.clone(), Some(file));
+    h.type_text(&format!("{PASSWORD}\n"));
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(
+        h.editor().alert.as_deref(),
+        Some("Imported 2 pages, 5 blocks into \"practice\", 4 files not found")
+    );
+    assert_eq!(stored_files(&h), []);
+    let first = "- Tree pose today \
+        ![tree-pose.png](../assets/tree-pose_1796515200000_0.png){:height 120, :width 160} calm\n";
+    assert!(h.sections()[0].starts_with(first), "{}", h.sections()[0]);
+}
+
+/// `[text]((file:id))`: written with the list of files, drawn as the text.
+#[test]
+fn a_link_to_a_file_can_have_its_own_text() {
+    let mut h = practice();
+    let plan = file_link(&h, "week_plan.pdf");
+    h.type_text("\nbefore class: [my plan]((file:");
+    // Every file is offered, each with its day. The most linked comes first.
+    let Some(Offers::Files(files)) = h.editor().suggest.as_ref().map(|s| &s.offers) else {
+        panic!("no files offered:\n{}", h.screen())
+    };
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].name, "tree-pose.png");
+    h.type_text("plan");
+    h.find("▶ week_plan.pdf");
+    h.key(KeyCode::Enter);
+    h.type_text(", then rest");
+    let written = format!("before class: [my plan]{plan}, then rest");
+    let last = |h: &Harness| h.editor().sections[0].rows.last().unwrap().text.clone();
+    assert_eq!(last(&h), written);
+
+    // The block being written in shows it whole. Elsewhere, only the text.
+    assert!(!h.screen().contains("my plan, then"), "{}", h.screen());
+    h.key(KeyCode::Esc);
+    let (x, y, _) = h.find("my plan, then rest");
+    assert!(underlined(&h, (x, y)) && !underlined(&h, (x + 7, y)));
+    // A click after it lands after the whole link.
+    h.click_on("my plan, then rest", 9);
+    assert_eq!(h.editor().cursor.at, written.find("then").unwrap());
+
+    // Cut in the middle, and undone, it is that link again.
+    h.ctrl('a');
+    h.ctrl('k');
+    assert_ne!(last(&h), written);
+    h.ctrl('z');
+    assert_eq!(last(&h), written);
+    h.wait_for_save();
+    assert_eq!(stored_files(&h)[2].blocks, 2);
+
+    // A link to a file is not one the box can open.
+    h.ctrl(']');
+    assert!(h.editor().popup.is_none());
+
+    // Deleted, the text stays, dim. The file stays gone after a restart.
+    let id = lv_core::file_refs(&plan)[0].id;
+    let mut db = Db::open(&h.path, PASSWORD).unwrap();
+    db.delete_file(h.editor().graph.id, id).unwrap();
+    drop(db);
+    let mut h = h.restarted();
+    h.key(KeyCode::Esc);
+    let (_, _, color) = h.find("my plan, then rest");
+    assert_eq!(color, h.app.config.border);
+    assert!(h.sections()[0].ends_with(&written));
+}
+
+/// `l` lists every file, and is the place to delete one.
+#[test]
+fn every_file_is_listed_and_can_be_deleted() {
+    let mut h = practice();
+    let names = |h: &Harness| -> Vec<String> {
+        let list = h.editor().files.as_ref().expect("the list is open");
+        list.files.iter().map(|file| file.name.clone()).collect()
+    };
+    // While you write, `l` is a letter.
+    h.type_text("l");
+    assert!(h.editor().files.is_none());
+    h.key(KeyCode::Backspace);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('l'));
+    let all = names(&h);
+    assert_eq!(all.len(), 3);
+    let row = |h: &Harness, name: &str| {
+        let screen = h.screen();
+        let row = screen.lines().find(|row| row.contains(name)).unwrap();
+        row.to_string()
+    };
+    assert!(row(&h, "tree-pose.png").contains("130 bytes · "));
+    assert!(row(&h, "tree-pose.png").contains(" · in 2 blocks"));
+    assert!(row(&h, "breath.csv").contains("31 bytes · "));
+    assert!(row(&h, "week_plan.pdf").contains(" · in 1 block "));
+
+    // The arrows stop at both ends, and don't move the page under it.
+    let page = h.editor().page.clone();
+    let selected = |h: &Harness| h.editor().files.as_ref().unwrap().selected;
+    for (key, at) in [
+        (KeyCode::Up, 0),
+        (KeyCode::Down, 1),
+        (KeyCode::PageDown, 2),
+        (KeyCode::Down, 2),
+        (KeyCode::PageUp, 0),
+    ] {
+        h.key(key);
+        assert_eq!(selected(&h), at, "{key:?}");
+    }
+    // Keys and clicks of the page do nothing here.
+    for key in ['o', 'g', 'h', 'r', 'x', 'y'] {
+        h.key(KeyCode::Char(key));
+    }
+    h.click(1, 5);
+    h.send(Event::Paste("text".into()));
+    assert!(h.app.options.is_none() && h.editor().popup.is_none());
+    assert_eq!((names(&h), &h.editor().page), (all.clone(), &page));
+
+    // Enter finds the blocks that hold it.
+    let at = all.iter().position(|name| name == "breath.csv").unwrap();
+    for _ in 0..at {
+        h.key(KeyCode::Down);
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.editor().files.is_none());
+    h.find("the plan: week plan and breath.csv");
+    h.key(KeyCode::Esc);
+
+    // d asks first. n and Esc keep the file, and other keys wait.
+    h.key(KeyCode::Char('l'));
+    for _ in 0..at {
+        h.key(KeyCode::Down);
+    }
+    for no in [KeyCode::Char('n'), KeyCode::Esc] {
+        h.key(KeyCode::Char('d'));
+        h.find("Delete \"breath.csv\"?");
+        h.find("1 block points at it. This can't be undone.");
+        h.key(KeyCode::Enter);
+        h.key(KeyCode::Down);
+        assert_eq!(selected(&h), at);
+        h.key(no);
+        assert!(!h.screen().contains("Delete \""), "{}", h.screen());
+        assert_eq!(names(&h), all);
+    }
+    let breath = file_link(&h, "breath.csv");
+    h.key(KeyCode::Char('d'));
+    h.key(KeyCode::Char('y'));
+    assert_eq!(h.editor().alert.as_deref(), Some("Deleted \"breath.csv\""));
+    assert_eq!(names(&h).len(), 2);
+    assert_eq!(stored_files(&h).len(), 2);
+    // Its block is not changed: the reference shows as it is written, dim.
+    h.key(KeyCode::Esc);
+    assert!(h.editor().files.is_none());
+    let (_, _, color) = h.find(&breath[..12]);
+    assert_eq!(color, h.app.config.border);
+    assert!(h.sections()[0].contains(&breath));
+
+    // The last one can go too, and the empty list closes.
+    h.key(KeyCode::Char('l'));
+    h.key(KeyCode::Down);
+    for left in [1, 0] {
+        h.key(KeyCode::Char('d'));
+        h.key(KeyCode::Char('y'));
+        assert_eq!((names(&h).len(), selected(&h)), (left, 0));
+    }
+    h.find("No files yet.");
+    for key in [KeyCode::Down, KeyCode::Enter, KeyCode::Char('d')] {
+        h.key(key);
+    }
+    assert!(h.editor().files.as_ref().is_some_and(|list| !list.asking));
+    h.key(KeyCode::Esc);
+    assert!(h.editor().files.is_none());
+}
+
+/// Keys pressed before the list is there are for the list. A file deleted by
+/// another program meanwhile is said, and nothing else happens.
+#[test]
+fn the_files_list_waits_and_says_what_went_wrong() {
+    let mut h = practice();
+    h.key(KeyCode::Esc);
+    let page = h.editor().page.clone();
+    let mut later = Vec::new();
+    for key in [KeyCode::Char('l'), KeyCode::Down, KeyCode::Char('d')] {
+        later.extend(h.app.update(Event::Key(plain(key))));
+    }
+    work(&mut h, later);
+    let list = h.editor().files.as_ref().unwrap();
+    assert_eq!((list.selected, list.asking), (1, true));
+    assert_eq!(h.editor().page, page);
+
+    let id = list.files[1].id;
+    let graph = h.editor().graph.id;
+    let mut db = Db::open(&h.path, PASSWORD).unwrap();
+    db.delete_file(graph, id).unwrap();
+    drop(db);
+    h.key(KeyCode::Char('y'));
+    let alert = h.editor().alert.as_deref();
+    assert_eq!(alert, Some("That no longer exists"));
+    // It still takes keys.
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('l'));
+    assert_eq!(h.editor().files.as_ref().unwrap().files.len(), 2);
+}
+
+/// Files stay in their graph, and are named wherever a block is shown.
+#[test]
+fn a_file_is_named_in_every_place_that_shows_a_block() {
+    let mut h = practice();
+    let tree = file_link(&h, "tree-pose.png");
+    // In a linked reference, and in the block above one.
+    h.type_text(&format!("\npicture {tree}\n\t[[Mountain pose]] next"));
+    h.wait_for_save();
+    let picture = {
+        let rows = &h.editor().sections[0].rows;
+        rows[rows.len() - 2].id
+    };
+    h.open("Mountain pose");
+    h.find("tree-pose.png");
+    h.find("[[Mountain pose]] next");
+    // In a block reference to that block, which has less room.
+    h.type_text("((picture");
+    h.find("▶ picture tree-pose.png");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.sections()[0], format!("- (({picture}))"));
+    h.key(KeyCode::Esc);
+    h.find("picture tree-pose.png");
+
+    // Another graph has none of them, and the id shows as written there.
+    h.key(KeyCode::Char('g'));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    h.type_text("Evenings\n");
+    assert_eq!(h.editor().graph.name, "Evenings");
+    assert_eq!(stored_files(&h), []);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('l'));
+    h.find("No files yet.");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    h.type_text(&tree);
+    h.type_text(" ((file:");
+    assert!(!h.screen().contains("tree-pose"), "{}", h.screen());
+    h.type_text("\nend");
+    h.wait_for_save();
+    let (_, _, color) = h.find(&tree[..20]);
+    assert_eq!(color, h.app.config.border);
+}
+
+/// A window of any size draws the names of files, however they are cut.
+#[test]
+fn names_of_files_fit_any_window() {
+    let mut h = practice();
+    h.key(KeyCode::Esc);
+    for width in 1..120 {
+        for height in [1, 5, 20] {
+            h.screen_at(width, height);
+        }
+    }
+    // The list of files too, with the question.
+    h.key(KeyCode::Char('l'));
+    for asking in [false, true] {
+        for width in 1..120 {
+            for height in 1..20 {
+                h.screen_at(width, height);
+            }
+        }
+        assert_eq!(h.editor().files.as_ref().unwrap().asking, asking);
+        h.key(KeyCode::Char('d'));
+    }
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Esc);
+    h.type_text("i\n((file:");
+    for width in 1..120 {
+        for height in [1, 5, 9, 20] {
+            h.screen_at(width, height);
+        }
+    }
+}
+
 #[test]
 fn search_finds_pages_and_text() {
     let mut h = Harness::in_editor();
@@ -2568,7 +3060,7 @@ fn links_are_suggested_while_typing() {
 fn names_offered(h: &Harness) -> Option<Vec<String>> {
     match &h.editor().suggest.as_ref()?.offers {
         Offers::Pages(names) => Some(names.clone()),
-        Offers::Blocks(_) => None,
+        _ => None,
     }
 }
 
