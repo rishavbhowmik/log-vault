@@ -2,8 +2,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'page_doc.dart';
-import 'src/rust/api.dart';
+import '../src/rust/api.dart';
+import '../state/blocks_doc.dart';
+import '../state/docs.dart';
 
 /// Asks which link of a block to open, and opens it.
 Future<void> askLink(BuildContext context, Docs docs, BlockRow row) async {

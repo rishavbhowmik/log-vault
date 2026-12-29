@@ -2,7 +2,7 @@
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
-import 'page_doc.dart';
+import '../state/blocks_doc.dart';
 
 RenderEditable? _drawn(BlockRow row) => row.focus.context
     ?.findAncestorStateOfType<EditableTextState>()

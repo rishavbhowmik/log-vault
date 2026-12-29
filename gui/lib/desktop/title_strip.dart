@@ -2,9 +2,8 @@
 // and macOS puts only the red, yellow and green buttons over it.
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
-const _window = MethodChannel('log-vault/window');
+import '../platform/window.dart';
 
 /// Moves the window when it is dragged, as a title bar does.
 class TitleStrip extends StatelessWidget {
@@ -17,6 +16,16 @@ class TitleStrip extends StatelessWidget {
   /// The room at the left for the three buttons.
   static const buttons = 92.0;
 
+  /// With `child` beside the three buttons.
+  static Widget beside(Widget child) => TitleStrip(
+    child: Row(
+      children: [
+        const SizedBox(width: buttons),
+        Expanded(child: child),
+      ],
+    ),
+  );
+
   final double height;
   final Widget? child;
 
@@ -24,7 +33,7 @@ class TitleStrip extends StatelessWidget {
   Widget build(BuildContext context) => GestureDetector(
     behavior: HitTestBehavior.opaque,
     dragStartBehavior: DragStartBehavior.down,
-    onPanStart: (_) => _window.invokeMethod('drag'),
+    onPanStart: (_) => dragWindow(),
     // Not `onDoubleTap`: every button here would wait for a second click.
     onTapUp: (_) => _tapped(),
     child: SizedBox(height: height, child: child),
@@ -36,7 +45,7 @@ class TitleStrip extends StatelessWidget {
     final now = DateTime.now();
     final twice = now.difference(_last) < kDoubleTapTimeout;
     _last = twice ? DateTime(0) : now;
-    if (twice) _window.invokeMethod('doubleClick');
+    if (twice) doubleClickTitle();
   }
 }
 

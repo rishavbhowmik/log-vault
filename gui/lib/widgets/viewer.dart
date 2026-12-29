@@ -2,29 +2,30 @@
 // memory, and no longer than it is shown.
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data' show Float64List;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'pictures.dart';
-import 'src/rust/api.dart';
-import 'title_strip.dart';
+import '../platform/keys.dart';
+import '../platform/pictures.dart';
+import '../src/rust/api.dart';
+import '../state/pictures.dart';
+
+/// Puts the name and the buttons of the viewer in the top of the screen.
+typedef ViewerTop = Widget Function(Widget child);
 
 Future<void> showFile(
   BuildContext context,
   Vault vault,
   String id,
-  String name,
-) => showDialog<void>(
+  String name, {
+  required ViewerTop top,
+}) => showDialog<void>(
   context: context,
   animationStyle: AnimationStyle.noAnimation,
-  builder: (context) => Viewer(vault: vault, id: id, name: name),
+  builder: (context) => Viewer(vault: vault, id: id, name: name, top: top),
 );
-
-/// What the system says about a PDF that is open.
-typedef Pdf = ({int id, List<Size> pages});
 
 class Viewer extends StatefulWidget {
   const Viewer({
@@ -32,11 +33,13 @@ class Viewer extends StatefulWidget {
     required this.vault,
     required this.id,
     required this.name,
+    required this.top,
   });
 
   final Vault vault;
   final String id;
   final String name;
+  final ViewerTop top;
 
   @override
   State<Viewer> createState() => _ViewerState();
@@ -72,7 +75,7 @@ class _ViewerState extends State<Viewer> {
       if (file == null) {
         setState(() => problem = 'This file is too large to show');
       } else if (isPdf(widget.name)) {
-        await openPdf(file);
+        await readPdf(file);
       } else {
         setState(
           () => image = ResizeImage(
@@ -88,41 +91,26 @@ class _ViewerState extends State<Viewer> {
     }
   }
 
-  Future<void> openPdf(Uint8List file) async {
-    final found = await pictureChannel.invokeMapMethod<String, Object?>(
-      'open',
-      {'file': file},
-    );
-    final id = found?['id'] as int?;
-    if (id == null) {
-      if (!mounted) return;
-      final locked = found?['locked'] == true;
-      setState(
-        () => problem = locked
-            ? 'This PDF has a password of its own'
-            : "This PDF can't be read",
-      );
+  Future<void> readPdf(Uint8List file) async {
+    final found = await openPdf(file);
+    final pdf = found.pdf;
+    if (!mounted) {
+      if (pdf != null) closePdf(pdf.id);
       return;
     }
-    final sizes = found!['sizes']! as Float64List;
-    if (!mounted) return close(id);
-    setState(
-      () => pdf = (
-        id: id,
-        pages: [
-          for (var i = 0; i + 1 < sizes.length; i += 2)
-            Size(math.max(1, sizes[i]), math.max(1, sizes[i + 1])),
-        ],
-      ),
-    );
+    setState(() {
+      this.pdf = pdf;
+      if (pdf != null) return;
+      problem = found.locked
+          ? 'This PDF has a password of its own'
+          : "This PDF can't be read";
+    });
   }
-
-  static void close(int id) => pictureChannel.invokeMethod('close', {'id': id});
 
   @override
   void dispose() {
     image?.evict();
-    if (pdf case final pdf?) close(pdf.id);
+    if (pdf case final pdf?) closePdf(pdf.id);
     scroll.dispose();
     sideways.dispose();
     moved.dispose();
@@ -160,7 +148,7 @@ class _ViewerState extends State<Viewer> {
 
   KeyEventResult onKey(FocusNode _, KeyEvent event) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
-    final cmd = HardwareKeyboard.instance.isMetaPressed;
+    final cmd = commandPressed;
     final window = MediaQuery.sizeOf(context).height - 80;
     switch (event.logicalKey) {
       case LogicalKeyboardKey.escape:
@@ -198,10 +186,9 @@ class _ViewerState extends State<Viewer> {
         onKeyEvent: onKey,
         child: Column(
           children: [
-            TitleStrip(
-              child: Row(
+            widget.top(
+              Row(
                 children: [
-                  const SizedBox(width: TitleStrip.buttons),
                   Expanded(
                     child: Text(
                       widget.name,
@@ -212,8 +199,12 @@ class _ViewerState extends State<Viewer> {
                   if (pages != null)
                     Text(pages == 1 ? '1 page' : '$pages pages'),
                   const SizedBox(width: 16),
-                  button(Icons.remove, 'Smaller  ⌘−', () => size(-1)),
-                  button(Icons.add, 'Larger  ⌘+', () => size(1)),
+                  button(
+                    Icons.remove,
+                    'Smaller  $commandSign−',
+                    () => size(-1),
+                  ),
+                  button(Icons.add, 'Larger  $commandSign+', () => size(1)),
                   button(
                     Icons.close,
                     'Close  Esc',
@@ -324,17 +315,16 @@ class _PdfPageState extends State<PdfPage> {
 
   Future<void> draw() async {
     final sharp = MediaQuery.devicePixelRatioOf(context);
-    final drawn = await pictureChannel
-        .invokeMapMethod<String, Object?>('page', {
-          'id': widget.pdf,
-          'index': widget.index,
-          'width': (widget.width * sharp).round(),
-        });
+    final drawn = await drawPage(
+      widget.pdf,
+      index: widget.index,
+      width: (widget.width * sharp).round(),
+    );
     if (drawn == null || !mounted) return;
     ui.decodeImageFromPixels(
-      drawn['pixels']! as Uint8List,
-      drawn['width']! as int,
-      drawn['height']! as int,
+      drawn.pixels,
+      drawn.width,
+      drawn.height,
       ui.PixelFormat.bgra8888,
       (image) {
         if (!mounted) return image.dispose();

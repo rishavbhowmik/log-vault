@@ -1,10 +1,10 @@
 // The small list under the cursor while a link is typed.
 import 'package:flutter/material.dart';
 
+import '../src/rust/api.dart' show LinkKind;
+import '../state/blocks_doc.dart';
 import 'files.dart';
-import 'page_doc.dart';
 import 'pictures.dart';
-import 'src/rust/api.dart' show LinkKind;
 
 class SuggestBox extends StatefulWidget {
   const SuggestBox({super.key, required this.doc, required this.child});

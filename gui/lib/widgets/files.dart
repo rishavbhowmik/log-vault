@@ -1,10 +1,10 @@
 // The list of every stored file. It is the only place to delete one.
 import 'package:flutter/material.dart';
 
-import 'journal.dart' show dayName;
-import 'page_doc.dart';
+import '../src/rust/api.dart';
+import '../state/days.dart';
+import '../state/docs.dart';
 import 'pictures.dart';
-import 'src/rust/api.dart';
 
 class FileList extends StatefulWidget {
   const FileList({super.key, required this.docs});

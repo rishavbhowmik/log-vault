@@ -1,12 +1,13 @@
-// Files dragged into the window. The window itself (MainFlutterWindow.swift)
-// tells where they are; they are stored in the database, and a block points
+// Files dragged into the window. They are stored in the database, and a block points
 // at each of them.
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 
-import 'page_doc.dart';
-import 'src/rust/api.dart';
+import '../platform/drops.dart';
+import '../src/rust/api.dart';
+import '../state/blocks_doc.dart';
+import '../state/docs.dart';
+import '../state/page_doc.dart';
 
 /// A place where files can be dropped. It is marked while they are over it.
 class DropTarget extends StatelessWidget {
@@ -55,50 +56,33 @@ class DropArea extends StatefulWidget {
 }
 
 class _DropAreaState extends State<DropArea> {
-  static const channel = MethodChannel('log-vault/drops');
-
   Docs get docs => widget.docs;
 
   @override
   void initState() {
     super.initState();
-    channel.setMethodCallHandler(heard);
+    listenForDrops(
+      over: (at) => docs.over.value = find(at),
+      out: () => docs.over.value = null,
+      drop: (at, files) {
+        docs.over.value = null;
+        final place = find(at);
+        if (place == null) return;
+        docs.adding = docs.adding.then((_) => add(place, files));
+      },
+    );
   }
 
   @override
   void dispose() {
-    channel.setMethodCallHandler(null);
+    stopDrops();
     super.dispose();
   }
 
-  Future<void> heard(MethodCall call) async {
-    switch (call.method) {
-      case 'over':
-        docs.over.value = find(call.arguments as List);
-      case 'out':
-        docs.over.value = null;
-      case 'drop':
-        docs.over.value = null;
-        final drop = call.arguments as Map;
-        final place = find(drop['at'] as List);
-        if (place == null) return;
-        final files = [
-          for (final [String path, String name] in drop['files'] as List)
-            (path: path, name: name),
-        ];
-        docs.adding = docs.adding.then((_) => add(place, files));
-    }
-  }
-
   /// What is at this place of the window.
-  DropPlace? find(List at) {
-    final [x as num, y as num] = at;
+  DropPlace? find(Offset at) {
     final hit = HitTestResult();
-    WidgetsBinding.instance.hitTestInView(
-      hit,
-      Offset(x.toDouble(), y.toDouble()),
-      View.of(context).viewId,
-    );
+    WidgetsBinding.instance.hitTestInView(hit, at, View.of(context).viewId);
     for (final entry in hit.path) {
       if (entry.target case RenderMetaData(:final DropPlace metaData)) {
         return metaData.doc.loaded ? metaData : null;
@@ -109,10 +93,7 @@ class _DropAreaState extends State<DropArea> {
 
   /// Stores the files, then points at them: each in a block of its own, but
   /// the first one at the end of the block it was dropped on.
-  Future<void> add(
-    DropPlace place,
-    List<({String path, String name})> files,
-  ) async {
+  Future<void> add(DropPlace place, List<DroppedFile> files) async {
     var (:doc, :row) = place;
     // The page stays in memory until all are in.
     final page = doc is PageDoc && !doc.disposed ? docs.use(doc.name) : null;

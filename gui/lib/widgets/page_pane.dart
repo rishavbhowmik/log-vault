@@ -1,11 +1,13 @@
 // How a page looks: its title, and its blocks below each other.
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
+import '../platform/keys.dart';
+import '../state/blocks_doc.dart';
+import '../state/page_doc.dart';
+import 'block_keys.dart';
 import 'block_menu.dart';
 import 'drops.dart';
-import 'page_doc.dart';
 import 'pictures.dart';
 import 'suggest_box.dart';
 
@@ -339,8 +341,6 @@ class Blocks extends StatelessWidget {
     child: field,
   );
 
-  static bool get _cmd => HardwareKeyboard.instance.isMetaPressed;
-
   Widget field(BlockRow row) => TextField(
     controller: row.text,
     focusNode: row.focus,
@@ -357,7 +357,7 @@ class Blocks extends StatelessWidget {
     // A click with Cmd opens the link it is on.
     onTapAlwaysCalled: true,
     onTap: () {
-      if (!_cmd) return;
+      if (!commandPressed) return;
       final link = row.text.linkAt(row.text.selection.end);
       if (link != null) doc.docs.follow(link);
     },

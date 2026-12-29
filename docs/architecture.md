@@ -27,6 +27,17 @@ lv-edn      pure: reads and prints EDN, the format Logseq exports. No dependenci
 | `ui` | Draws the state. Never changes it. |
 | `main` | Terminal setup and the loop: draw with `ui`, give each event to `update`, send the work to the worker, which runs `desktop`. |
 
+**The Mac app** is in `gui/`: Flutter, over the same `lv-store` and the same rules for text and blocks. `gui/rust` is the bridge between them. Its Dart code, `gui/lib`, is in parts so that another system can use most of it:
+
+| Folder | Job |
+|---|---|
+| `platform` | The only place that talks to the system: pictures and PDFs, dropped files, the window, the Cmd key, where the Rust library is. Another system needs its own. |
+| `state` | Open pages, saving, undo, suggestions, what is open and the way back. It doesn't know the layout. |
+| `widgets` | What is on screen on any system: blocks, the journal, lists, search, the viewer, and the keys in a block. |
+| `desktop` | The window: the strip at the top and the bar on the right. A phone gets a layout of its own. |
+
+`state` and `platform` never import `widgets` or `desktop`, and `widgets` never imports `desktop`.
+
 ## Never frozen
 Three threads, joined by channels:
 - **main** handles events and draws

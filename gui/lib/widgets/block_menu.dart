@@ -2,9 +2,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/keys.dart';
+import '../src/rust/api.dart' show LinkKind, LinkSpan;
+import '../state/blocks_doc.dart';
 import 'link_box.dart';
-import 'page_doc.dart';
-import 'src/rust/api.dart' show LinkKind, LinkSpan;
 
 class BlockMenu extends StatefulWidget {
   const BlockMenu({super.key, required this.doc, required this.child});
@@ -97,9 +98,17 @@ class BlockMenuState extends State<BlockMenu> {
           item('Edit link text…', () => editLabel(row, link)),
         const Divider(height: 9),
       ],
-      item('Cut', some ? () => doc.cut(row, selection) : null, '⌘X'),
-      item('Copy', some ? () => doc.copy(row, selection) : null, '⌘C'),
-      item('Paste', () => doc.paste(row, selection), '⌘V'),
+      item(
+        'Cut',
+        some ? () => doc.cut(row, selection) : null,
+        '${commandSign}X',
+      ),
+      item(
+        'Copy',
+        some ? () => doc.copy(row, selection) : null,
+        '${commandSign}C',
+      ),
+      item('Paste', () => doc.paste(row, selection), '${commandSign}V'),
       const Divider(height: 9),
       item(
         'Copy block reference',
@@ -110,7 +119,7 @@ class BlockMenuState extends State<BlockMenu> {
         row.text.text.trim().isEmpty ? null : () => doc.docs.zoom(row),
         '⌃B',
       ),
-      item('Next task state', () => doc.nextTask(row), '⌘↩'),
+      item('Next task state', () => doc.nextTask(row), '$commandSign↩'),
       const Divider(height: 9),
       item(
         'Indent',

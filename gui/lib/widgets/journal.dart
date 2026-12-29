@@ -7,7 +7,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 
-import 'page_doc.dart';
+import '../state/days.dart';
+import '../state/docs.dart';
+import '../state/navigation.dart' show JournalView;
+import '../state/page_doc.dart';
 import 'page_pane.dart';
 
 class Journal extends StatefulWidget {
@@ -28,10 +31,9 @@ class Journal extends StatefulWidget {
   State<Journal> createState() => JournalState();
 }
 
-class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
-  /// A hundred years back. A day costs nothing until it is near.
-  static const days = 36500;
-
+class JournalState extends State<Journal>
+    with SingleTickerProviderStateMixin
+    implements JournalView {
   /// How far a day must be pulled, as a part of the window, to let it go.
   static const pull = 0.18;
 
@@ -62,6 +64,7 @@ class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
   int settled = 0;
 
   /// The page of the day at rest.
+  @override
   String get name => dayName(dateOf(settled));
 
   DateTime dateOf(int day) {
@@ -93,6 +96,7 @@ class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
       pages.position.jumpTo(pixels.clamp(0.0, pages.position.maxScrollExtent));
 
   /// Goes to a day: a neighbour slides in, any other is just there.
+  @override
   void show(int day, {bool slowly = true, VoidCallback? then}) {
     motion.stop();
     _then = then;
@@ -254,7 +258,7 @@ class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
       }
       wheel = wheel * move < 0 ? move : wheel + move;
       final day = settled + wheel.sign.toInt();
-      if (wheel.abs() < wheelTurn || day < 0 || day >= days) return;
+      if (wheel.abs() < wheelTurn || day < 0 || day >= journalDays) return;
       wheel = 0;
       slide(day, 0);
     });
@@ -291,7 +295,7 @@ class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
           physics: const NeverScrollableScrollPhysics(),
           // Builds the day before and after, too.
           allowImplicitScrolling: true,
-          itemCount: days,
+          itemCount: journalDays,
           itemBuilder: (context, day) => KeepView(
             child: Day(
               key: ValueKey(day),
@@ -389,6 +393,3 @@ class _DayState extends State<Day> {
     physics: const HeldScrollPhysics(),
   );
 }
-
-/// The name of a day's journal: `2026-12-29`.
-String dayName(DateTime date) => date.toIso8601String().substring(0, 10);

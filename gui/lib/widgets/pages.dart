@@ -1,7 +1,7 @@
 // The list of every page that is not a journal, A→Z.
 import 'package:flutter/material.dart';
 
-import 'page_doc.dart';
+import '../state/docs.dart';
 
 class PageList extends StatefulWidget {
   const PageList({super.key, required this.docs});

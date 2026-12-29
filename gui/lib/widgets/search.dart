@@ -4,9 +4,10 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'page_doc.dart';
+import '../src/rust/api.dart';
+import '../state/docs.dart';
+import '../state/pictures.dart';
 import 'pictures.dart';
-import 'src/rust/api.dart';
 
 /// Where to go: a page, or a block on it and a place in its text.
 typedef Place = ({String page, String? block, int? at});
