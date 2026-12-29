@@ -38,9 +38,13 @@ Completed? complete({
 String? withLabel({required String link, required String label}) =>
     RustLib.instance.api.crateApiWithLabel(link: link, label: label);
 
-/// `Enter`: a new block below, or one level up in an empty nested block.
-Changed? enter({required List<PageBlock> blocks, required int row}) =>
-    RustLib.instance.api.crateApiEnter(blocks: blocks, row: row);
+/// `Enter` at `at`: breaks the block in two, or puts a new one above or
+/// below. An empty nested block goes one level up.
+Changed? enter({
+  required List<PageBlock> blocks,
+  required int row,
+  required int at,
+}) => RustLib.instance.api.crateApiEnter(blocks: blocks, row: row, at: at);
 
 /// A new block right below the one at `row`.
 Changed? openBelow({required List<PageBlock> blocks, required int row}) =>

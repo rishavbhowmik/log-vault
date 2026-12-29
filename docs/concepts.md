@@ -28,7 +28,7 @@ A page is a tree of blocks, one database row each. The `- ` in front of a block 
 
 | You press | What happens |
 |---|---|
-| `Enter` | A new empty block on the row right below: the first child if the block has children, otherwise the next sibling. (A sibling there would take the children over.) The text is **not** split, wherever the cursor is. In a nested block that is still empty, the block goes one level up instead. |
+| `Enter` | The block breaks in two at the cursor. The text after the cursor goes to a new block on the row right below: the first child if the block has children, otherwise the next sibling. (A sibling there would take the children over.) At the end of the text the new block is empty. At the start, a new empty block goes above. In a nested block that is still empty, the block goes one level up instead. |
 | `Backspace` at the start of a block | It joins the block above. Its children stay. |
 
 (`Shift+Enter`, `Tab` / `Shift+Tab` and `Delete` at the end of a block: the manual, *Writing (EDIT mode)*.)
@@ -155,8 +155,9 @@ The pages list never loads the whole graph: it fetches one name per row on scree
 ### Making and changing blocks
 | Key | Rule |
 |---|---|
-| `Enter` | An empty block on the row right below, with the cursor in it: the first child if the block has children, otherwise the next sibling. The text is never split. |
-| `Enter` in an empty nested block | The block goes one level up, with its children, as with `Shift+Tab`. Pressed again and again, it goes up to the top level of its box; from there on `Enter` makes new blocks. A block with only white space is empty. Not if a sibling comes after the block: that one would become its child. Then `Enter` makes a new block, as always. |
+| `Enter` | The text after the cursor goes to a new block on the row right below, with the cursor at its start: the first child if the block has children, otherwise the next sibling. At the end of the text that block is empty. Next to a line break, the break is used up, so no empty line is left. A reference to a block or a file is never broken: inside one, the break is after it. Selected text is removed first. |
+| `Enter` at the start of a block with text | An empty block above, on the same level. The cursor stays with the text, which keeps its block, so references to it and its children stay too. |
+| `Enter` in an empty nested block | The block goes one level up, with its children, as with `Shift+Tab`. Pressed again and again, it goes up to the top level of its box; from there on `Enter` makes new blocks. A block with only white space is empty. Not if a sibling comes after the block: that one would become its child. Then `Enter` makes a new block below. |
 | `Shift+Enter` (`Alt+Enter`, `Ctrl-J`) | A line break at the cursor. |
 | `Tab` | The block goes one level deeper, with all its children. It becomes the last child of the block above it at its own level. Not possible for the first block of a box, or a block already one level deeper than the block above. |
 | `Shift+Tab` | The block goes one level up, with its children. Not possible at the top level. Its later siblings stay where they are, so they become its children. |
@@ -219,7 +220,7 @@ Block after:    - top x
 (Why it is built this way: *Undo and redo*, below.)
 - **A run of edits is one step:** several characters typed in a row, or several presses of `Backspace`.
 - **A run ends** when you pause for about 0.8 seconds, move the cursor (keys or mouse), move into another box, change from typing to deleting or back, or leave the page.
-- **Changes to the blocks are one step each:** `Enter`, `Tab`, `Shift+Tab`, a join. With no text selected, so are a typed `- `, a paste and a line break. With text selected, removing it is a step of its own.
+- **Changes to the blocks are one step each:** `Tab`, `Shift+Tab`, a join. With no text selected, so are `Enter`, a typed `- `, a paste and a line break. With text selected, removing it is a step of its own.
 - **A step holds** only the blocks that changed, as they were and as they became, and the cursor before and after. Unchanged blocks before and after the change are not copied.
 - **Undo** puts the old blocks back and the cursor where it was before the edit. **Redo** puts the new blocks back and the cursor where it was after.
 - **A new edit after an undo** clears what could be redone.
@@ -563,7 +564,7 @@ Every block has an id: a UUID, such as `6b15846e-7042-4fae-a3b3-ab01d6725f89`. I
 | You do | The id |
 |---|---|
 | Type, `Tab`, `Shift+Tab` | stays |
-| `Enter`, a typed `- ` on a later line | the old block keeps its own, the new block gets a new one |
+| `Enter`, a typed `- ` on a later line | the old block keeps its own, the new block gets a new one. The old one is the one with the text before the cursor, or at the start of a block the one with all of it |
 | Join two blocks | the upper one keeps its own, the lower one's is gone |
 | Undo, redo | every block has the id it had, even if its deletion was already saved |
 | Paste | new ids. If the paste starts with a block and goes into an empty block with nothing under it, its first block keeps the id of that empty block |

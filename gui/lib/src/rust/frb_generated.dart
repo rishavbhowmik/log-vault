@@ -225,7 +225,11 @@ abstract class RustLibApi extends BaseApi {
 
   String crateApiDefaultDatabase();
 
-  Changed? crateApiEnter({required List<PageBlock> blocks, required int row});
+  Changed? crateApiEnter({
+    required List<PageBlock> blocks,
+    required int row,
+    required int at,
+  });
 
   String crateApiFileReference({required String id});
 
@@ -1366,13 +1370,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "default_database", argNames: []);
 
   @override
-  Changed? crateApiEnter({required List<PageBlock> blocks, required int row}) {
+  Changed? crateApiEnter({
+    required List<PageBlock> blocks,
+    required int row,
+    required int at,
+  }) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_list_page_block(blocks, serializer);
           sse_encode_u_32(row, serializer);
+          sse_encode_u_32(at, serializer);
           return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
         },
         codec: SseCodec(
@@ -1380,14 +1389,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: null,
         ),
         constMeta: kCrateApiEnterConstMeta,
-        argValues: [blocks, row],
+        argValues: [blocks, row, at],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiEnterConstMeta =>
-      const TaskConstMeta(debugName: "enter", argNames: ["blocks", "row"]);
+  TaskConstMeta get kCrateApiEnterConstMeta => const TaskConstMeta(
+    debugName: "enter",
+    argNames: ["blocks", "row", "at"],
+  );
 
   @override
   String crateApiFileReference({required String id}) {

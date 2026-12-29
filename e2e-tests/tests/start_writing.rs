@@ -71,10 +71,29 @@ fn writing() {
     // It saves by itself shortly after the typing stops.
     app.wait_stored(GRAPH, &page, written);
 
-    // Backspace at the start of a block joins it to the block above. Undo
-    // takes the join back, redo makes it again.
+    // Enter in a text breaks the block in two. At the start of one it puts an
+    // empty block above.
     app.key("Enter");
     app.type_text("next time");
+    for _ in 0..4 {
+        app.key("Left");
+    }
+    app.key("Enter");
+    app.see("- time");
+    app.key("Ctrl+Z");
+    app.see("- next time");
+    app.key("Home");
+    app.key("Enter");
+    app.key("Up");
+    app.type_text("above");
+    app.see("- above");
+    app.see("- next time");
+    app.key("Ctrl+Z");
+    app.key("Ctrl+Z");
+    app.gone("- above");
+
+    // Backspace at the start of a block joins it to the block above. Undo
+    // takes the join back, redo makes it again.
     app.key("Home");
     app.key("Backspace");
     app.see("slow is steadynext time");

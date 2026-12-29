@@ -1497,9 +1497,10 @@ fn wire__crate__api__enter_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_blocks = <Vec<crate::api::PageBlock>>::sse_decode(&mut deserializer);
             let api_row = <u32>::sse_decode(&mut deserializer);
+            let api_at = <u32>::sse_decode(&mut deserializer);
             deserializer.end();
             transform_result_sse::<_, ()>((move || {
-                let output_ok = Ok::<_, ()>(crate::api::enter(api_blocks, api_row))?;
+                let output_ok = Ok::<_, ()>(crate::api::enter(api_blocks, api_row, api_at))?;
                 std::result::Result::Ok(output_ok)
             })())
         },

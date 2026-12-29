@@ -58,7 +58,7 @@ Each block is a row you type into. The `- ` in front is drawn for you: don't typ
 
 | Key | Action |
 |---|---|
-| `Enter` | a new block below. In a nested block that is still empty: one level up, unless another block of its level comes after it |
+| `Enter` | break the block in two at the cursor: the text after it goes to a new block below. At the end, a new empty block below; at the start, a new empty block above. In a nested block that is still empty: one level up, unless another block of its level comes after it |
 | `Shift+Enter` | a new line in the same block (also `Alt+Enter` or `Ctrl-J`, if your terminal can't tell `Shift+Enter` from `Enter`) |
 | `Tab` / `Shift+Tab` | the block and its children one level deeper / back |
 | `Backspace` at the start of a block | join it to the block above |

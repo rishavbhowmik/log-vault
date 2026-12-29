@@ -1501,10 +1501,12 @@ impl Editor {
             // Shift+Enter from Enter, so Alt+Enter and Ctrl-J do the same.
             KeyCode::Enter if shift || alt => self.insert("\n"),
             KeyCode::Char('j') if ctrl => self.insert("\n"),
-            KeyCode::Enter => self.edit(Kind::Structure, |rows, cursor| {
-                cursor.row = outline::enter(rows, cursor.row);
-                cursor.at = 0;
-            }),
+            KeyCode::Enter => {
+                self.delete_selection();
+                self.edit(Kind::Structure, |rows, cursor| {
+                    (cursor.row, cursor.at) = outline::enter(rows, cursor.row, cursor.at);
+                });
+            }
             // Only when the block can move: nothing changed is nothing to save.
             KeyCode::Tab | KeyCode::BackTab => {
                 let Place { section, row, .. } = self.cursor;

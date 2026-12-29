@@ -185,10 +185,8 @@ class LinkedBox extends StatelessWidget {
                     child: Align(
                       alignment: Alignment.centerLeft,
                       child: InkWell(
-                        onTap: () => one.docs.onOpen(
-                          one.source,
-                          block: one.rows.first.id,
-                        ),
+                        onTap: () =>
+                            one.docs.onOpen(one.source, block: one.block),
                         child: Text(
                           one.source,
                           style: TextStyle(color: theme.colorScheme.primary),

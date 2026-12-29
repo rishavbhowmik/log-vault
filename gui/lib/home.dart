@@ -168,7 +168,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Opens a block alone.
   Future<void> zoom(String block) async {
-    if (docs.view?.rows.first.id == block) {
+    if (docs.view?.block == block) {
       return tell('This block is already open');
     }
     final mine = ++going;

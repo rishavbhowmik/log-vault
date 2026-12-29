@@ -245,11 +245,13 @@ pub fn with_label(link: String, label: String) -> Option<String> {
     lv_core::with_label(&link, &label)
 }
 
-/// `Enter`: a new block below, or one level up in an empty nested block.
+/// `Enter` at `at`: breaks the block in two, or puts a new one above or
+/// below. An empty nested block goes one level up.
 #[flutter_rust_bridge::frb(sync)]
-pub fn enter(blocks: Vec<PageBlock>, row: u32) -> Option<Changed> {
+pub fn enter(blocks: Vec<PageBlock>, row: u32, at: u32) -> Option<Changed> {
     change(blocks, row, |rows, row| {
-        Some((outline::enter(rows, row), 0))
+        let at = from_dart(&rows[row].text, at);
+        Some(outline::enter(rows, row, at))
     })
 }
 

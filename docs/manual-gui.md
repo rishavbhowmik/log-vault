@@ -41,7 +41,7 @@ Each block is a row with a dot. Click in a block to write in it. Click the empty
 
 | Key | Action |
 |---|---|
-| `Enter` | a new block below. In a nested block that is still empty: one level up, unless another block of its level comes after it |
+| `Enter` | break the block in two at the cursor: the text after it goes to a new block below. At the end, a new empty block below; at the start, a new empty block above. In a nested block that is still empty: one level up, unless another block of its level comes after it |
 | `Shift+Enter` (also `Alt+Enter`, `Ctrl-J`) | a new line in the same block |
 | `- ` at the start of a later line | that line and those after it become a new block below |
 | `Tab` / `Shift+Tab` | the block and its children one level deeper / back |

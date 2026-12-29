@@ -872,7 +872,14 @@ abstract class BlocksDoc extends ChangeNotifier {
   void move(int index, {required bool deeper}) =>
       shape(moved(index, deeper: deeper), at: rows[index].text.selection.end);
 
-  void enter(int index) => shape(rust.enter(blocks: blocks, row: index));
+  void enter(BlockRow row) {
+    final selected = row.text.selection;
+    if (!selected.isValid) return;
+    // What is selected makes room first, as a step of its own.
+    if (!selected.isCollapsed) put(row, selected, '');
+    final at = selected.start;
+    shape(rust.enter(blocks: blocks, row: rows.indexOf(row), at: at));
+  }
 
   void joinUp(int index) => shape(rust.joinUp(blocks: blocks, row: index));
 
@@ -1144,7 +1151,7 @@ abstract class BlocksDoc extends ChangeNotifier {
       case LogicalKeyboardKey.keyJ when ctrl:
         breakLine(row);
       case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter:
-        enter(index);
+        enter(row);
       case LogicalKeyboardKey.keyK when ctrl:
         deleteToLineEnd(row);
       case LogicalKeyboardKey.home:
@@ -1240,12 +1247,17 @@ class PageDoc extends BlocksDoc {
     final found = await vault.loadLinked(name: name, limit: linkedLimit);
     await docs.know(found.first.expand((one) => one.blocks));
     if (disposed) return;
-    final old = {for (final doc in linked) doc.roots.first.toInt(): doc};
-    final next = [
+    // A box can hold more blocks than the one it is for: those made in it.
+    final old = {
+      for (final doc in linked)
+        for (final root in doc.roots) root.toInt(): doc,
+    };
+    // Each box once, also when two of its blocks link here.
+    final next = {
       for (final one in found.first)
-        old.remove(one.roots.first.toInt()) ?? LinkedDoc(docs, one, steps),
-    ];
-    for (final doc in old.values) {
+        old[one.roots.first.toInt()] ?? LinkedDoc(docs, one, steps),
+    }.toList();
+    for (final doc in linked.where((doc) => !next.contains(doc)).toList()) {
       if (keep || doc.dirty) {
         next.insert(linked.indexOf(doc).clamp(0, next.length), doc);
       } else {
@@ -1311,9 +1323,16 @@ class LinkedDoc extends BlocksDoc {
   LinkedDoc(super.docs, LinkedBlocks found, this.steps)
     : source = found.source,
       above = found.above,
+      _first = found.blocks.first.id,
       roots = found.roots {
     start(found.blocks);
   }
+
+  final String _first;
+
+  /// The block the box is for. Another one can be above it by now.
+  String get block =>
+      rows.any((row) => row.id == _first) ? _first : rows.first.id;
 
   @override
   final Steps steps;
@@ -1331,7 +1350,7 @@ class LinkedDoc extends BlocksDoc {
 
   @override
   Future<List<PageBlock>?> read() async {
-    final found = await vault.reloadLinked(block: rows.first.id);
+    final found = await vault.reloadLinked(block: block);
     if (found == null || found.source != source) return null;
     above = found.above;
     roots = found.roots;

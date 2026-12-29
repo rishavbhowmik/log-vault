@@ -1647,8 +1647,26 @@ fn blocks_are_typed_without_markers() {
         "- standup\n  - ask [[Alice]]\n    about rent\n- milk"
     );
 
-    // Enter never splits a block, wherever the cursor is.
+    // Enter breaks a block at the cursor. Selected text goes first.
+    let texts = |h: &Harness| -> Vec<String> {
+        let rows = h.editor().sections[0].rows[2..].iter();
+        rows.map(|row| row.text.clone()).collect()
+    };
+    h.key(KeyCode::Left);
+    h.with(KeyModifiers::SHIFT, KeyCode::Left);
+    h.type_text("\n");
+    assert_eq!(texts(&h), ["mi", "k"]);
+    h.ctrl('z');
+    h.ctrl('z');
+    assert_eq!(texts(&h), ["milk"]);
+    // At the start, an empty block goes above. The cursor stays with the text.
     h.key(KeyCode::Home);
+    h.type_text("\noat");
+    assert_eq!(texts(&h), ["", "oatmilk"]);
+    h.ctrl('z');
+    h.ctrl('z');
+    // At the end, it goes below.
+    h.key(KeyCode::End);
     h.type_text("\neggs");
     assert_eq!(
         own(&h),
@@ -1656,11 +1674,12 @@ fn blocks_are_typed_without_markers() {
     );
 
     // Up and Down walk lines, then blocks. On a block with children, Enter
-    // opens its first child: the row right below.
+    // at the end opens its first child: the row right below.
     for _ in 0..4 {
         h.key(KeyCode::Up);
     }
     assert_eq!(h.editor().cursor.row, 0);
+    h.key(KeyCode::End);
     h.type_text("\nfirst");
     assert!(own(&h).starts_with("- standup\n  - first\n  - ask [[Alice]]\n    about rent"));
 
