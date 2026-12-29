@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use lv_core::{Block, STATES, Uuid, block_refs, file_refs, is_journal_name, moved, name_key};
 use lv_import::logseq::{file_name, link_files};
 use lv_store::{
-    BlockOffers, Db, Error, FileInfo, GraphInfo, Id, ImportOutcome, LinkedRef, NewFile, PageInfo,
-    PageView,
+    BlockOffers, Db, Error, FileInfo, GraphInfo, Id, ImportOutcome, InUse, LinkedRef, NewFile,
+    PageInfo, PageView,
 };
 use zeroize::Zeroizing;
 
@@ -292,6 +292,8 @@ pub enum Reply {
 pub struct Backend {
     today: String,
     db: Option<Db>,
+    /// Keeps others out while the database is open.
+    in_use: Option<InUse>,
     graph: Id,
     /// The page open in the editor. It is never removed while open.
     open: String,
@@ -315,6 +317,7 @@ impl Backend {
             open: today.clone(),
             today,
             db: None,
+            in_use: None,
             graph: 0,
             bindings: HashMap::new(),
             referred: HashSet::new(),
@@ -496,7 +499,13 @@ impl Backend {
         password: &str,
         import: Option<(String, String)>,
     ) -> lv_store::Result<Reply> {
-        self.db = Some(Db::open(&expand(path), password)?);
+        let path = expand(path);
+        // Its own lock, from a try before this one.
+        self.in_use = None;
+        // Without a file there is nothing to lock, and `open` says so.
+        let in_use = path.is_file().then(|| InUse::take(&path)).transpose()?;
+        self.db = Some(Db::open(&path, password)?);
+        self.in_use = in_use;
         self.graph = self.db()?.last_graph()?.id;
         let Some((file, name)) = import else {
             return self.session();
@@ -530,7 +539,9 @@ impl Backend {
             Ok(read) => read,
             Err(message) => return Ok(Reply::Session(Err(message))),
         };
-        self.db = Some(Db::create(&expand(path), password, graph)?);
+        let path = expand(path);
+        self.db = Some(Db::create(&path, password, graph)?);
+        self.in_use = Some(InUse::take(&path)?);
         self.graph = self.db()?.last_graph()?.id;
         let Some(export) = read else {
             return self.session();

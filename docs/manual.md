@@ -1,7 +1,7 @@
 # Manual
 
 ## Start
-`log-vault` uses one file: `~/.local/share/log-vault/log-vault.db` (or `$XDG_DATA_HOME/log-vault/log-vault.db`). The start screen shows it.
+`log-vault` uses one file: `~/.local/share/log-vault/log-vault.db` (or `$XDG_DATA_HOME/log-vault/log-vault.db`). The start screen shows it. The Mac app (`docs/manual-gui.md`) uses the same file; only one of the two can have it open.
 
 **First time** (no file yet): Create database.
 1. Type a password (8+ characters), `Enter`, the same again, `Enter`, and a name for your first graph.
@@ -237,7 +237,7 @@ The lists load only the rows you can see. The arrows still reach every page, and
 | `d` | delete it: `y` deletes, `n` or `Esc` cancels. This can't be undone |
 | `Esc` | close |
 
-A file stays until you delete it here (or in the Mac app). The blocks that point at it are not changed: they show `((file:id))` dim. You can't open a file yet.
+A file stays until you delete it here (or in the Mac app). The blocks that point at it are not changed: they show `((file:id))` dim. You can't open a file here; the Mac app shows images and PDFs.
 
 ### Rename and merge
 1. Open the page. In NAV mode, press `r`.
@@ -342,6 +342,7 @@ Making the terminal send Ctrl-Z for `Cmd+Z` (written from the terminals' docs, n
 | You see | Meaning |
 |---|---|
 | `Wrong password, or not a log-vault database` | The file can't be decrypted with that password. |
+| `This database is already open in another log-vault` | Another window of the terminal app, or the Mac app, has it open. Quit that one, then type the password again. |
 | `Enter a name` | A page or graph name was left empty. |
 | `Names can't hold [[ or ]], or start with [ or end with ]` | A page name that could not be written as a link. `a]b` is fine; `a]` is not. |
 | `This database was made by an older log-vault. Create a new one and import again.` | The file was made by another version of log-vault. It is not changed. Move it aside, create a new database, and import your Logseq export again. |

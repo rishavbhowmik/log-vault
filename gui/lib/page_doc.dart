@@ -1,6 +1,7 @@
 // Open pages: their blocks, undo and saving. Nothing here knows how they look.
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -9,17 +10,22 @@ import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show Int64List;
 
+import 'caret.dart';
+import 'pictures.dart';
+import 'src/rust/api.dart' as rust;
 import 'src/rust/api.dart';
 
-/// A text field's text. Links have another colour, and a reference to a block
-/// is shown as the first line of that block.
+/// A text field's text. Links have another colour, a reference to a block is
+/// shown as the first line of that block, and one to a file as its name. A link
+/// with its own text, `[text]((…))`, is shown as that text.
 ///
 /// Such a reference looks the same whether the block is written in or not, so
 /// no line moves when the cursor comes. For the cursor it is one character.
 class LinkedText extends TextEditingController {
   LinkedText(this.targets, {super.text});
 
-  /// What the references show, by the id of the block. See [Docs.targets].
+  /// What the references show, by the id of the block or file. See
+  /// [Docs.targets].
   final ValueNotifier<Map<String, String>> targets;
 
   String? _read;
@@ -37,7 +43,9 @@ class LinkedText extends TextEditingController {
 
   static List<LinkSpan> linksIn(String text) =>
       // Nearly every text: nothing to look for.
-      text.contains(RegExp(r'\[\[|#|\(\(')) ? links(text: text) : const [];
+      text.contains(RegExp(r'\[\[|#|\(\(|://|LATER|TODO|DOING|DONE'))
+      ? links(text: text)
+      : const [];
 
   /// The link the character at `at` is part of, or that ends there.
   LinkSpan? linkAt(int at) =>
@@ -45,12 +53,22 @@ class LinkedText extends TextEditingController {
 
   /// What a link shows in place of its text. Null if it is shown as written.
   String? shown(LinkSpan link) {
-    final target = link.toBlock ? targets.value[link.target] : null;
+    if (link.label case final label?) return label;
+    if (!_hasTarget(link)) return null;
+    final target = targets.value[link.target];
     return target == null || target.isEmpty ? null : target;
   }
 
+  /// Whether what a link points at was looked for and is not there.
+  bool gone(LinkSpan link) =>
+      _hasTarget(link) && targets.value[link.target] == '';
+
   @override
   set value(TextEditingValue next) => super.value = _whole(next);
+
+  /// Takes a text the app has made as it is. In [value] a change inside a
+  /// link counts as typed, and takes the whole link away.
+  void write(TextEditingValue next) => super.value = next;
 
   /// Keeps the cursor out of a reference, and deletes one only as a whole.
   TextEditingValue _whole(TextEditingValue next) {
@@ -165,10 +183,11 @@ class LinkedText extends TextEditingController {
       done = link.end;
       final target = shown(link);
       if (target == null) {
-        final color = link.toBlock ? colors.outline : colors.primary;
+        final color = _hasTarget(link) ? colors.outline : colors.primary;
         write(link.start, link.end, TextStyle(color: color));
         continue;
       }
+      final color = gone(link) ? colors.outline : colors.primary;
       // The field counts characters, so there must be as many as are stored:
       // the box is the last one, and the others take no room.
       parts.add(
@@ -181,15 +200,28 @@ class LinkedText extends TextEditingController {
         WidgetSpan(
           alignment: PlaceholderAlignment.baseline,
           baseline: TextBaseline.alphabetic,
-          child: Text(
-            target,
+          child: Text.rich(
+            TextSpan(
+              children: [
+                if (link.kind == LinkKind.file)
+                  WidgetSpan(
+                    alignment: PlaceholderAlignment.middle,
+                    child: Icon(
+                      Icons.insert_drive_file_outlined,
+                      size: 16,
+                      color: color,
+                    ),
+                  ),
+                TextSpan(text: target),
+              ],
+            ),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: style?.copyWith(
               height: 1.2,
-              color: colors.primary,
+              color: color,
               decoration: TextDecoration.underline,
-              decorationColor: colors.primary,
+              decorationColor: color,
             ),
           ),
         ),
@@ -199,6 +231,10 @@ class LinkedText extends TextEditingController {
     return TextSpan(style: style, children: parts);
   }
 }
+
+/// Whether what a link shows is read from the database.
+bool _hasTarget(LinkSpan link) =>
+    link.kind == LinkKind.block || link.kind == LinkKind.file;
 
 /// One block on screen, with its own text field.
 class BlockRow {
@@ -217,6 +253,18 @@ class BlockRow {
   /// The text the page last knew of, to tell typing from a cursor move.
   String seen;
 
+  /// What was selected before the last change of its text.
+  var selected = const TextSelection.collapsed(offset: -1);
+
+  /// Whether it is a finished task. Read again only for another text.
+  bool get done {
+    if (_doneOf != text.text) _done = isDone(text: _doneOf = text.text);
+    return _done;
+  }
+
+  String? _doneOf;
+  bool _done = false;
+
   void dispose() {
     text.dispose();
     focus.dispose();
@@ -231,11 +279,27 @@ class Suggestions {
   final Typing typing;
   List<String> pages = const [];
   List<TextFound> blocks = const [];
+  List<StoredFile> files = const [];
   bool onlyHot = false;
   int selected = 0;
 
-  /// For pages the last one is `+ New page`.
-  int get length => typing.block ? blocks.length : pages.length + 1;
+  /// For pages the last one is `+ New page`. Pages offered beside blocks come
+  /// before them.
+  int get length => switch (typing.kind) {
+    LinkKind.page => pages.length + 1,
+    LinkKind.block => pages.length + blocks.length,
+    LinkKind.file => files.length,
+    LinkKind.web => 0,
+  };
+
+  /// The chosen page, unless it is a new one.
+  String? get page => typing.kind == LinkKind.file || selected >= pages.length
+      ? null
+      : pages[selected];
+
+  TextFound? get block => typing.kind == LinkKind.block && page == null
+      ? blocks[selected - pages.length]
+      : null;
 }
 
 /// The page at one moment, and where the cursor was: one step of undo.
@@ -248,6 +312,30 @@ class Moment {
 }
 
 enum Edit { typing, deleting, shape }
+
+/// The undo steps of a page and of the linked blocks shown on it: one list,
+/// as the page reads as one text. A step is how those blocks were before.
+class Steps {
+  /// As many as the terminal app keeps.
+  static const most = 1000;
+
+  final back = <({BlocksDoc doc, Moment was})>[];
+  final forth = <({BlocksDoc doc, Moment was})>[];
+
+  /// Steps were dropped, because the text was changed in another place.
+  bool stale = false;
+
+  void add(BlocksDoc doc, Moment was) {
+    back.add((doc: doc, was: was));
+    if (back.length > most) back.removeAt(0);
+    forth.clear();
+  }
+
+  void forget(BlocksDoc doc) {
+    back.removeWhere((step) => step.doc == doc);
+    forth.removeWhere((step) => step.doc == doc);
+  }
+}
 
 /// Blocks that are edited and saved together: a page's own ones, or one
 /// linked block of another page with its children.
@@ -266,7 +354,7 @@ abstract class BlocksDoc extends ChangeNotifier {
   Future<List<PageBlock>?> read();
 
   /// Stores the blocks. False if there is no place for them any more.
-  Future<bool> write(List<PageBlock> blocks);
+  Future<bool> store(List<PageBlock> blocks);
 
   bool loaded = false;
   bool disposed = false;
@@ -285,9 +373,10 @@ abstract class BlocksDoc extends ChangeNotifier {
   Future<void> saving = Future.value();
   bool dirty = false;
 
-  /// Undo is for the whole page. `now` is the page after the last change.
-  final undoSteps = <Moment>[];
-  final redoSteps = <Moment>[];
+  /// Shared by all blocks on one page.
+  Steps get steps;
+
+  /// These blocks after the last change.
   Moment now = Moment(const [], null, 0);
 
   /// What is being done, if the next change still belongs to the same step.
@@ -299,6 +388,7 @@ abstract class BlocksDoc extends ChangeNotifier {
   @override
   void dispose() {
     disposed = true;
+    steps.forget(this);
     pause?.cancel();
     for (final row in rows) {
       row.dispose();
@@ -351,11 +441,18 @@ abstract class BlocksDoc extends ChangeNotifier {
         (id: b.id, depth: b.depth, text: typed[b.id] ?? b.text),
     ];
     if (blocks.isEmpty) blocks.add((id: rows.last.id, depth: 0, text: ''));
-    if (listEquals(blocks, now.blocks)) return true;
+    // Empty blocks at the end are only on screen.
+    final shown = now.blocks.toList();
+    while (shown.length > blocks.length && shown.last.text.trim().isEmpty) {
+      shown.removeLast();
+    }
+    if (listEquals(blocks, shown)) return true;
     // Its steps would bring back what was changed elsewhere.
-    undoSteps.clear();
-    redoSteps.clear();
+    steps
+      ..forget(this)
+      ..stale = true;
     run = null;
+    docs.pageOf(this)?.lastIn = null;
     now = Moment(blocks, now.cursorId, now.cursorAt);
     place(blocks);
     docs.want(this);
@@ -369,10 +466,13 @@ abstract class BlocksDoc extends ChangeNotifier {
     if (rows.last.text.text.trim().isEmpty) {
       return focusRow(rows.last, rows.last.text.text.length);
     }
+    // Not stored while it is empty, so it is no change and no step of undo.
     final row = newRow(newBlockId(), 0, '');
     rows.add(row);
+    now = moment(row, 0);
+    run = null;
     focusRow(row, 0);
-    edited(Edit.shape, row, 0);
+    notifyListeners();
   }
 
   // ---- Undo ----
@@ -386,29 +486,76 @@ abstract class BlocksDoc extends ChangeNotifier {
     at,
   );
 
+  /// These blocks, but `row` has another text.
+  Moment momentWith(BlockRow row, String text, int at) => Moment(
+    [
+      for (final block in now.blocks)
+        block.id == row.id
+            ? (id: block.id, depth: block.depth, text: text)
+            : block,
+    ],
+    row.id,
+    at,
+  );
+
   /// A field's text or cursor changed.
   void heard(BlockRow row) {
+    final selected = row.text.selection;
+    final was = row.selected;
+    row.selected = selected;
     if (quiet) return;
     final text = row.text.text;
-    final at = row.text.selection.end;
-    if (text != row.seen) {
-      final kind = text.length < row.seen.length ? Edit.deleting : Edit.typing;
-      row.seen = text;
-      edited(kind, row, at < 0 ? text.length : at);
-      suggest(row, at);
-    } else if (at >= 0 && (now.cursorId != row.id || now.cursorAt != at)) {
-      // The cursor moved: what is typed next is a new step.
-      run = null;
-      now = Moment(now.blocks, row.id, at);
-      suggestions.value = null;
+    final at = selected.end;
+    if (text == row.seen) {
+      if (at >= 0 && (now.cursorId != row.id || now.cursorAt != at)) {
+        // The cursor moved: what is typed next is a new step.
+        run = null;
+        now = Moment(now.blocks, row.id, at);
+        suggestions.value = null;
+      }
+      return;
     }
+    var old = row.seen;
+    row.seen = text;
+    if (was.isValid && !was.isCollapsed && was.end <= old.length) {
+      final (before, after) = (was.textBefore(old), was.textAfter(old));
+      final rest = before + after;
+      if (text.length > rest.length &&
+          text.startsWith(before) &&
+          text.endsWith(after)) {
+        // Typed over what was selected: taking that away is its own step.
+        steps.add(this, now);
+        now = momentWith(row, rest, was.start);
+        run = null;
+        old = rest;
+      }
+    }
+    if (_marker(row, old, at)) return;
+    final kind = text.length < old.length ? Edit.deleting : Edit.typing;
+    edited(kind, row, at < 0 ? text.length : at);
+    suggest(row, at);
+  }
+
+  /// If a `- ` was just typed at the start of a line: a new block.
+  bool _marker(BlockRow row, String old, int at) {
+    final text = row.text.text;
+    if (at < 2 || text.length != old.length + 1) return false;
+    if (text.substring(at - 2, at) != '- ') return false;
+    if (text.replaceRange(at - 1, at, '') != old) return false;
+    final index = rows.indexOf(row);
+    final before = blocks;
+    before[index] = PageBlock(id: row.id, depth: row.depth, text: old);
+    final changed = typedMarker(blocks: before, row: index, at: at - 1);
+    if (changed == null) return false;
+    shape(changed);
+    return true;
   }
 
   /// Notes a change that was just made, with the cursor after it. Changes of
   /// one kind in a row, without a pause, are one step.
   void edited(Edit kind, BlockRow cursor, int at) {
-    if (kind == Edit.shape || kind != run) undoSteps.add(now);
-    redoSteps.clear();
+    if (kind == Edit.shape || kind != run) steps.add(this, now);
+    steps.forth.clear();
     run = kind == Edit.shape ? null : kind;
     now = moment(cursor, at);
     changed();
@@ -419,15 +566,49 @@ abstract class BlocksDoc extends ChangeNotifier {
     }
   }
 
-  void step(List<Moment> from, List<Moment> to) {
+  /// Writes the text of a block, as the app and not as if it was typed.
+  void write(BlockRow row, String text, int at, Edit kind) {
+    quiet = true;
+    row.text.write(
+      TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: at),
+      ),
+    );
+    row.seen = text;
+    quiet = false;
+    suggestions.value = null;
+    asked++;
+    edited(kind, row, at);
+    docs.want(this);
+  }
+
+  void undo() {
+    if (steps.back.isNotEmpty) return _step(steps.back, steps.forth);
+    if (steps.stale) docs.tell(nothingToUndo());
+    steps.stale = false;
+  }
+
+  void redo() => _step(steps.forth, steps.back);
+
+  /// The step may be one of another box of the page.
+  static void _step(
+    List<({BlocksDoc doc, Moment was})> from,
+    List<({BlocksDoc doc, Moment was})> to,
+  ) {
     if (from.isEmpty) return;
-    to.add(now);
-    final back = now = from.removeLast();
+    final (:doc, :was) = from.removeLast();
+    to.add((doc: doc, was: doc.now));
+    doc._goTo(was);
+  }
+
+  void _goTo(Moment was) {
+    now = was;
     run = null;
     suggestions.value = null;
-    place(back.blocks);
-    final cursor = rows.where((row) => row.id == back.cursorId).firstOrNull;
-    if (cursor != null) focusRow(cursor, back.cursorAt);
+    place(was.blocks);
+    final cursor = rows.where((row) => row.id == was.cursorId).firstOrNull;
+    if (cursor != null) focusRow(cursor, was.cursorAt);
     changed();
     notifyListeners();
   }
@@ -454,9 +635,6 @@ abstract class BlocksDoc extends ChangeNotifier {
     });
   }
 
-  void undo() => step(undoSteps, redoSteps);
-  void redo() => step(redoSteps, undoSteps);
-
   // ---- Saving ----
 
   /// Saves shortly after the last change, as the terminal app does.
@@ -478,12 +656,9 @@ abstract class BlocksDoc extends ChangeNotifier {
     if (disposed || !dirty || (waits && !leaving)) return;
     pause?.cancel();
     dirty = false;
-    final blocks = [
-      for (final row in rows)
-        PageBlock(id: row.id, depth: row.depth, text: row.text.text),
-    ];
+    final blocks = this.blocks;
     try {
-      final kept = await write(blocks);
+      final kept = await store(blocks);
       base = {for (final b in blocks) b.id: b.text};
       if (!disposed && !dirty) {
         status.value = kept ? 'Saved' : 'That no longer exists';
@@ -512,13 +687,16 @@ abstract class BlocksDoc extends ChangeNotifier {
     final next = Suggestions(row, found);
     // The old rows stay until the answer comes, so the list doesn't flicker.
     final old = suggestions.value;
-    if (old != null && old.typing.block == found.block) {
+    if (old != null &&
+        old.typing.kind == found.kind &&
+        old.typing.labelled == found.labelled) {
       next
         ..pages = old.pages
         ..blocks = old.blocks
+        ..files = old.files
         ..onlyHot = old.onlyHot;
     }
-    if (!found.block && found.query.isEmpty) {
+    if (found.kind == LinkKind.page && found.query.isEmpty) {
       next.pages = docs.recent.take(6).toList();
       suggestions.value = next;
       return;
@@ -526,16 +704,26 @@ abstract class BlocksDoc extends ChangeNotifier {
     suggestions.value = next;
     try {
       final answer = Suggestions(row, found);
-      if (found.block) {
-        final offers = await vault.suggestBlocks(
-          query: found.query,
-          inside: row.id,
-        );
-        answer
-          ..blocks = offers.blocks
-          ..onlyHot = offers.onlyHot;
-      } else {
-        answer.pages = await vault.suggestPages(query: found.query);
+      switch (found.kind) {
+        case LinkKind.page:
+          answer.pages = await vault.suggestPages(query: found.query);
+        case LinkKind.block:
+          final (query, inside) = (found.query, row.id);
+          final offers = found.labelled
+              ? await vault.suggestTargets(
+                  query: query,
+                  inside: inside,
+                  recent: docs.recent,
+                )
+              : await vault.suggestBlocks(query: query, inside: inside);
+          answer
+            ..pages = offers.pages
+            ..blocks = offers.blocks
+            ..onlyHot = offers.onlyHot;
+        case LinkKind.file:
+          answer.files = await vault.suggestFiles(query: found.query);
+        case LinkKind.web:
+          break;
       }
       if (disposed || mine != asked || suggestions.value != next) return;
       answer.selected = next.selected.clamp(0, math.max(0, answer.length - 1));
@@ -551,6 +739,7 @@ abstract class BlocksDoc extends ChangeNotifier {
     suggestions.value = Suggestions(open.row, open.typing)
       ..pages = open.pages
       ..blocks = open.blocks
+      ..files = open.files
       ..onlyHot = open.onlyHot
       ..selected = selected.clamp(0, math.max(0, open.length - 1));
   }
@@ -562,14 +751,15 @@ abstract class BlocksDoc extends ChangeNotifier {
     asked++;
     if (open == null) return;
     final row = open.row;
-    final block = open.typing.block ? open.blocks[open.selected] : null;
+    final (kind, selected) = (open.typing.kind, open.selected);
+    final block = open.block;
+    final file = kind == LinkKind.file ? open.files[selected] : null;
     final done = complete(
       text: row.text.text,
       at: row.text.selection.end,
-      page: !open.typing.block && open.selected < open.pages.length
-          ? open.pages[open.selected]
-          : null,
+      page: open.page,
       block: block?.block,
+      file: file?.id,
     );
     if (done == null) return;
     if (block != null) {
@@ -580,15 +770,10 @@ abstract class BlocksDoc extends ChangeNotifier {
       };
       docs.read([block.block]);
     }
-    quiet = true;
-    row.text.value = TextEditingValue(
-      text: done.text,
-      selection: TextSelection.collapsed(offset: done.cursor),
-    );
-    row.seen = done.text;
-    quiet = false;
-    edited(Edit.shape, row, done.cursor);
-    docs.want(this);
+    if (file != null) {
+      docs.targets.value = {...docs.targets.value, file.id: file.name};
+    }
+    write(row, done.text, done.cursor, Edit.shape);
   }
 
   // ---- Changing blocks ----
@@ -610,31 +795,86 @@ abstract class BlocksDoc extends ChangeNotifier {
       offset: at.clamp(0, row.text.text.length),
     );
     quiet = false;
+    run = null;
     // Undo comes back to here.
     now = Moment(now.blocks, row.id, row.text.selection.end);
   }
 
+  // The rules for the tree of blocks are in Rust, for all apps. Here they are
+  // only asked for, and the answer is put on screen.
+
+  List<PageBlock> get blocks => [
+    for (final row in rows)
+      PageBlock(id: row.id, depth: row.depth, text: row.text.text),
+  ];
+
+  /// Shows a change of the tree, as one step of undo. The cursor goes where
+  /// the change says, or stays at `at`.
+  void shape(Changed? changed, {int? at}) {
+    if (changed == null) return;
+    final row = _show(changed);
+    asked++;
+    docs.want(this);
+    focusRow(row, at ?? changed.at);
+    edited(Edit.shape, row, at ?? changed.at);
+  }
+
+  /// The row the change is about.
+  BlockRow _show(Changed changed) {
+    place([
+      for (final b in changed.blocks) (id: b.id, depth: b.depth, text: b.text),
+    ]);
+    return rows[changed.row];
+  }
+
+  /// Puts a stored file at the end of a block, or in a block of its `own`
+  /// below that one. Without a block, in one at the end of the page. The
+  /// cursor stays where it is. Gives the block the file is in.
+  BlockRow addFile(String id, BlockRow? row, {bool own = false}) {
+    final file = fileReference(id: id);
+    BlockRow fill(BlockRow row, String text) {
+      final selection = row.text.selection;
+      write(row, text, text.length, Edit.shape);
+      quiet = true;
+      row.text.selection = selection;
+      quiet = false;
+      return row;
+    }
+
+    if (row == null || !rows.contains(row)) {
+      if (rows.last.text.text.trim().isEmpty) return fill(rows.last, file);
+      rows.add(newRow(newBlockId(), 0, ''));
+      return fill(rows.last, file);
+    }
+    if (!own) {
+      final old = row.text.text;
+      final text = old.isEmpty || old.endsWith(' ') || old.endsWith('\n')
+          ? '$old$file'
+          : '$old $file';
+      // Not at the end of code: there it would be no reference.
+      if (LinkedText.linksIn(text).any((link) => link.target == id)) {
+        return fill(row, text);
+      }
+    }
+    final below = rust.openBelow(blocks: blocks, row: rows.indexOf(row))!;
+    return fill(_show(below), file);
+  }
+
   /// The row after `index` and all its children.
-  int subtreeEnd(int index) {
-    var end = index + 1;
-    while (end < rows.length && rows[end].depth > rows[index].depth) {
-      end++;
-    }
-    return end;
-  }
+  int subtreeEnd(int index) => rust.subtreeEnd(
+    depths: Uint32List.fromList([for (final row in rows) row.depth]),
+    row: index,
+  );
 
-  bool canMove(int index, int by) => by > 0
-      ? index > 0 && rows[index].depth <= rows[index - 1].depth
-      : rows[index].depth > 0;
+  Changed? moved(int index, {required bool deeper}) =>
+      moveBlock(blocks: blocks, row: index, deeper: deeper);
 
-  void move(int index, int by) {
-    if (!canMove(index, by)) return;
-    final row = rows[index];
-    for (var i = index, end = subtreeEnd(index); i < end; i++) {
-      rows[i].depth += by;
-    }
-    edited(Edit.shape, row, row.text.selection.end);
-  }
+  void move(int index, {required bool deeper}) =>
+      shape(moved(index, deeper: deeper), at: rows[index].text.selection.end);
+
+  void enter(int index) => shape(rust.enter(blocks: blocks, row: index));
+
+  void joinUp(int index) => shape(rust.joinUp(blocks: blocks, row: index));
 
   /// Deletes a block and those under it, as one step of undo.
   void delete(int index) {
@@ -664,7 +904,14 @@ abstract class BlocksDoc extends ChangeNotifier {
   void copy(BlockRow row, TextSelection selected) =>
       docs.copy(selected.textInside(row.text.text));
 
-  void copyReference(BlockRow row) => docs.copy(blockReference(id: row.id));
+  void copyReference(BlockRow row) {
+    // An empty block may not be stored, so nothing can point at it.
+    if (row.text.text.trim().isEmpty) {
+      return docs.tell("An empty block can't be referred to");
+    }
+    docs.copy(blockReference(id: row.id));
+    docs.tell('Copied a reference to this block');
+  }
 
   void cut(BlockRow row, TextSelection selected) {
     copy(row, selected);
@@ -673,8 +920,48 @@ abstract class BlocksDoc extends ChangeNotifier {
 
   Future<void> paste(BlockRow row, TextSelection selected) async {
     final text = await docs.copied;
-    if (text == null || disposed || !rows.contains(row)) return;
-    put(row, selected, text.replaceAll(RegExp(r'\r\n?'), '\n'));
+    final index = rows.indexOf(row);
+    final old = row.text.text;
+    if (text == null || disposed || index < 0) return;
+    if (selected.end > old.length) return;
+    // What is selected makes room first, as a step of its own.
+    if (!selected.isCollapsed) put(row, selected, '');
+    insert(row, selected.start, text);
+  }
+
+  /// Puts text into a block. Its `- ` lines become blocks.
+  void insert(BlockRow row, int at, String text) => shape(
+    rust.paste(blocks: blocks, row: rows.indexOf(row), at: at, text: text),
+  );
+
+  /// A new line in the block.
+  void breakLine(BlockRow row) {
+    final selected = row.text.selection;
+    if (!selected.isValid) return;
+    if (!selected.isCollapsed) put(row, selected, '');
+    insert(row, selected.start, '\n');
+  }
+
+  /// The block in its next task state.
+  void nextTask(BlockRow row) {
+    final text = row.text.text;
+    final at = row.text.selection.extentOffset.clamp(0, text.length);
+    final next = rust.nextTask(text: text, at: at);
+    write(row, next.text, next.cursor, Edit.shape);
+  }
+
+  /// Deletes from the cursor to the end of its line, or the line break there.
+  void deleteToLineEnd(BlockRow row) {
+    final text = row.text.text;
+    final at = row.text.selection.extentOffset;
+    if (at < 0 || at >= text.length) return;
+    final line = text.indexOf('\n', at);
+    final end = switch (line) {
+      -1 => text.length,
+      _ when line == at => at + 1,
+      _ => line,
+    };
+    write(row, text.replaceRange(at, end, ''), at, Edit.deleting);
   }
 
   /// Writes over what is selected: one step of undo.
@@ -683,9 +970,12 @@ abstract class BlocksDoc extends ChangeNotifier {
     if (selected.end > old.length) return;
     final at = selected.start + text.length;
     run = null;
-    row.text.value = TextEditingValue(
-      text: selected.textBefore(old) + text + selected.textAfter(old),
-      selection: TextSelection.collapsed(offset: at),
+    row.selected = TextSelection.collapsed(offset: at);
+    row.text.write(
+      TextEditingValue(
+        text: selected.textBefore(old) + text + selected.textAfter(old),
+        selection: TextSelection.collapsed(offset: at),
+      ),
     );
     run = null;
     suggestions.value = null;
@@ -693,6 +983,13 @@ abstract class BlocksDoc extends ChangeNotifier {
     docs.want(this);
     focusRow(row, at);
   }
+
+  /// The link with another text of its own, or without one. Null if it can't
+  /// have that text.
+  String? labelled(BlockRow row, LinkSpan link, String label) => withLabel(
+    link: row.text.text.substring(link.start, link.end),
+    label: label,
+  );
 
   /// The keys and the Edit menu: the block with the cursor. With nothing
   /// selected, a copy is a reference to the block.
@@ -702,7 +999,7 @@ abstract class BlocksDoc extends ChangeNotifier {
     final selected = row.text.selection;
     if (selected.isValid && !selected.isCollapsed) {
       cutting ? cut(row, selected) : copy(row, selected);
-    } else if (!cutting && row.text.text.trim().isNotEmpty) {
+    } else if (!cutting) {
       copyReference(row);
     }
   }
@@ -714,28 +1011,62 @@ abstract class BlocksDoc extends ChangeNotifier {
     }
   }
 
-  void openBelow(int index) {
-    final depth = rows[index].depth;
-    final child = index + 1 < rows.length && rows[index + 1].depth > depth;
-    final row = newRow(newBlockId(), depth + (child ? 1 : 0), '');
-    rows.insert(index + 1, row);
-    focusRow(row, 0);
-    edited(Edit.shape, row, 0);
+  /// The place an arrow key goes to if it leaves the block: the block above
+  /// or below, or the box above or below. False if it stays in this one.
+  bool cross(BlockRow row, LogicalKeyboardKey key) {
+    final (back, sideways) = switch (key) {
+      LogicalKeyboardKey.arrowUp => (true, false),
+      LogicalKeyboardKey.arrowDown => (false, false),
+      LogicalKeyboardKey.arrowLeft => (true, true),
+      _ => (false, true),
+    };
+    final at = row.text.selection.extentOffset;
+    final edge = back ? 0 : row.text.text.length;
+    if (sideways ? at != edge : !atOuterLine(row, first: back)) return false;
+    final all = docs.around(this);
+    final next = all.indexWhere((one) => one.row == row) + (back ? -1 : 1);
+    if (next < 0 || next >= all.length) return false;
+    final to = all[next];
+    // Up and down keep to one column, also through shorter lines.
+    final x = sideways ? null : docs.column ??= columnOf(row);
+    to.doc.focusRow(
+      to.row,
+      x == null
+          ? (back ? to.row.text.text.length : 0)
+          : placeAt(to.row, x, first: !back),
+    );
+    return true;
   }
 
-  void joinUp(int index) {
-    final row = rows[index];
-    final above = rows[index - 1];
-    final meet = above.text.text.length;
-    quiet = true;
-    above.text.text += row.text.text;
-    above.seen = above.text.text;
-    quiet = false;
-    rows.removeAt(index);
-    // Its field is still on screen until the next frame.
-    afterFrame(row.dispose);
-    focusRow(above, meet);
-    edited(Edit.shape, above, meet);
+  /// The start or the end of the cursor's row on screen.
+  void toLineEdge(BlockRow row, {required bool end, required bool select}) {
+    final to = lineEdge(row, end: end);
+    if (to == null) return;
+    row.text.selection = TextSelection(
+      baseOffset: select ? row.text.selection.baseOffset : to.offset,
+      extentOffset: to.offset,
+      affinity: to.affinity,
+    );
+  }
+
+  /// The cursor goes as far as the window is high. With `select` it stays in
+  /// its block.
+  void screenful(BlockRow row, {required bool down, required bool select}) {
+    final x = docs.column ??= columnOf(row);
+    final all = [
+      for (final one in docs.around(this))
+        if (!select || one.row == row) one,
+    ];
+    if (x == null) return;
+    final to = screenAway(row, [for (final one in all) one.row], x, down: down);
+    if (to == null) return;
+    final one = all[to.index];
+    if (one.row != row) return one.doc.focusRow(one.row, to.at);
+    row.text.selection = TextSelection(
+      baseOffset: select ? row.text.selection.baseOffset : to.at,
+      extentOffset: to.at,
+    );
+    bringIntoView(row);
   }
 
   KeyEventResult onKey(BlockRow row, KeyEvent event) {
@@ -748,6 +1079,7 @@ abstract class BlocksDoc extends ChangeNotifier {
     final keys = HardwareKeyboard.instance;
     final shift = keys.isShiftPressed;
     final (cmd, ctrl) = (keys.isMetaPressed, keys.isControlPressed);
+    final alt = keys.isAltPressed;
     final cursor = row.text.selection;
     if (suggestions.value case final open? when !cmd && !ctrl) {
       final some = open.length > 0;
@@ -758,8 +1090,10 @@ abstract class BlocksDoc extends ChangeNotifier {
         case LogicalKeyboardKey.arrowUp when some:
           choose(open.selected - 1);
           return KeyEventResult.handled;
-        case LogicalKeyboardKey.enter || LogicalKeyboardKey.tab
-            when some && !shift:
+        case LogicalKeyboardKey.enter ||
+                LogicalKeyboardKey.numpadEnter ||
+                LogicalKeyboardKey.tab
+            when some && !shift && !alt:
           accept();
           return KeyEventResult.handled;
         case LogicalKeyboardKey.escape:
@@ -767,24 +1101,78 @@ abstract class BlocksDoc extends ChangeNotifier {
           return KeyEventResult.handled;
       }
     }
+    // These keep to one column. Any other key forgets it.
+    final upDown = {
+      LogicalKeyboardKey.arrowUp,
+      LogicalKeyboardKey.arrowDown,
+      LogicalKeyboardKey.pageUp,
+      LogicalKeyboardKey.pageDown,
+    };
+    if (!upDown.contains(event.logicalKey)) docs.column = null;
     switch (event.logicalKey) {
+      case LogicalKeyboardKey.arrowUp ||
+              LogicalKeyboardKey.arrowDown ||
+              LogicalKeyboardKey.arrowLeft ||
+              LogicalKeyboardKey.arrowRight
+          when !cmd &&
+              !ctrl &&
+              !shift &&
+              !alt &&
+              cursor.isValid &&
+              cursor.isCollapsed &&
+              cross(row, event.logicalKey):
+        break;
       case LogicalKeyboardKey.keyZ when cmd && shift:
         redo();
       case LogicalKeyboardKey.keyZ when cmd || ctrl:
         undo();
       case LogicalKeyboardKey.keyR when ctrl:
         redo();
-      case LogicalKeyboardKey.enter when !shift:
-        openBelow(index);
+      case LogicalKeyboardKey.keyC when ctrl:
+        copyHere(cutting: false);
+      case LogicalKeyboardKey.keyX when ctrl:
+        copyHere(cutting: true);
+      case LogicalKeyboardKey.keyY when ctrl:
+        pasteHere();
+      case LogicalKeyboardKey.keyT when ctrl:
+        nextTask(row);
+      case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter when cmd:
+        nextTask(row);
+      case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter
+          when shift || alt:
+        breakLine(row);
+      case LogicalKeyboardKey.keyJ when ctrl:
+        breakLine(row);
+      case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter:
+        enter(index);
+      case LogicalKeyboardKey.keyK when ctrl:
+        deleteToLineEnd(row);
+      case LogicalKeyboardKey.home:
+        toLineEdge(row, end: false, select: shift);
+      case LogicalKeyboardKey.keyA when ctrl:
+        toLineEdge(row, end: false, select: shift);
+      case LogicalKeyboardKey.end:
+        toLineEdge(row, end: true, select: shift);
+      case LogicalKeyboardKey.keyE when ctrl:
+        toLineEdge(row, end: true, select: shift);
+      case LogicalKeyboardKey.pageUp:
+        screenful(row, down: false, select: shift);
+      case LogicalKeyboardKey.pageDown:
+        screenful(row, down: true, select: shift);
+      case LogicalKeyboardKey.keyB when ctrl:
+        docs.zoom(row);
+      case LogicalKeyboardKey.bracketRight when ctrl:
+        docs.onLinks(row);
       case LogicalKeyboardKey.tab:
-        move(index, shift ? -1 : 1);
+        move(index, deeper: !shift);
       case LogicalKeyboardKey.backspace
-          when index > 0 &&
-              cursor.isCollapsed &&
-              cursor.start == 0 &&
-              // Joining a block that has children is not in this trial.
-              subtreeEnd(index) == index + 1:
+          when index > 0 && cursor.isCollapsed && cursor.start == 0:
         joinUp(index);
+      case LogicalKeyboardKey.delete
+          when index + 1 < rows.length &&
+              cursor.isCollapsed &&
+              cursor.start == row.text.text.length:
+        joinUp(index + 1);
       default:
         return KeyEventResult.ignored;
     }
@@ -802,6 +1190,12 @@ class PageDoc extends BlocksDoc {
   static const linkedStep = 30;
 
   final String name;
+
+  @override
+  final steps = Steps();
+
+  /// The blocks the cursor was in last, if they are as it left them.
+  BlocksDoc? lastIn;
 
   @override
   String get source => name;
@@ -823,7 +1217,7 @@ class PageDoc extends BlocksDoc {
   Future<List<PageBlock>?> read() => vault.loadPage(name: name);
 
   @override
-  Future<bool> write(List<PageBlock> blocks) async {
+  Future<bool> store(List<PageBlock> blocks) async {
     await vault.savePage(name: name, blocks: blocks);
     return true;
   }
@@ -849,7 +1243,7 @@ class PageDoc extends BlocksDoc {
     final old = {for (final doc in linked) doc.roots.first.toInt(): doc};
     final next = [
       for (final one in found.first)
-        old.remove(one.roots.first.toInt()) ?? LinkedDoc(docs, one),
+        old.remove(one.roots.first.toInt()) ?? LinkedDoc(docs, one, steps),
     ];
     for (final doc in old.values) {
       if (keep || doc.dirty) {
@@ -871,6 +1265,19 @@ class PageDoc extends BlocksDoc {
     ];
     linkedChanges.value++;
     WidgetsBinding.instance.addPostFrameCallback((_) => doc.dispose());
+  }
+
+  /// Puts the cursor where it was left. On a first visit: in an empty block
+  /// at the end of a journal, or in the first block of another page.
+  void resume({required bool journal}) {
+    if (!loaded) return;
+    final last = lastIn;
+    if (last != null && !last.disposed) {
+      final was = last.now;
+      final row = last.rows.where((row) => row.id == was.cursorId).firstOrNull;
+      if (row != null) return last.focusRow(row, was.cursorAt);
+    }
+    journal ? writeAtEnd() : focusRow(rows.first, 0);
   }
 
   void moreLinked() {
@@ -898,10 +1305,10 @@ class PageDoc extends BlocksDoc {
   }
 }
 
-/// A block on another page that links to the open one. It is edited where it
-/// is stored: nothing is copied.
+/// A block on another page that links to the open one, or a block that is
+/// opened alone. It is edited where it is stored: nothing is copied.
 class LinkedDoc extends BlocksDoc {
-  LinkedDoc(super.docs, LinkedBlocks found)
+  LinkedDoc(super.docs, LinkedBlocks found, this.steps)
     : source = found.source,
       above = found.above,
       roots = found.roots {
@@ -909,8 +1316,13 @@ class LinkedDoc extends BlocksDoc {
   }
 
   @override
+  final Steps steps;
+
+  @override
   final String source;
-  List<String> above;
+
+  /// The blocks above it, which are only shown.
+  List<Target> above;
   Int64List roots;
 
   /// Emptied, it is deleted from its page, but only when you leave.
@@ -927,16 +1339,27 @@ class LinkedDoc extends BlocksDoc {
   }
 
   @override
-  Future<bool> write(List<PageBlock> blocks) async {
+  Future<bool> store(List<PageBlock> blocks) async {
     final saved = await vault.saveLinked(roots: roots, blocks: blocks);
     if (saved != null && saved.isNotEmpty) roots = saved;
     return saved != null;
   }
 }
 
+/// Where files can be dropped: on a block, or beside the blocks of a page.
+typedef DropPlace = ({BlocksDoc doc, BlockRow? row});
+
 /// The pages kept in memory: those on screen, and a few used last.
 class Docs {
-  Docs(this.vault, {required this.onSaved, required this.onOpen});
+  Docs(
+    this.vault, {
+    required this.onSaved,
+    required this.onOpen,
+    required this.onZoom,
+    required this.onLinks,
+    required this.onView,
+    required this.tell,
+  });
 
   /// How many pages that are not on screen are kept, with their undo.
   static const kept = 8;
@@ -947,14 +1370,41 @@ class Docs {
   /// Opens a page, with the cursor in a block of it if one is given.
   final void Function(String name, {String? block}) onOpen;
 
+  /// Opens a block alone.
+  final void Function(String block) onZoom;
+
+  /// Shows the links of a block, to open one.
+  final void Function(BlockRow row) onLinks;
+
+  /// Shows a stored file.
+  final void Function(String id, String name) onView;
+
+  /// Shows a message for a moment.
+  final void Function(String text) tell;
+
+  late final pictures = Pictures(vault);
+
+  /// The block that is open alone, if one is.
+  LinkedDoc? view;
+
   /// The one asked for last is at the end.
   final open = <String, PageDoc>{};
 
   /// The recent pages, for a link that has no name yet.
   List<String> recent = const [];
 
-  /// What the block references on screen show, by the id of the block.
+  /// What the references on screen show, by the id of the block or file.
   final targets = ValueNotifier<Map<String, String>>(const {});
+
+  /// The files being stored now, if any. Never fails.
+  Future<void> adding = Future.value();
+
+  /// Where files would land if they were let go now. See `drops.dart`.
+  final over = ValueNotifier<DropPlace?>(null);
+
+  /// Where up and down are heading, from the left of the window, while they
+  /// go from block to block.
+  double? column;
 
   /// What was copied or cut here. It never goes to the system's clipboard,
   /// which other programs can read.
@@ -1005,12 +1455,40 @@ class Docs {
   void nowIn(BlocksDoc doc) {
     final before = _current;
     _current = doc;
-    if (before != null && before != doc && !before.disposed) before.save();
+    pageOf(doc)?.lastIn = doc;
+    if (before == null || before == doc || before.disposed) return;
+    before.run = null;
+    doc.run = null;
+    before.save();
+  }
+
+  /// The page on screen that shows these blocks. Null for a block alone.
+  PageDoc? pageOf(BlocksDoc doc) => open.values
+      .where((page) => page == doc || page.linked.contains(doc))
+      .firstOrNull;
+
+  /// Every block of the page these are on, top to bottom, with its box.
+  List<({BlocksDoc doc, BlockRow row})> around(BlocksDoc doc) {
+    final page = pageOf(doc);
+    return [
+      for (final BlocksDoc box in page == null ? [doc] : [page, ...page.linked])
+        for (final row in box.rows) (doc: box, row: row),
+    ];
+  }
+
+  void zoom(BlockRow row) {
+    if (row.text.text.trim().isEmpty) {
+      return tell("An empty block can't be opened");
+    }
+    onZoom(row.id);
   }
 
   /// Blocks were saved: every other place that shows blocks of the same page
   /// reads them again, or it would save its old ones over them later.
   Future<void> changed(BlocksDoc saved) async {
+    if (view case final view? when view != saved) {
+      if (view.source == saved.source) await view.reload();
+    }
     for (final page in open.values.toList()) {
       if (page != saved && page.source == saved.source) await page.reload();
       for (final doc in page.linked.toList()) {
@@ -1035,7 +1513,7 @@ class Docs {
   Future<void> _readNew(Iterable<LinkSpan> links) async {
     final ids = {
       for (final link in links)
-        if (link.toBlock) link.target,
+        if (_hasTarget(link)) link.target,
     }.difference(targets.value.keys.toSet());
     if (ids.isNotEmpty) await read(ids.toList());
   }
@@ -1052,9 +1530,25 @@ class Docs {
 
   /// Opens what a link points at.
   Future<void> follow(LinkSpan link) async {
-    if (!link.toBlock) return onOpen(link.target);
+    switch (link.kind) {
+      case LinkKind.page:
+        return onOpen(link.target);
+      case LinkKind.file:
+        final name = targets.value[link.target] ?? '';
+        if (name.isEmpty) return tell('The file was deleted');
+        return onView(link.target, name);
+      case LinkKind.web:
+        try {
+          await openAddress(address: link.target);
+        } catch (problem) {
+          tell('$problem');
+        }
+        return;
+      case LinkKind.block:
+    }
     final page = await vault.pageOf(block: link.target);
-    if (page != null) onOpen(page, block: link.target);
+    if (page == null) return tell('That no longer exists');
+    onZoom(link.target);
   }
 
   /// Lets go of the oldest pages that are off screen.
@@ -1069,13 +1563,23 @@ class Docs {
     }
   }
 
-  /// Saves everything. False if something could not be saved.
+  /// Saves everything it can. False if something could not be saved: see
+  /// [unsaved].
   Future<bool> close() async {
+    await view?.save(leaving: true);
     for (final doc in open.values.toList()) {
       await doc.leave();
-      if (doc.unsaved) return false;
     }
     await _last;
-    return true;
+    return unsaved.isEmpty;
   }
+
+  /// The pages, linked boxes and the block alone with text that is not saved.
+  List<BlocksDoc> get unsaved => [
+    for (final BlocksDoc doc in [
+      ?view,
+      for (final page in open.values) ...[page, ...page.linked],
+    ])
+      if (doc.dirty) doc,
+  ];
 }

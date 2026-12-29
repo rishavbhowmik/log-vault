@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'block_menu.dart';
+import 'drops.dart';
 import 'page_doc.dart';
+import 'pictures.dart';
 import 'suggest_box.dart';
 
 /// Scrolls only when told to: [Journal] decides whether a gesture moves
@@ -43,43 +45,45 @@ class PagePane extends StatelessWidget {
       builder: (context, room) => SingleChildScrollView(
         controller: scroll,
         physics: physics,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: doc?.writeAtEnd,
-          child: ConstrainedBox(
-            // Fills the window, also when there is little on the page.
-            constraints: BoxConstraints(minHeight: room.maxHeight),
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 820),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(32, 40, 32, 64),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              title,
-                              style: Theme.of(context).textTheme.headlineSmall,
-                            ),
-                          ),
-                          if (doc != null)
-                            ValueListenableBuilder(
-                              valueListenable: doc.status,
-                              builder: (context, status, _) => Text(
-                                status,
-                                style: Theme.of(context).textTheme.bodySmall,
+        child: DropTarget(
+          doc: doc,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: doc?.writeAtEnd,
+            child: ConstrainedBox(
+              // Fills the window, also when there is little on the page.
+              constraints: BoxConstraints(minHeight: room.maxHeight),
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 820),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(32, 16, 32, 64),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                title,
+                                style: Theme.of(
+                                  context,
+                                ).textTheme.headlineSmall,
                               ),
                             ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      if (doc != null) Blocks(doc: doc),
-                      if (doc != null) LinkedList(doc: doc),
-                    ],
+                            if (doc != null)
+                              StatusText(
+                                doc,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        if (doc != null) Blocks(doc: doc),
+                        if (doc != null) LinkedList(doc: doc),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -114,7 +118,8 @@ class LinkedList extends StatelessWidget {
                   style: Theme.of(context).textTheme.labelLarge,
                 ),
               ),
-            for (final one in doc.linked) box(context, one),
+            for (final one in doc.linked)
+              LinkedBox(key: ObjectKey(one), one: one),
             if (more > 0)
               TextButton(
                 onPressed: doc.moreLinked,
@@ -125,8 +130,34 @@ class LinkedList extends StatelessWidget {
       },
     );
   }
+}
 
-  Widget box(BuildContext context, LinkedDoc one) {
+/// Whether it is saved, or why not. A long reason takes more rows.
+class StatusText extends StatelessWidget {
+  const StatusText(this.doc, {super.key, this.style});
+
+  final BlocksDoc doc;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) => ConstrainedBox(
+    constraints: const BoxConstraints(maxWidth: 320),
+    child: ValueListenableBuilder(
+      valueListenable: doc.status,
+      builder: (context, status, _) =>
+          Text(status, textAlign: TextAlign.end, style: style),
+    ),
+  );
+}
+
+/// A block that is stored on another page, with the blocks above it dim.
+class LinkedBox extends StatelessWidget {
+  const LinkedBox({super.key, required this.one});
+
+  final LinkedDoc one;
+
+  @override
+  Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final dim = TextStyle(
       fontSize: 14,
@@ -134,7 +165,6 @@ class LinkedList extends StatelessWidget {
       color: theme.colorScheme.onSurfaceVariant,
     );
     return GestureDetector(
-      key: ObjectKey(one),
       // A click beside the text is not one on the page below.
       onTap: () {},
       child: Container(
@@ -151,25 +181,38 @@ class LinkedList extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  InkWell(
-                    onTap: () =>
-                        one.docs.onOpen(one.source, block: one.rows.first.id),
-                    child: Text(
-                      one.source,
-                      style: TextStyle(color: theme.colorScheme.primary),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: InkWell(
+                        onTap: () => one.docs.onOpen(
+                          one.source,
+                          block: one.rows.first.id,
+                        ),
+                        child: Text(
+                          one.source,
+                          style: TextStyle(color: theme.colorScheme.primary),
+                        ),
+                      ),
                     ),
+                  ),
+                  Flexible(
+                    child: StatusText(one, style: theme.textTheme.bodySmall),
                   ),
                 ],
               ),
               const SizedBox(height: 4),
-              for (final (depth, text) in one.above.indexed)
+              for (final (depth, line) in one.above.indexed)
                 Padding(
                   padding: EdgeInsets.only(left: 24.0 * depth + 24),
-                  child: Text(
-                    text,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: dim,
+                  child: InkWell(
+                    onTap: () => one.docs.onZoom(line.id),
+                    child: Text(
+                      line.text,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: dim,
+                    ),
                   ),
                 ),
               Padding(
@@ -230,8 +273,10 @@ class Blocks extends StatelessWidget {
     return Listener(
       key: ValueKey(row.id),
       behavior: HitTestBehavior.opaque,
-      onPointerDown: (down) =>
-          BlockMenu.of(context).pressed = down.buttons == kSecondaryButton,
+      onPointerDown: (down) {
+        doc.docs.column = null;
+        BlockMenu.of(context).pressed = down.buttons == kSecondaryButton;
+      },
       onPointerUp: (up) {
         final menu = BlockMenu.of(context);
         if (!menu.pressed) return;
@@ -242,32 +287,59 @@ class Blocks extends StatelessWidget {
         );
         WidgetsBinding.instance.scheduleFrame();
       },
-      child: Padding(
-        // How a depth looks is only decided here.
-        padding: EdgeInsets.fromLTRB(row.depth * 24.0, 3, 0, 3),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // As high as one line, so the dot is level with the first one.
-            const SizedBox(
-              width: 24,
-              height: lineHeight,
-              child: Center(child: CircleAvatar(radius: 2.5)),
-            ),
-            Expanded(
-              child: CompositedTransformTarget(
-                link: row.place,
-                child: ValueListenableBuilder(
-                  valueListenable: doc.docs.targets,
-                  builder: (_, _, _) => field(row),
+      child: DropTarget(
+        doc: doc,
+        row: row,
+        child: Padding(
+          // How a depth looks is only decided here.
+          padding: EdgeInsets.fromLTRB(row.depth * 24.0, 3, 0, 3),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // As high as one line, so the dot is level with the first one.
+              MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => doc.docs.zoom(row),
+                  child: const SizedBox(
+                    width: 24,
+                    height: lineHeight,
+                    child: Center(child: CircleAvatar(radius: 2.5)),
+                  ),
                 ),
               ),
-            ),
-          ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    CompositedTransformTarget(
+                      link: row.place,
+                      child: ValueListenableBuilder(
+                        valueListenable: doc.docs.targets,
+                        builder: (_, _, _) => finished(row, field(row)),
+                      ),
+                    ),
+                    BlockPictures(row: row, docs: doc.docs),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
+
+  /// A finished task is dim, but not while you write in it.
+  Widget finished(BlockRow row, Widget field) => ListenableBuilder(
+    listenable: Listenable.merge([row.text, row.focus]),
+    builder: (context, field) => Opacity(
+      opacity: !row.focus.hasFocus && row.done ? 0.5 : 1,
+      child: field,
+    ),
+    child: field,
+  );
 
   static bool get _cmd => HardwareKeyboard.instance.isMetaPressed;
 
@@ -292,5 +364,26 @@ class Blocks extends StatelessWidget {
       if (link != null) doc.docs.follow(link);
     },
     decoration: const InputDecoration.collapsed(hintText: null),
+  );
+}
+
+/// A block opened alone: the same as a linked one, and nothing else.
+class BlockPane extends StatelessWidget {
+  const BlockPane({super.key, required this.view});
+
+  final LinkedDoc view;
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    child: Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 820),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(32, 4, 32, 64),
+          child: LinkedBox(one: view),
+        ),
+      ),
+    ),
   );
 }

@@ -5,6 +5,7 @@
 
 mod file;
 mod integrity;
+mod lock;
 mod search;
 mod write;
 
@@ -14,7 +15,8 @@ use std::path::Path;
 use lv_core::{Block, Uuid, is_under, name_key};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub use file::{FileInfo, NewFile, add_file, same_file};
+pub use file::{FileInfo, NewFile, add_file, read_file, same_file};
+pub use lock::InUse;
 pub use search::{BlockOffers, MIN_SEARCH_CHARS, TextHit};
 
 /// The number of a row, used inside the database only. A block also has an
@@ -31,6 +33,8 @@ pub fn new_block_id() -> Uuid {
 pub enum Error {
     #[error("Wrong password, or not a log-vault database")]
     Unlock,
+    #[error("This database is already open in another log-vault")]
+    InUse,
     #[error("A file already exists at that location")]
     Exists,
     #[error("That folder doesn't exist")]

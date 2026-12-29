@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use rusqlite::types::Value;
 
-use lv_core::{STATES, Uuid, name_key, state_index};
+use lv_core::{STATES, Uuid, file_refs, name_key, state_index};
 
 use crate::{Db, Id, PageInfo, Result};
 
@@ -20,6 +20,9 @@ pub struct TextHit {
     pub page: PageInfo,
     /// Its text, to show: see [`Db::text_to_read`].
     pub content: String,
+    /// The files its text points at, each once, with their names. A file that
+    /// is gone is left out.
+    pub files: Vec<(Uuid, String)>,
 }
 
 /// Blocks to choose from.
@@ -212,10 +215,18 @@ impl Db {
                     name: r.get(2)?,
                     is_journal: r.get(3)?,
                 },
+                files: Vec::new(),
             })
         })?;
         let mut hits = hits.collect::<rusqlite::Result<Vec<TextHit>>>()?;
         for hit in &mut hits {
+            let files: Vec<Uuid> = file_refs(&hit.content).iter().map(|f| f.id).collect();
+            let mut names = self.file_names(graph, files.iter().copied())?;
+            // Taken out of the names, so each file comes once.
+            hit.files = files
+                .into_iter()
+                .filter_map(|id| names.remove_entry(&id))
+                .collect();
             hit.content = self.text_to_read(graph, std::mem::take(&mut hit.content))?;
         }
         Ok(hits)

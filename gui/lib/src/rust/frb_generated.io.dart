@@ -49,13 +49,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  Changed dco_decode_box_autoadd_changed(dynamic raw);
+
+  @protected
   Completed dco_decode_box_autoadd_completed(dynamic raw);
 
   @protected
   LinkedBlocks dco_decode_box_autoadd_linked_blocks(dynamic raw);
 
   @protected
+  StoredFile dco_decode_box_autoadd_stored_file(dynamic raw);
+
+  @protected
   Typing dco_decode_box_autoadd_typing(dynamic raw);
+
+  @protected
+  Changed dco_decode_changed(dynamic raw);
 
   @protected
   Completed dco_decode_completed(dynamic raw);
@@ -64,7 +73,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Found dco_decode_found(dynamic raw);
 
   @protected
+  int dco_decode_i_32(dynamic raw);
+
+  @protected
   PlatformInt64 dco_decode_i_64(dynamic raw);
+
+  @protected
+  LinkKind dco_decode_link_kind(dynamic raw);
 
   @protected
   LinkSpan dco_decode_link_span(dynamic raw);
@@ -94,13 +109,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Int64List dco_decode_list_prim_i_64_strict(dynamic raw);
 
   @protected
+  List<int> dco_decode_list_prim_u_32_loose(dynamic raw);
+
+  @protected
   Uint32List dco_decode_list_prim_u_32_strict(dynamic raw);
+
+  @protected
+  List<int> dco_decode_list_prim_u_8_loose(dynamic raw);
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<StoredFile> dco_decode_list_stored_file(dynamic raw);
+
+  @protected
   List<Target> dco_decode_list_target(dynamic raw);
+
+  @protected
+  List<TaskState> dco_decode_list_task_state(dynamic raw);
 
   @protected
   List<TextFound> dco_decode_list_text_found(dynamic raw);
@@ -109,10 +136,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
+  Changed? dco_decode_opt_box_autoadd_changed(dynamic raw);
+
+  @protected
   Completed? dco_decode_opt_box_autoadd_completed(dynamic raw);
 
   @protected
   LinkedBlocks? dco_decode_opt_box_autoadd_linked_blocks(dynamic raw);
+
+  @protected
+  StoredFile? dco_decode_opt_box_autoadd_stored_file(dynamic raw);
 
   @protected
   Typing? dco_decode_opt_box_autoadd_typing(dynamic raw);
@@ -121,13 +154,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Int64List? dco_decode_opt_list_prim_i_64_strict(dynamic raw);
 
   @protected
+  Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
+
+  @protected
   PageBlock dco_decode_page_block(dynamic raw);
 
   @protected
   PageFound dco_decode_page_found(dynamic raw);
 
   @protected
+  StoredFile dco_decode_stored_file(dynamic raw);
+
+  @protected
   Target dco_decode_target(dynamic raw);
+
+  @protected
+  TaskState dco_decode_task_state(dynamic raw);
 
   @protected
   TextFound dco_decode_text_found(dynamic raw);
@@ -175,6 +217,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  Changed sse_decode_box_autoadd_changed(SseDeserializer deserializer);
+
+  @protected
   Completed sse_decode_box_autoadd_completed(SseDeserializer deserializer);
 
   @protected
@@ -183,7 +228,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  StoredFile sse_decode_box_autoadd_stored_file(SseDeserializer deserializer);
+
+  @protected
   Typing sse_decode_box_autoadd_typing(SseDeserializer deserializer);
+
+  @protected
+  Changed sse_decode_changed(SseDeserializer deserializer);
 
   @protected
   Completed sse_decode_completed(SseDeserializer deserializer);
@@ -192,7 +243,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Found sse_decode_found(SseDeserializer deserializer);
 
   @protected
+  int sse_decode_i_32(SseDeserializer deserializer);
+
+  @protected
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
+
+  @protected
+  LinkKind sse_decode_link_kind(SseDeserializer deserializer);
 
   @protected
   LinkSpan sse_decode_link_span(SseDeserializer deserializer);
@@ -224,19 +281,34 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Int64List sse_decode_list_prim_i_64_strict(SseDeserializer deserializer);
 
   @protected
+  List<int> sse_decode_list_prim_u_32_loose(SseDeserializer deserializer);
+
+  @protected
   Uint32List sse_decode_list_prim_u_32_strict(SseDeserializer deserializer);
+
+  @protected
+  List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer);
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<StoredFile> sse_decode_list_stored_file(SseDeserializer deserializer);
+
+  @protected
   List<Target> sse_decode_list_target(SseDeserializer deserializer);
+
+  @protected
+  List<TaskState> sse_decode_list_task_state(SseDeserializer deserializer);
 
   @protected
   List<TextFound> sse_decode_list_text_found(SseDeserializer deserializer);
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
+
+  @protected
+  Changed? sse_decode_opt_box_autoadd_changed(SseDeserializer deserializer);
 
   @protected
   Completed? sse_decode_opt_box_autoadd_completed(SseDeserializer deserializer);
@@ -247,10 +319,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  StoredFile? sse_decode_opt_box_autoadd_stored_file(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Typing? sse_decode_opt_box_autoadd_typing(SseDeserializer deserializer);
 
   @protected
   Int64List? sse_decode_opt_list_prim_i_64_strict(SseDeserializer deserializer);
+
+  @protected
+  Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
   PageBlock sse_decode_page_block(SseDeserializer deserializer);
@@ -259,7 +339,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PageFound sse_decode_page_found(SseDeserializer deserializer);
 
   @protected
+  StoredFile sse_decode_stored_file(SseDeserializer deserializer);
+
+  @protected
   Target sse_decode_target(SseDeserializer deserializer);
+
+  @protected
+  TaskState sse_decode_task_state(SseDeserializer deserializer);
 
   @protected
   TextFound sse_decode_text_found(SseDeserializer deserializer);
@@ -278,9 +364,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
-
-  @protected
-  int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
   void
@@ -313,6 +396,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_changed(Changed self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_completed(
     Completed self,
     SseSerializer serializer,
@@ -325,7 +411,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_stored_file(
+    StoredFile self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_typing(Typing self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_changed(Changed self, SseSerializer serializer);
 
   @protected
   void sse_encode_completed(Completed self, SseSerializer serializer);
@@ -334,7 +429,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_found(Found self, SseSerializer serializer);
 
   @protected
+  void sse_encode_i_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_link_kind(LinkKind self, SseSerializer serializer);
 
   @protected
   void sse_encode_link_span(LinkSpan self, SseSerializer serializer);
@@ -376,10 +477,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_prim_u_32_loose(
+    List<int> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_prim_u_32_strict(
     Uint32List self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_prim_u_8_strict(
@@ -388,7 +498,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_stored_file(
+    List<StoredFile> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_target(List<Target> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_task_state(
+    List<TaskState> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_text_found(
@@ -400,6 +522,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_changed(
+    Changed? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_completed(
     Completed? self,
     SseSerializer serializer,
@@ -408,6 +536,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_linked_blocks(
     LinkedBlocks? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_stored_file(
+    StoredFile? self,
     SseSerializer serializer,
   );
 
@@ -424,13 +558,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_list_prim_u_8_strict(
+    Uint8List? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_page_block(PageBlock self, SseSerializer serializer);
 
   @protected
   void sse_encode_page_found(PageFound self, SseSerializer serializer);
 
   @protected
+  void sse_encode_stored_file(StoredFile self, SseSerializer serializer);
+
+  @protected
   void sse_encode_target(Target self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_task_state(TaskState self, SseSerializer serializer);
 
   @protected
   void sse_encode_text_found(TextFound self, SseSerializer serializer);
@@ -449,9 +595,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_i_32(int self, SseSerializer serializer);
 }
 
 // Section: wire_class

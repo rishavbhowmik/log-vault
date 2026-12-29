@@ -343,7 +343,8 @@ Any file can be stored in the database: an image, a PDF, a table. A block points
 - **A file belongs to one graph,** as a page does.
 - **Stored in parts** of 256 KB, 32 of them (8 MB) in one write (in an import: all in the import's one write). So your text can be saved in between, and a big file is never in memory as a whole. The size and the MD5 are written last. A file that was cut off has none: it is not in the list, and is removed when the database is next opened.
 - **The same file twice:** the MD5 of the contents is stored with each file. When you add a file with the size and the MD5 of a stored one, the app asks whether to use that one or to store it again. The names don't matter. A new file is read for this only if a stored one has the same size. MD5 is good for noticing a copy, not for security: someone can make two different files with one MD5 on purpose. Then *Store it again* keeps both.
-- **A thumbnail** has a place in the table, but nothing makes one yet. Empty means that none was made; a value of no bytes means that none can be made. So the table itself says what is still to do, and no list of jobs is stored.
+- **A thumbnail** is a small picture of an image or of the first page of a PDF. The Mac app makes it when the file is first shown, and keeps it in the table. Empty means that none was made yet; a value of no bytes means that none can be made. So the table itself says what is still to do, and no list of jobs is stored.
+- **To show a file,** the Mac app reads it into memory. It is never written to the disk outside the database.
 - **The original stays where it was,** not encrypted, until you delete it yourself.
 
 ### The reference index
@@ -629,6 +630,7 @@ log-vault keeps **everything in one SQLCipher file**, and SQLCipher encrypts all
 - **Permissions:** the file is created readable only by you (`0600`). When the app makes the default folder, it makes it openable only by you (`0700`). A folder you name yourself (`log-vault <path>`) is left as it is.
 - **Temporary data** of SQLite is kept in memory, not in temp files. The short-lived rollback file SQLite writes next to the database during a write is encrypted too.
 - **Our copies of the password are wiped from memory after use.** Password fields are our own small input, not the text editor, which keeps undo copies. The database library also gets the password, in the text of a command. The app can't wipe that text.
+- **One app at a time:** while an app has the database open, it holds a lock on a small file beside it, `log-vault.db.lock`. Both apps use the same database, and without the lock each could save its old text over what the other wrote. The file is empty and stays there; the system releases the lock when the app ends, also after a crash. Where no lock can be made, as in a folder you can't write to, the database opens without one.
 - **The only other file the app writes is `config.toml`,** which holds settings only (see *Settings*). Even "which graph did I use last" is stored inside the database.
 
 ### The tables

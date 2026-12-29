@@ -7,7 +7,7 @@ use std::ops::Range;
 use chrono::{Days, NaiveDate};
 use lv_core::{
     Block, LinkForm, STATES, Uuid, block_ref_text, is_journal_name, is_valid_name, journal_date,
-    moved, name_key, next_state, parent, state_index, state_of, tree, typed_link,
+    moved, name_key, parent, state_index, state_of, tree, typed_link,
 };
 use lv_store::{BlockOffers, Error, FileInfo, GraphInfo, Id, PageInfo};
 use ratatui::crossterm::event::{
@@ -52,7 +52,8 @@ const WHEEL_LINES: usize = 3;
 /// the text in it: the borders, the marker, the kind of link and the gaps.
 const LINK_BOX_WIDTH: u16 = 60;
 const LINK_BOX_SIDES: usize = 12;
-const STALE: &str = "Nothing to undo: this page was changed from another page";
+/// What the first undo with nothing to undo says on such a page.
+pub const STALE: &str = "Nothing to undo: this page was changed from another page";
 
 /// The three columns of the screen. The right one holds two boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1241,14 +1242,8 @@ impl Editor {
             self.set_alert("Task tracking is off".into());
             return;
         }
-        let (range, new) = next_state(&self.row().text);
         self.edit(Kind::Structure, |rows, cursor| {
-            rows[cursor.row].text.replace_range(range.clone(), &new);
-            if cursor.at >= range.end {
-                cursor.at = cursor.at - range.len() + new.len();
-            } else if cursor.at > range.start {
-                cursor.at = cursor.at.min(range.start + new.len());
-            }
+            cursor.at = outline::next_task(&mut rows[cursor.row].text, cursor.at);
         });
     }
 

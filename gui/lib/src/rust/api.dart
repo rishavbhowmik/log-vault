@@ -6,9 +6,10 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `db`, `found`, `from_dart`, `id`, `linked`, `names`, `shown`, `stored`, `to_dart`, `with`
+// These functions are ignored because they are not marked as `pub`: `blocks_for`, `change`, `db`, `found`, `from_dart`, `id`, `linked`, `listed`, `name_above`, `names`, `shown`, `stored`, `to_dart`, `with`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
 
-/// The links to pages and blocks in a block's text, in order.
+/// The links to pages, blocks and files in a block's text, in order.
 List<LinkSpan> links({required String text}) =>
     RustLib.instance.api.crateApiLinks(text: text);
 
@@ -17,28 +18,115 @@ Typing? typing({required String text, required int at}) =>
     RustLib.instance.api.crateApiTyping(text: text, at: at);
 
 /// Writes a link over what is typed of it at the cursor: to `page`, or to
-/// `block`, or with neither to a new page of the name typed.
+/// `block` or `file`, or with none of them to a new page of the name typed.
 Completed? complete({
   required String text,
   required int at,
   String? page,
   String? block,
+  String? file,
 }) => RustLib.instance.api.crateApiComplete(
   text: text,
   at: at,
   page: page,
   block: block,
+  file: file,
 );
+
+/// The link `link`, which is one whole link, with another text of its own, or
+/// without one. `None` if there is no such link.
+String? withLabel({required String link, required String label}) =>
+    RustLib.instance.api.crateApiWithLabel(link: link, label: label);
+
+/// `Enter`: a new block below, or one level up in an empty nested block.
+Changed? enter({required List<PageBlock> blocks, required int row}) =>
+    RustLib.instance.api.crateApiEnter(blocks: blocks, row: row);
+
+/// A new block right below the one at `row`.
+Changed? openBelow({required List<PageBlock> blocks, required int row}) =>
+    RustLib.instance.api.crateApiOpenBelow(blocks: blocks, row: row);
+
+/// Joins a block to the one above. Its children are kept.
+Changed? joinUp({required List<PageBlock> blocks, required int row}) =>
+    RustLib.instance.api.crateApiJoinUp(blocks: blocks, row: row);
+
+/// Moves a block and those under it one level deeper, or back. `None` if it
+/// can't move.
+Changed? moveBlock({
+  required List<PageBlock> blocks,
+  required int row,
+  required bool deeper,
+}) => RustLib.instance.api.crateApiMoveBlock(
+  blocks: blocks,
+  row: row,
+  deeper: deeper,
+);
+
+/// A space typed right after a `-` that starts a line, at `at`: a new block.
+/// `None` if the `-` is not one, and the space is only a space.
+Changed? typedMarker({
+  required List<PageBlock> blocks,
+  required int row,
+  required int at,
+}) =>
+    RustLib.instance.api.crateApiTypedMarker(blocks: blocks, row: row, at: at);
+
+/// The text of a block in its next task state, and where the cursor goes.
+Completed nextTask({required String text, required int at}) =>
+    RustLib.instance.api.crateApiNextTask(text: text, at: at);
+
+/// Whether a block is a finished task.
+bool isDone({required String text}) =>
+    RustLib.instance.api.crateApiIsDone(text: text);
+
+/// What to say when there is nothing to undo, because the page was changed
+/// from another place.
+String nothingToUndo() => RustLib.instance.api.crateApiNothingToUndo();
+
+/// Opens a web address in the browser.
+Future<void> openAddress({required String address}) =>
+    RustLib.instance.api.crateApiOpenAddress(address: address);
+
+/// Copies a web address to the system's clipboard. Nothing else may go there.
+Future<void> copyAddress({required String address}) =>
+    RustLib.instance.api.crateApiCopyAddress(address: address);
+
+/// The database both apps use. Makes its folder if needed.
+String defaultDatabase() => RustLib.instance.api.crateApiDefaultDatabase();
+
+/// Pastes text at the cursor. Its `- ` lines become blocks.
+Changed? paste({
+  required List<PageBlock> blocks,
+  required int row,
+  required int at,
+  required String text,
+}) => RustLib.instance.api.crateApiPaste(
+  blocks: blocks,
+  row: row,
+  at: at,
+  text: text,
+);
+
+/// The row after a block and all those under it.
+int subtreeEnd({required List<int> depths, required int row}) =>
+    RustLib.instance.api.crateApiSubtreeEnd(depths: depths, row: row);
 
 /// A reference to a block, as it is written in a text.
 String blockReference({required String id}) =>
     RustLib.instance.api.crateApiBlockReference(id: id);
+
+/// A reference to a file, as it is written in a text.
+String fileReference({required String id}) =>
+    RustLib.instance.api.crateApiFileReference(id: id);
 
 /// The id for a new block.
 String newBlockId() => RustLib.instance.api.crateApiNewBlockId();
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Vault>>
 abstract class Vault implements RustOpaqueInterface {
+  /// Stores a file, and gives its id. Texts can be saved meanwhile.
+  Future<String> addFile({required String path, required String name});
+
   /// Creates a new encrypted database. Never overwrites a file.
   static Future<Vault> create({
     required String path,
@@ -50,6 +138,22 @@ abstract class Vault implements RustOpaqueInterface {
     graph: graph,
   );
 
+  /// Deletes a file for good. The blocks that point at it stay.
+  Future<void> deleteFile({required String id});
+
+  /// The contents of a file, in memory. `None` if it has more than `most`
+  /// bytes.
+  Future<Uint8List?> fileContents({
+    required String id,
+    required PlatformInt64 most,
+  });
+
+  /// Every file, the one added last first.
+  Future<List<StoredFile>> files();
+
+  /// Keeps the small picture of a file. Empty if none can be made.
+  Future<void> keepThumbnail({required String id, required List<int> picture});
+
   /// The blocks on other pages that link to this one: the first `limit`.
   Future<Linked> loadLinked({required String name, required int limit});
 
@@ -59,6 +163,12 @@ abstract class Vault implements RustOpaqueInterface {
   static Future<Vault> open({required String path, required String password}) =>
       RustLib.instance.api.crateApiVaultOpen(path: path, password: password);
 
+  /// How many pages there are that are not journals.
+  Future<int> pageCount();
+
+  /// `rows` names of those pages, A→Z, from position `top` on.
+  Future<List<String>> pageNames({required int top, required int rows});
+
   /// The page a block is on. `None` if the block is gone.
   Future<String?> pageOf({required String block});
 
@@ -67,6 +177,9 @@ abstract class Vault implements RustOpaqueInterface {
 
   /// A linked block, read again. `None` if it is gone.
   Future<LinkedBlocks?> reloadLinked({required String block});
+
+  /// The stored file with the same contents as the one at `path`, if any.
+  Future<StoredFile?> sameFile({required String path});
 
   /// Saves a linked block where it is. Gives its new roots, or `None` if it
   /// is gone from its page. Without text it is deleted.
@@ -82,10 +195,12 @@ abstract class Vault implements RustOpaqueInterface {
     required List<PageBlock> blocks,
   });
 
-  /// Up to `pages` page names and `texts` blocks for what was typed.
+  /// Up to `pages` page names, `files` files and `texts` blocks for what was
+  /// typed.
   Future<Found> search({
     required String query,
     required int pages,
+    required int files,
     required int texts,
   });
 
@@ -99,32 +214,78 @@ abstract class Vault implements RustOpaqueInterface {
     required String inside,
   });
 
+  /// Files for a reference that is being typed.
+  Future<List<StoredFile>> suggestFiles({required String query});
+
   /// Page names for a link that is being typed.
   Future<List<String>> suggestPages({required String query});
 
-  /// What references to these blocks show: the first line of each. One that
-  /// is gone or empty is left out.
+  /// Pages and blocks for a link with its own text. With nothing typed yet,
+  /// the pages are `recent`.
+  Future<BlocksOffered> suggestTargets({
+    required String query,
+    required String inside,
+    required List<String> recent,
+  });
+
+  /// What references to these blocks and files show: the first line of the
+  /// block, or the name of the file. One that is gone or empty is left out.
   Future<List<Target>> targets({required List<String> ids});
+
+  /// Each task state, in their order, with how many blocks link to it.
+  Future<List<TaskState>> tasks();
+
+  /// The small picture of a file. `None`: none was made yet. Empty: none
+  /// can be made.
+  Future<Uint8List?> thumbnail({required String id});
 }
 
 class BlocksOffered {
+  /// Before the blocks: only for a link with its own text.
+  final List<String> pages;
   final List<TextFound> blocks;
 
   /// Only the hottest blocks were looked at.
   final bool onlyHot;
 
-  const BlocksOffered({required this.blocks, required this.onlyHot});
+  const BlocksOffered({
+    required this.pages,
+    required this.blocks,
+    required this.onlyHot,
+  });
 
   @override
-  int get hashCode => blocks.hashCode ^ onlyHot.hashCode;
+  int get hashCode => pages.hashCode ^ blocks.hashCode ^ onlyHot.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is BlocksOffered &&
           runtimeType == other.runtimeType &&
+          pages == other.pages &&
           blocks == other.blocks &&
           onlyHot == other.onlyHot;
+}
+
+/// The blocks after a change to their tree, and where the cursor goes.
+class Changed {
+  final List<PageBlock> blocks;
+  final int row;
+  final int at;
+
+  const Changed({required this.blocks, required this.row, required this.at});
+
+  @override
+  int get hashCode => blocks.hashCode ^ row.hashCode ^ at.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Changed &&
+          runtimeType == other.runtimeType &&
+          blocks == other.blocks &&
+          row == other.row &&
+          at == other.at;
 }
 
 /// A text after a suggestion was written into it.
@@ -149,19 +310,28 @@ class Completed {
 class Found {
   final List<PageFound> pages;
   final bool morePages;
+  final List<StoredFile> files;
+  final bool moreFiles;
   final List<TextFound> texts;
   final bool moreTexts;
 
   const Found({
     required this.pages,
     required this.morePages,
+    required this.files,
+    required this.moreFiles,
     required this.texts,
     required this.moreTexts,
   });
 
   @override
   int get hashCode =>
-      pages.hashCode ^ morePages.hashCode ^ texts.hashCode ^ moreTexts.hashCode;
+      pages.hashCode ^
+      morePages.hashCode ^
+      files.hashCode ^
+      moreFiles.hashCode ^
+      texts.hashCode ^
+      moreTexts.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -170,29 +340,41 @@ class Found {
           runtimeType == other.runtimeType &&
           pages == other.pages &&
           morePages == other.morePages &&
+          files == other.files &&
+          moreFiles == other.moreFiles &&
           texts == other.texts &&
           moreTexts == other.moreTexts;
 }
+
+enum LinkKind { page, block, file, web }
 
 /// A link in a text. Places in a text are counted as Dart counts them.
 class LinkSpan {
   final int start;
   final int end;
+  final LinkKind kind;
 
-  /// The id of a block, or the name of a page.
-  final bool toBlock;
+  /// The name of a page, the id of a block or a file, or a web address.
   final String target;
+
+  /// The text of its own, if it has one: `[text]((…))`.
+  final String? label;
 
   const LinkSpan({
     required this.start,
     required this.end,
-    required this.toBlock,
+    required this.kind,
     required this.target,
+    this.label,
   });
 
   @override
   int get hashCode =>
-      start.hashCode ^ end.hashCode ^ toBlock.hashCode ^ target.hashCode;
+      start.hashCode ^
+      end.hashCode ^
+      kind.hashCode ^
+      target.hashCode ^
+      label.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -201,8 +383,9 @@ class LinkSpan {
           runtimeType == other.runtimeType &&
           start == other.start &&
           end == other.end &&
-          toBlock == other.toBlock &&
-          target == other.target;
+          kind == other.kind &&
+          target == other.target &&
+          label == other.label;
 }
 
 /// The first of the linked blocks of a page, and how many there are.
@@ -232,8 +415,9 @@ class LinkedBlocks {
   /// The rows it is stored in. They change when it is saved.
   final Int64List roots;
 
-  /// The blocks above it, outermost first. Shown, not edited.
-  final List<String> above;
+  /// The blocks above it, outermost first: their ids and first lines.
+  /// Shown, not edited.
+  final List<Target> above;
   final List<PageBlock> blocks;
 
   const LinkedBlocks({
@@ -299,7 +483,55 @@ class PageFound {
           date == other.date;
 }
 
-/// What a block reference shows.
+/// A stored file, without its contents.
+class StoredFile {
+  final String id;
+  final String name;
+
+  /// In bytes.
+  final PlatformInt64 size;
+
+  /// When it was added, in seconds since 1970.
+  final PlatformInt64 added;
+
+  /// How many blocks point at it.
+  final int blocks;
+
+  /// Its size, its day and its number of blocks, to show beside the name.
+  final String about;
+
+  const StoredFile({
+    required this.id,
+    required this.name,
+    required this.size,
+    required this.added,
+    required this.blocks,
+    required this.about,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      size.hashCode ^
+      added.hashCode ^
+      blocks.hashCode ^
+      about.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is StoredFile &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          size == other.size &&
+          added == other.added &&
+          blocks == other.blocks &&
+          about == other.about;
+}
+
+/// What a reference to a block or a file shows.
 class Target {
   final String id;
   final String text;
@@ -318,6 +550,25 @@ class Target {
           text == other.text;
 }
 
+/// A task state, which is a page.
+class TaskState {
+  final String name;
+  final int blocks;
+
+  const TaskState({required this.name, required this.blocks});
+
+  @override
+  int get hashCode => name.hashCode ^ blocks.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TaskState &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          blocks == other.blocks;
+}
+
 class TextFound {
   final String page;
   final String block;
@@ -326,16 +577,24 @@ class TextFound {
   /// What matches: start and end, one after the other.
   final Uint32List marks;
 
+  /// The files in the block, with their names.
+  final List<Target> files;
+
   const TextFound({
     required this.page,
     required this.block,
     required this.text,
     required this.marks,
+    required this.files,
   });
 
   @override
   int get hashCode =>
-      page.hashCode ^ block.hashCode ^ text.hashCode ^ marks.hashCode;
+      page.hashCode ^
+      block.hashCode ^
+      text.hashCode ^
+      marks.hashCode ^
+      files.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -345,19 +604,29 @@ class TextFound {
           page == other.page &&
           block == other.block &&
           text == other.text &&
-          marks == other.marks;
+          marks == other.marks &&
+          files == other.files;
 }
 
 /// The link being typed at the cursor.
 class Typing {
   final int start;
   final String query;
-  final bool block;
+  final LinkKind kind;
 
-  const Typing({required this.start, required this.query, required this.block});
+  /// After a text, `[text]((`: a page or a block. The kind is block.
+  final bool labelled;
+
+  const Typing({
+    required this.start,
+    required this.query,
+    required this.kind,
+    required this.labelled,
+  });
 
   @override
-  int get hashCode => start.hashCode ^ query.hashCode ^ block.hashCode;
+  int get hashCode =>
+      start.hashCode ^ query.hashCode ^ kind.hashCode ^ labelled.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -366,5 +635,6 @@ class Typing {
           runtimeType == other.runtimeType &&
           start == other.start &&
           query == other.query &&
-          block == other.block;
+          kind == other.kind &&
+          labelled == other.labelled;
 }

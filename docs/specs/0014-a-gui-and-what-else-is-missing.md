@@ -4,8 +4,8 @@ Status: in progress.
 
 | Part | State |
 |---|---|
-| The Mac app, in Flutter (section 2) | A trial is built and committed. What it does: `docs/manual-gui.md` |
-| Files (section 2) | Built: added by drag and drop, shown by name, listed, deleted. Next: viewers for images and PDFs |
+| The Mac app, in Flutter (section 2) | Built: writing, files, search, and the same database as the terminal app. What it does: `docs/manual-gui.md` |
+| Files (section 2) | Built: added by drag and drop, shown by name, listed, deleted. Images and PDFs are shown in the app, with small pictures in the blocks |
 | What the Mac app still lacks (section 2) | Listed, order proposed |
 | Screenshots (section 2), Obsidian (3), export (4), auth app (8) | Proposals, not built |
 | Backup (section 5) | Moved to spec 0015 |
@@ -23,6 +23,11 @@ On the GUI:
 - "I think, it's final. I will build desktop & mobile apps in flutter only for now. Think about gpui based desktop app later (because this fullter app is taking 200MB in runtime, I wanted it to be better than logseq), not now."
 - "Only show recent pages in right bar. rest of the window will be for editor. to got to other days, you don't need a list, you can just scroll down and go there."
 - "the clipboard can not be used, because this is privacy focused tool"
+- "for full page list, full file list, we have dedicated layouts. on app right bar only has task list & recent items (the recent pages & files)". Built.
+- "see if we can get rid of the top notch of the app, the space next to red yellow green window buttons. we can fill that space to keep the app clean." Built: the app draws up to the top edge; back, the journal and search are in that row.
+- "like in app's notes app, the window edges have bigger radius", "the search button is too small", "the partition line of right bar is stupid", "you gave option just go back, but there should be both", "the \"today button\" should be something that hovers over the older journal's top center, with up arrow key. \"Today's journal\"". Built: the corners are those macOS gives a window with a toolbar.
+- "I think both TUI & GUI can share common DB." Built: one file, and a lock so that only one app has it open.
+- "editor features should match that of TUI in the GUI. because TUI's editor controls are perfect." Built: every key of the terminal app's EDIT mode, one undo for a page and its boxes, block view.
 
 On files:
 - "Ability to add file. Just drag & drop image, pdf, csv, ppt... etc. (No need to show preview right now, just file name is enough). But that means, we need new tables in the DB, I need to review the structure."
@@ -85,16 +90,16 @@ Compared with the terminal app, in the order I'd build it. The order is a propos
 
 | Step | What |
 |---|---|
-| 1. Safety | A message when saving a linked box fails. A way to quit when saving keeps failing. Typing a new password twice. A lock, so that only one app has the file open: this one changes the terminal app too |
-| 2. Writing | (Arrow keys into the next block or box: built.) A typed `- ` at the start of a later line makes a new block. One undo for a page and its linked boxes. The cursor where you left it |
-| 3. Finding | Tasks, a list of all pages, back to the previous page |
-| 4. Pages | Rename and merge, hierarchy, web links |
-| 5. The rest | Graphs, Logseq import, block view, options |
+| 1. Safety | Built: the lock, typing a new password twice, a message when saving a linked box fails, and a question when saving fails while quitting |
+| 2. Writing | Built |
+| 3. Finding | Built: the tasks, a list of all pages, back to the previous page |
+| 4. Pages | Rename and merge, hierarchy. (Web links: built) |
+| 5. The rest | Graphs, Logseq import, options. (Block view: built) |
 
 Also missing: automated tests for `gui/`. The trial was tested by hand and by tests that were thrown away.
 
 ### Files: images, PDF, CSV, PowerPoint and any other
-First step: drag and drop a file, and show its name. **Built.** Next, in your words: "we will work on file viewers, to view the files inside the app itself — images & pdfs will be enough for now".
+**Built,** first the files and their names, then the viewers. Your words for those: "we will work on file viewers, to view the files inside the app itself — images & pdfs will be enough for now".
 
 #### The tables
 Three new tables. No existing table changes.
@@ -142,7 +147,7 @@ CREATE INDEX block_file_uuid ON block_file(file_uuid);
 `((file:6b15846e-7042-4fae-a3b3-ab01d6725f89))` in the block's text. On screen it is the file's name. It works like a block reference: for the cursor it is one character, and `Backspace` deletes all of it.
 
 - **The name is only in `file`.** Written in the text it would be a second copy, and names break links: `Invoice #12.pdf` would make a tag `#12.pdf`.
-- **Search** therefore looks at file names too, and shows the blocks that hold them, first. Text search alone would not find `report`. The word `file` finds every block with a file, because the index holds the text as written.
+- **Search** therefore looks at file names too, and shows the blocks that hold them, first. Text search alone would not find `report`. The word `file` finds every block with a file, because the index holds the text as written. In the Mac app the files themselves are results too, between the pages and the text, so one that no block points at is also found.
 - A block can hold text and several files.
 
 #### Finding a file while you write
@@ -167,12 +172,14 @@ The schema number goes from 5 to 7 (6 was the same without `md5`, for a day; 8 c
 #### Files in a Logseq import
 Built. Your words: "for us files are different entity. which means our import feature also has to improve", and "for files `[]((file:<uuid>))`". `![i2.jpg](../assets/i2_1798530634613_0.jpg)` becomes `[i2.jpg]((file:id))`, and the file comes in as `i2.jpg`. The export has only the path, so the app looks in the folder `assets` beside the `.edn` file.
 
-#### Thumbnails: the column is there, nothing makes them yet
+#### Thumbnails
 Your words: "keep a thumbnail blob column in file table", "later thumnails can be created in background on demand", "it won't block UI or any other background process", "if needed maintain a table for task queues", "it will prioritise based on their freshness".
 
 - **No table for jobs: it is not needed for this.** What is still to do is already in `file`: a thumbnail that is NULL. One that failed is stored empty, so it isn't tried again and again. A second table would have to be kept in step with that.
 - **The order lives in memory.** When a journal or search results are shown, their files go to the front, the newest demand first. A demand is only worth something while the app is open; after a restart, what is on screen asks again.
-- **To build with the viewers:** one worker of its own, one file at a time, each stored in its own short transaction, so saving never waits for it.
+- **Built with the viewers:** one worker of its own, one file at a time, each stored in its own short transaction, so saving never waits for it.
+- **When one is made:** a block with the file, its row in the list of files, a text result of search, or a row offered after `((file:` comes on screen. All of them use the same picture of 800 pixels: a smaller one would need another column and save almost nothing.
+- **800 pixels** on the longer side, as JPEG, or PNG if parts can be seen through.
 - A table is worth it for a job whose need can't be read from the data. None is planned.
 
 #### Integrity: new rules
@@ -192,18 +199,22 @@ Your words: "keep a thumbnail blob column in file table", "later thumnails can b
 
 Speed doesn't decide it. 256 KB is small enough for the sync folder of spec 0015 (it answers question 4 there). One step of 8 MB took at most 30 ms. Deleting took 1.1 s, giving the space back 0.4 s.
 
+#### Viewers
+- **The system draws them:** PDFKit and ImageIO, in about 150 lines of Swift (`Pictures.swift`). No package was added. Another system needs its own such file.
+- **A PDF is shown as pictures of its pages,** not with Apple's own view: that one can copy text to the system clipboard.
+
 #### Crates and packages
 None planned. Flutter has no drag and drop from Finder; about 30 lines of Swift in our window class should do it, in place of a package. Built that way. One crate was added later: `md5`, for the hash.
 
 #### Also to know
 - **In the terminal app** a block shows the file's name too. Adding files there is not in this step.
 - **The database grows by the size of the files,** and an outsider can see how much.
-- **Not in this step:** viewers, getting a file out again, pasting an image, making thumbnails, sync.
+- **Not built:** getting a file out again, pasting an image, sync.
 
 ### Screenshots
 Your words: "in mac when you do cmd+shift+4 it takes screen shot of area you want and stores it on disk. our screenshot feature stores it directly into log-vault db."
 
-Not built. It needs *Files* first.
+Not built. What it needs, *Files*, is there.
 
 - **A shortcut in the desktop app:** drag an area, and the picture goes into the open block as a file. It is never a file on disk and never on the system clipboard.
 - **It must be taken in memory.** The system's own `screencapture` tool writes a file, which breaks "no plaintext journal data outside the database". So the app asks the system for the pixels itself. On a Mac that needs the user's *Screen Recording* permission. Not checked: how to do this from Flutter, on each system. Any crate or package is named before it is added.
@@ -239,7 +250,7 @@ Not built. A proposal.
 | `[[Note#Heading]]` | `[[Note]]`; the heading part is dropped | |
 | `^id` at the end of a paragraph, and `[[Note#^id]]` | A block reference `((id))` to that block | |
 | `![[Note]]` (a note shown inside another) | A plain link `[[Note]]` | |
-| Pictures and other files | Stored as files (section 2, *Files*), and linked from the block that showed them. If this import is built before files are: left out, and the message says how many | |
+| Pictures and other files | Stored as files (section 2, *Files*), and linked from the block that showed them | |
 
 ### How it would be built
 - **A new reader in `lv-import`,** beside the Logseq one. It returns the same pages and blocks, so `lv-store` and the app's import form don't change.
@@ -298,7 +309,6 @@ What Logseq has and neither of our apps does, for you to pick from. Not proposal
 | `SCHEDULED:`, `DEADLINE:`, `WAITING`, `CANCELED` | Kept as text |
 | Queries | No way to list "all TODO under project X"; the task pages and search are what there is |
 | A link with other text, `[[Page\|text]]` | Built as `[text]((Page))`: spec 0015, section 14 |
-| Pictures and files | Next: section 2, *Files*. Previews come later |
 | Templates | None |
 | Logseq database graphs | Their export is refused; only file graphs are imported |
 | Linux | The terminal app was never tried there. The Flutter app is built for the Mac only |
@@ -309,7 +319,7 @@ What Logseq has and neither of our apps does, for you to pick from. Not proposal
 The numbers stay as they were, so earlier answers still fit.
 
 ### Open: can wait
-2. **Order of the big things** after files: the steps in *What the Mac app still lacks*, `lv-app`, sync. **I recommend step 1 (safety) first,** then step 2.
+2. **Order of the big things** after files: the steps in *What the Mac app still lacks*, `lv-app`, sync. Steps 1 to 3 are built. **I recommend step 4 (pages) next.**
 4. **Obsidian folders.** Should `folder/Note.md` become the page `folder/Note` (the folders are the hierarchy, and every link is written again with its folder), or the page `Note` (folders are dropped, and two notes with one name need a rule)? **I recommend the first:** no note is lost.
 5. **Obsidian headings.** Should the text under a heading become its children, or stay beside it as following blocks? **I recommend children:** it gives an outline you can open as a block view.
 7. **Export** (not now)**.** Is a Markdown folder in Logseq's layout the right way out, behind a command and a `y`?

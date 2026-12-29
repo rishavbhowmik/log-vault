@@ -1,13 +1,20 @@
 //! What Dart can call.
 #![forbid(unsafe_code)]
 
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use log_vault::config::Config;
+use log_vault::desktop::{copy_web, open_web};
+use log_vault::outline::{self, Row};
 use log_vault::search::{date_in_words, find_all, journal_matches};
 use log_vault::suggest::{MAX_OFFERS, Offers, Suggest};
-use lv_core::{Block, LinkForm, Uuid, block_ref_text, block_refs, ref_spans, stored_form};
-use lv_store::{BlockOffers, Db, Error, LinkedGroup};
+use lv_core::{
+    Block, LinkForm, STATES, Uuid, block_ref_text, block_refs, file_ref_text, file_refs, ref_spans,
+    state_of, web_links,
+};
+use lv_store::{BlockOffers, Db, Error, InUse, LinkedGroup};
 
 /// One block of a page. `depth` 0 is the top level.
 pub struct PageBlock {
@@ -22,8 +29,9 @@ pub struct LinkedBlocks {
     pub source: String,
     /// The rows it is stored in. They change when it is saved.
     pub roots: Vec<i64>,
-    /// The blocks above it, outermost first. Shown, not edited.
-    pub above: Vec<String>,
+    /// The blocks above it, outermost first: their ids and first lines.
+    /// Shown, not edited.
+    pub above: Vec<Target>,
     pub blocks: Vec<PageBlock>,
 }
 
@@ -33,16 +41,40 @@ pub struct Linked {
     pub first: Vec<LinkedBlocks>,
 }
 
+#[derive(Clone, Copy)]
+pub enum LinkKind {
+    Page,
+    Block,
+    File,
+    Web,
+}
+
 /// A link in a text. Places in a text are counted as Dart counts them.
 pub struct LinkSpan {
     pub start: u32,
     pub end: u32,
-    /// The id of a block, or the name of a page.
-    pub to_block: bool,
+    pub kind: LinkKind,
+    /// The name of a page, the id of a block or a file, or a web address.
     pub target: String,
+    /// The text of its own, if it has one: `[text]((…))`.
+    pub label: Option<String>,
 }
 
-/// What a block reference shows.
+/// A stored file, without its contents.
+pub struct StoredFile {
+    pub id: String,
+    pub name: String,
+    /// In bytes.
+    pub size: i64,
+    /// When it was added, in seconds since 1970.
+    pub added: i64,
+    /// How many blocks point at it.
+    pub blocks: u32,
+    /// Its size, its day and its number of blocks, to show beside the name.
+    pub about: String,
+}
+
+/// What a reference to a block or a file shows.
 pub struct Target {
     pub id: String,
     pub text: String,
@@ -52,13 +84,21 @@ pub struct Target {
 pub struct Typing {
     pub start: u32,
     pub query: String,
-    pub block: bool,
+    pub kind: LinkKind,
+    /// After a text, `[text]((`: a page or a block. The kind is block.
+    pub labelled: bool,
 }
 
 /// A text after a suggestion was written into it.
 pub struct Completed {
     pub text: String,
     pub cursor: u32,
+}
+
+/// A task state, which is a page.
+pub struct TaskState {
+    pub name: String,
+    pub blocks: u32,
 }
 
 pub struct PageFound {
@@ -73,19 +113,32 @@ pub struct TextFound {
     pub text: String,
     /// What matches: start and end, one after the other.
     pub marks: Vec<u32>,
+    /// The files in the block, with their names.
+    pub files: Vec<Target>,
 }
 
 pub struct Found {
     pub pages: Vec<PageFound>,
     pub more_pages: bool,
+    pub files: Vec<StoredFile>,
+    pub more_files: bool,
     pub texts: Vec<TextFound>,
     pub more_texts: bool,
 }
 
 pub struct BlocksOffered {
+    /// Before the blocks: only for a link with its own text.
+    pub pages: Vec<String>,
     pub blocks: Vec<TextFound>,
     /// Only the hottest blocks were looked at.
     pub only_hot: bool,
+}
+
+/// The blocks after a change to their tree, and where the cursor goes.
+pub struct Changed {
+    pub blocks: Vec<PageBlock>,
+    pub row: u32,
+    pub at: u32,
 }
 
 /// A place in `text` as Dart counts it: in UTF-16 units.
@@ -104,20 +157,25 @@ fn from_dart(text: &str, at: u32) -> usize {
     found.map_or(text.len(), |(place, _)| place)
 }
 
-/// The links to pages and blocks in a block's text, in order.
+/// The links to pages, blocks and files in a block's text, in order.
 #[flutter_rust_bridge::frb(sync)]
 pub fn links(text: String) -> Vec<LinkSpan> {
-    let span = |range: std::ops::Range<usize>, to_block, target| LinkSpan {
+    let span = |range: Range<usize>, label: Option<Range<usize>>, kind, target| LinkSpan {
         start: to_dart(&text, range.start),
         end: to_dart(&text, range.end),
-        to_block,
+        kind,
         target,
+        label: label.map(|at| text[at].to_string()),
     };
     let pages = ref_spans(&text).into_iter();
     let blocks = block_refs(&text).into_iter();
+    let files = file_refs(&text).into_iter();
+    let web = web_links(&text).into_iter();
     let mut links: Vec<LinkSpan> = pages
-        .map(|found| span(found.range, false, found.name))
-        .chain(blocks.map(|found| span(found.range, true, found.id.to_string())))
+        .map(|found| span(found.range, found.label, LinkKind::Page, found.name))
+        .chain(blocks.map(|b| span(b.range, b.label, LinkKind::Block, b.id.to_string())))
+        .chain(files.map(|f| span(f.range, f.label, LinkKind::File, f.id.to_string())))
+        .chain(web.map(|at| span(at.clone(), None, LinkKind::Web, text[at].to_string())))
         .collect();
     links.sort_by_key(|link| link.start);
     links
@@ -130,28 +188,41 @@ pub fn typing(text: String, at: u32) -> Option<Typing> {
     Some(Typing {
         start: to_dart(&text, typed.start),
         query: typed.name.trim().to_string(),
-        block: typed.form == LinkForm::Block,
+        labelled: matches!(typed.form, LinkForm::Labelled),
+        kind: match typed.form {
+            LinkForm::Block | LinkForm::Labelled => LinkKind::Block,
+            LinkForm::File => LinkKind::File,
+            _ => LinkKind::Page,
+        },
     })
 }
 
 /// Writes a link over what is typed of it at the cursor: to `page`, or to
-/// `block`, or with neither to a new page of the name typed.
+/// `block` or `file`, or with none of them to a new page of the name typed.
 #[flutter_rust_bridge::frb(sync)]
 pub fn complete(
     text: String,
     at: u32,
     page: Option<String>,
     block: Option<String>,
+    file: Option<String>,
 ) -> Option<Completed> {
     let at = from_dart(&text, at);
     let typed = lv_core::typed_link(&text, at)?;
     let (start, close) = (typed.start, typed.form.close());
     let link = if let Some(id) = block {
         block_ref_text(Uuid::parse_str(&id).ok()?)
+    } else if let Some(id) = file {
+        file_ref_text(Uuid::parse_str(&id).ok()?)
     } else {
+        let pages = page.into_iter().collect();
+        let offers = match typed.form {
+            LinkForm::Labelled => Offers::targets(pages, BlockOffers::default()),
+            _ => Offers::Pages(pages),
+        };
         let chosen = Suggest {
             typed,
-            offers: Offers::Pages(page.into_iter().collect()),
+            offers,
             selected: 0,
             waiting: 0,
         };
@@ -167,10 +238,169 @@ pub fn complete(
     })
 }
 
+/// The link `link`, which is one whole link, with another text of its own, or
+/// without one. `None` if there is no such link.
+#[flutter_rust_bridge::frb(sync)]
+pub fn with_label(link: String, label: String) -> Option<String> {
+    lv_core::with_label(&link, &label)
+}
+
+/// `Enter`: a new block below, or one level up in an empty nested block.
+#[flutter_rust_bridge::frb(sync)]
+pub fn enter(blocks: Vec<PageBlock>, row: u32) -> Option<Changed> {
+    change(blocks, row, |rows, row| {
+        Some((outline::enter(rows, row), 0))
+    })
+}
+
+/// A new block right below the one at `row`.
+#[flutter_rust_bridge::frb(sync)]
+pub fn open_below(blocks: Vec<PageBlock>, row: u32) -> Option<Changed> {
+    change(blocks, row, |rows, row| {
+        Some((outline::open_below(rows, row), 0))
+    })
+}
+
+/// Joins a block to the one above. Its children are kept.
+#[flutter_rust_bridge::frb(sync)]
+pub fn join_up(blocks: Vec<PageBlock>, row: u32) -> Option<Changed> {
+    change(blocks, row, |rows, row| {
+        Some((row.checked_sub(1)?, outline::join_up(rows, row)?))
+    })
+}
+
+/// Moves a block and those under it one level deeper, or back. `None` if it
+/// can't move.
+#[flutter_rust_bridge::frb(sync)]
+pub fn move_block(blocks: Vec<PageBlock>, row: u32, deeper: bool) -> Option<Changed> {
+    change(blocks, row, |rows, row| {
+        let moved = if deeper {
+            outline::indent(rows, row)
+        } else {
+            outline::outdent(rows, row)
+        };
+        moved.then_some((row, 0))
+    })
+}
+
+/// A space typed right after a `-` that starts a line, at `at`: a new block.
+/// `None` if the `-` is not one, and the space is only a space.
+#[flutter_rust_bridge::frb(sync)]
+pub fn typed_marker(blocks: Vec<PageBlock>, row: u32, at: u32) -> Option<Changed> {
+    change(blocks, row, |rows, row| {
+        let text = &rows[row].text;
+        let at = from_dart(text, at);
+        let line = outline::text_line(text, at).start;
+        (text[line..at].trim_start() == "-").then(|| outline::marker(rows, row, at))
+    })
+}
+
+/// The text of a block in its next task state, and where the cursor goes.
+#[flutter_rust_bridge::frb(sync)]
+pub fn next_task(mut text: String, at: u32) -> Completed {
+    let at = from_dart(&text, at);
+    let at = outline::next_task(&mut text, at);
+    Completed {
+        cursor: to_dart(&text, at),
+        text,
+    }
+}
+
+/// Whether a block is a finished task.
+#[flutter_rust_bridge::frb(sync)]
+pub fn is_done(text: String) -> bool {
+    state_of(&text) == Some("DONE")
+}
+
+/// What to say when there is nothing to undo, because the page was changed
+/// from another place.
+#[flutter_rust_bridge::frb(sync)]
+pub fn nothing_to_undo() -> String {
+    log_vault::editor::STALE.to_string()
+}
+
+/// Opens a web address in the browser.
+pub fn open_address(address: String) -> Result<(), String> {
+    open_web(&address).map_err(|problem| format!("Can't open the browser: {problem}"))
+}
+
+/// Copies a web address to the system's clipboard. Nothing else may go there.
+pub fn copy_address(address: String) -> Result<(), String> {
+    copy_web(&address).map_err(|problem| format!("Can't copy the address: {problem}"))
+}
+
+/// The database both apps use. Makes its folder if needed.
+#[flutter_rust_bridge::frb(sync)]
+pub fn default_database() -> Result<String, String> {
+    let path = Config::default_database().ok_or("Can't find your home folder")?;
+    if let Some(folder) = path.parent() {
+        Config::create_private_folder(folder).map_err(|error| error.to_string())?;
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Pastes text at the cursor. Its `- ` lines become blocks.
+#[flutter_rust_bridge::frb(sync)]
+pub fn paste(blocks: Vec<PageBlock>, row: u32, at: u32, text: String) -> Option<Changed> {
+    change(blocks, row, |rows, row| {
+        let at = from_dart(&rows[row].text, at);
+        Some(outline::paste(rows, row, at, &text))
+    })
+}
+
+/// The row after a block and all those under it.
+#[flutter_rust_bridge::frb(sync)]
+pub fn subtree_end(depths: Vec<u32>, row: u32) -> u32 {
+    let rows: Vec<Row> = depths
+        .into_iter()
+        .map(|depth| Row {
+            id: Uuid::nil(),
+            depth: depth as usize,
+            text: String::new(),
+        })
+        .collect();
+    u32::try_from(outline::subtree_end(&rows, row as usize)).unwrap_or(u32::MAX)
+}
+
+/// Applies one of the outline's edits, which give the cursor's new place.
+fn change(
+    blocks: Vec<PageBlock>,
+    row: u32,
+    edit: impl FnOnce(&mut Vec<Row>, usize) -> Option<(usize, usize)>,
+) -> Option<Changed> {
+    let rows = blocks.into_iter().map(|block| {
+        Some(Row {
+            id: id(&block.id).ok()?,
+            depth: block.depth as usize,
+            text: block.text,
+        })
+    });
+    let mut rows: Vec<Row> = rows.collect::<Option<_>>()?;
+    let row = row as usize;
+    if row >= rows.len() {
+        return None;
+    }
+    let (row, at) = edit(&mut rows, row)?;
+    Some(Changed {
+        at: to_dart(&rows[row].text, at),
+        row: u32::try_from(row).ok()?,
+        blocks: rows
+            .into_iter()
+            .map(|row| shown(row.id, row.depth, row.text))
+            .collect(),
+    })
+}
+
 /// A reference to a block, as it is written in a text.
 #[flutter_rust_bridge::frb(sync)]
 pub fn block_reference(id: String) -> Result<String, String> {
     Ok(block_ref_text(self::id(&id)?))
+}
+
+/// A reference to a file, as it is written in a text.
+#[flutter_rust_bridge::frb(sync)]
+pub fn file_reference(id: String) -> Result<String, String> {
+    Ok(file_ref_text(self::id(&id)?))
 }
 
 /// The id for a new block.
@@ -184,24 +414,31 @@ pub fn new_block_id() -> String {
 pub struct Vault {
     db: Mutex<Db>,
     graph: i64,
+    /// Keeps other apps out. After `db`: let go once that is closed.
+    _in_use: InUse,
 }
 
 impl Vault {
     /// Creates a new encrypted database. Never overwrites a file.
     pub fn create(path: String, password: String, graph: String) -> Result<Vault, String> {
-        Self::with(Db::create(Path::new(&path), &password, &graph))
+        let path = Path::new(&path);
+        let db = Db::create(path, &password, &graph);
+        Self::with(db, InUse::take(path))
     }
 
     pub fn open(path: String, password: String) -> Result<Vault, String> {
-        Self::with(Db::open(Path::new(&path), &password))
+        let path = Path::new(&path);
+        let in_use = InUse::take(path).map_err(|error| error.to_string())?;
+        Self::with(Db::open(path, &password), Ok(in_use))
     }
 
-    fn with(db: lv_store::Result<Db>) -> Result<Vault, String> {
+    fn with(db: lv_store::Result<Db>, in_use: lv_store::Result<InUse>) -> Result<Vault, String> {
         let db = db.map_err(|error| error.to_string())?;
         let graph = db.last_graph().map_err(|error| error.to_string())?.id;
         Ok(Vault {
             db: Mutex::new(db),
             graph,
+            _in_use: in_use.map_err(|error| error.to_string())?,
         })
     }
 
@@ -209,6 +446,35 @@ impl Vault {
     pub fn recent_pages(&self, limit: u32) -> Result<Vec<String>, String> {
         let pages = self.db()?.recent_pages(self.graph, limit as usize);
         pages.map_err(|error| error.to_string())
+    }
+
+    /// Each task state, in their order, with how many blocks link to it.
+    pub fn tasks(&self) -> Result<Vec<TaskState>, String> {
+        let db = self.db()?;
+        let states = STATES.iter().map(|state| {
+            let count = db.count_refs(self.graph, state);
+            Ok(TaskState {
+                name: (*state).to_string(),
+                blocks: u32::try_from(count.map_err(|error| error.to_string())?)
+                    .unwrap_or(u32::MAX),
+            })
+        });
+        states.collect()
+    }
+
+    /// How many pages there are that are not journals.
+    pub fn page_count(&self) -> Result<u32, String> {
+        let count = self.db()?.pages_before(self.graph, None);
+        let count = count.map_err(|error| error.to_string())?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// `rows` names of those pages, A→Z, from position `top` on.
+    pub fn page_names(&self, top: u32, rows: u32) -> Result<Vec<String>, String> {
+        let names = self
+            .db()?
+            .page_names(self.graph, top as usize, rows as usize);
+        names.map_err(|error| error.to_string())
     }
 
     /// The page's name as stored, whatever the case it is asked for in.
@@ -235,16 +501,89 @@ impl Vault {
         let mut all: Vec<LinkedBlocks> = groups.into_iter().flat_map(linked).collect();
         let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
         all.truncate(limit as usize);
+        for one in &mut all {
+            self.name_above(one)?;
+        }
         Ok(Linked { total, first: all })
     }
 
     /// A linked block, read again. `None` if it is gone.
     pub fn reload_linked(&self, block: String) -> Result<Option<LinkedBlocks>, String> {
-        match self.db()?.load_block(self.graph, id(&block)?) {
-            Ok(group) => Ok(linked(group).next()),
-            Err(Error::NotFound) => Ok(None),
-            Err(error) => Err(error.to_string()),
+        let group = match self.db()?.load_block(self.graph, id(&block)?) {
+            Ok(group) => group,
+            Err(Error::NotFound) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut found = linked(group).next();
+        if let Some(one) = &mut found {
+            self.name_above(one)?;
         }
+        Ok(found)
+    }
+
+    /// The dim lines above a linked block are as they are read.
+    fn name_above(&self, linked: &mut LinkedBlocks) -> Result<(), String> {
+        let db = self.db()?;
+        for line in &mut linked.above {
+            let read = db.text_to_read(self.graph, std::mem::take(&mut line.text));
+            line.text = read.map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Stores a file, and gives its id. Texts can be saved meanwhile.
+    pub fn add_file(&self, path: String, name: String) -> Result<String, String> {
+        let added = lv_store::add_file(&self.db, self.graph, &name, Path::new(&path));
+        added
+            .map(|id| id.to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Every file, the one added last first.
+    pub fn files(&self) -> Result<Vec<StoredFile>, String> {
+        let files = self.db()?.files(self.graph);
+        let files = files.map_err(|error| error.to_string())?.into_iter();
+        Ok(files.map(listed).collect())
+    }
+
+    /// The stored file with the same contents as the one at `path`, if any.
+    pub fn same_file(&self, path: String) -> Result<Option<StoredFile>, String> {
+        let same = lv_store::same_file(&self.db, self.graph, Path::new(&path));
+        same.map(|file| file.map(listed))
+            .map_err(|error| error.to_string())
+    }
+
+    /// The contents of a file, in memory. `None` if it has more than `most`
+    /// bytes.
+    pub fn file_contents(&self, id: String, most: i64) -> Result<Option<Vec<u8>>, String> {
+        let id = self::id(&id)?;
+        let files = self.db()?.files(self.graph);
+        let files = files.map_err(|error| error.to_string())?;
+        if files.iter().any(|file| file.id == id && file.size > most) {
+            return Ok(None);
+        }
+        let read = lv_store::read_file(&self.db, self.graph, id);
+        read.map(Some).map_err(|error| error.to_string())
+    }
+
+    /// The small picture of a file. `None`: none was made yet. Empty: none
+    /// can be made.
+    pub fn thumbnail(&self, id: String) -> Result<Option<Vec<u8>>, String> {
+        let kept = self.db()?.thumbnail(self.graph, self::id(&id)?);
+        kept.map_err(|error| error.to_string())
+    }
+
+    /// Keeps the small picture of a file. Empty if none can be made.
+    pub fn keep_thumbnail(&self, id: String, picture: Vec<u8>) -> Result<(), String> {
+        let mut db = self.db()?;
+        let kept = db.set_thumbnail(self.graph, self::id(&id)?, &picture);
+        kept.map_err(|error| error.to_string())
+    }
+
+    /// Deletes a file for good. The blocks that point at it stay.
+    pub fn delete_file(&self, id: String) -> Result<(), String> {
+        let gone = self.db()?.delete_file(self.graph, self::id(&id)?);
+        gone.map_err(|error| error.to_string())
     }
 
     /// Replaces the page's own blocks. Empty blocks at the end are left out,
@@ -270,16 +609,20 @@ impl Vault {
         }
     }
 
-    /// What references to these blocks show: the first line of each. One that
-    /// is gone or empty is left out.
+    /// What references to these blocks and files show: the first line of the
+    /// block, or the name of the file. One that is gone or empty is left out.
     pub fn targets(&self, ids: Vec<String>) -> Result<Vec<Target>, String> {
         let ids = ids
             .iter()
             .map(|text| id(text))
             .collect::<Result<Vec<_>, _>>()?;
-        let texts = self.db()?.block_texts(self.graph, ids);
+        let db = self.db()?;
+        let names = db.file_names(self.graph, ids.iter().copied());
+        let names = names.map_err(|error| error.to_string())?;
+        let texts = db.block_texts(self.graph, ids);
         let texts = texts.map_err(|error| error.to_string())?.into_iter();
         Ok(texts
+            .chain(names)
             .map(|(id, text)| Target {
                 id: id.to_string(),
                 text: log_vault::links::first_line(&text).to_string(),
@@ -293,9 +636,17 @@ impl Vault {
         Ok(self.reload_linked(block)?.map(|found| found.source))
     }
 
-    /// Up to `pages` page names and `texts` blocks for what was typed.
-    pub fn search(&self, query: String, pages: u32, texts: u32) -> Result<Found, String> {
-        let (query, pages, texts) = (query.trim(), pages as usize, texts as usize);
+    /// Up to `pages` page names, `files` files and `texts` blocks for what was
+    /// typed.
+    pub fn search(
+        &self,
+        query: String,
+        pages: u32,
+        files: u32,
+        texts: u32,
+    ) -> Result<Found, String> {
+        let (query, pages) = (query.trim(), pages as usize);
+        let (files, texts) = (files as usize, texts as usize);
         let words: Vec<&str> = query.split_whitespace().collect();
         // One more than asked for, to know if there are more.
         let mut names = self.names(query, pages + 1)?;
@@ -303,6 +654,12 @@ impl Vault {
             .db()?
             .search_text(self.graph, &words, query, texts + 1)
             .map_err(|error| error.to_string())?;
+        let mut stored = self
+            .db()?
+            .offer_files(self.graph, query, files + 1)
+            .map_err(|error| error.to_string())?;
+        let more_files = stored.len() > files;
+        stored.truncate(files);
         let more_pages = names.len() > pages;
         let more_texts = hits.len() > texts;
         names.truncate(pages);
@@ -315,6 +672,8 @@ impl Vault {
                 })
                 .collect(),
             more_pages,
+            files: stored.into_iter().map(listed).collect(),
+            more_files,
             texts: found(hits, &words, texts),
             more_texts,
         })
@@ -329,17 +688,52 @@ impl Vault {
     /// Blocks for a reference that is being typed in the block `inside`:
     /// never that block itself.
     pub fn suggest_blocks(&self, query: String, inside: String) -> Result<BlocksOffered, String> {
-        let inside = id(&inside)?;
-        let offers = self.db()?.offer_blocks(self.graph, &query, MAX_OFFERS + 1);
-        let BlockOffers {
-            mut blocks,
-            only_hot,
-        } = offers.map_err(|error| error.to_string())?;
-        blocks.retain(|hit| hit.block != inside);
+        let BlockOffers { blocks, only_hot } = self.blocks_for(&query, &inside)?;
         Ok(BlocksOffered {
+            pages: Vec::new(),
             blocks: found(blocks, &[], MAX_OFFERS),
             only_hot,
         })
+    }
+
+    /// Pages and blocks for a link with its own text. With nothing typed yet,
+    /// the pages are `recent`.
+    pub fn suggest_targets(
+        &self,
+        query: String,
+        inside: String,
+        recent: Vec<String>,
+    ) -> Result<BlocksOffered, String> {
+        let pages = if query.is_empty() {
+            recent
+        } else {
+            self.suggest_pages(query.clone())?
+        };
+        let offers = Offers::targets(pages, self.blocks_for(&query, &inside)?);
+        let Offers::Targets(pages, BlockOffers { blocks, only_hot }) = offers else {
+            return Err("No targets".into());
+        };
+        Ok(BlocksOffered {
+            pages,
+            blocks: found(blocks, &[], MAX_OFFERS),
+            only_hot,
+        })
+    }
+
+    fn blocks_for(&self, query: &str, inside: &str) -> Result<BlockOffers, String> {
+        let inside = id(inside)?;
+        let offers = self.db()?.offer_blocks(self.graph, query, MAX_OFFERS + 1);
+        let mut offers = offers.map_err(|error| error.to_string())?;
+        offers.blocks.retain(|hit| hit.block != inside);
+        offers.blocks.truncate(MAX_OFFERS);
+        Ok(offers)
+    }
+
+    /// Files for a reference that is being typed.
+    pub fn suggest_files(&self, query: String) -> Result<Vec<StoredFile>, String> {
+        let files = self.db()?.offer_files(self.graph, &query, MAX_OFFERS);
+        let files = files.map_err(|error| error.to_string())?;
+        Ok(files.into_iter().map(listed).collect())
     }
 
     /// Pages whose name holds the query, best first, then the written
@@ -369,6 +763,17 @@ impl Vault {
     }
 }
 
+fn listed(file: lv_store::FileInfo) -> StoredFile {
+    StoredFile {
+        about: log_vault::files::about(&file),
+        id: file.id.to_string(),
+        name: file.name,
+        size: file.size,
+        added: file.added,
+        blocks: u32::try_from(file.blocks).unwrap_or(u32::MAX),
+    }
+}
+
 fn id(text: &str) -> Result<Uuid, String> {
     Uuid::parse_str(text).map_err(|error| error.to_string())
 }
@@ -383,18 +788,15 @@ fn shown(id: Uuid, depth: usize, text: String) -> PageBlock {
 
 /// The blocks to store. Empty blocks at the end are left out.
 fn stored(blocks: Vec<PageBlock>) -> Result<Vec<Block>, String> {
-    let used = blocks
-        .iter()
-        .rposition(|block| !block.text.trim().is_empty())
-        .map_or(0, |last| last + 1);
-    let blocks = blocks.into_iter().take(used).map(|block| {
-        Ok(Block {
-            id: Some(id(&block.id)?),
+    let rows = blocks.into_iter().map(|block| {
+        Ok(Row {
+            id: id(&block.id)?,
             depth: block.depth as usize,
-            content: block.text,
+            text: block.text,
         })
     });
-    Ok(stored_form(&blocks.collect::<Result<Vec<_>, String>>()?))
+    let rows = rows.collect::<Result<Vec<_>, String>>()?;
+    Ok(outline::blocks_from_rows(&rows))
 }
 
 fn linked(group: LinkedGroup) -> impl Iterator<Item = LinkedBlocks> {
@@ -405,7 +807,10 @@ fn linked(group: LinkedGroup) -> impl Iterator<Item = LinkedBlocks> {
         above: found
             .above
             .iter()
-            .map(|(_, text)| log_vault::links::first_line(text).to_string())
+            .map(|(id, text)| Target {
+                id: id.to_string(),
+                text: log_vault::links::first_line(text).to_string(),
+            })
             .collect(),
         blocks: found
             .blocks
@@ -427,6 +832,14 @@ fn found(hits: Vec<lv_store::TextHit>, words: &[&str], limit: usize) -> Vec<Text
         page: hit.page.name,
         block: hit.block.to_string(),
         text: hit.content,
+        files: hit
+            .files
+            .into_iter()
+            .map(|(id, text)| Target {
+                id: id.to_string(),
+                text,
+            })
+            .collect(),
     })
     .collect()
 }

@@ -2,7 +2,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'link_box.dart';
 import 'page_doc.dart';
+import 'src/rust/api.dart' show LinkKind, LinkSpan;
 
 class BlockMenu extends StatefulWidget {
   const BlockMenu({super.key, required this.doc, required this.child});
@@ -87,6 +89,12 @@ class BlockMenuState extends State<BlockMenu> {
     return [
       if (link != null) ...[
         item('Open link', () => doc.docs.follow(link)),
+        if (link.kind == LinkKind.web)
+          item('Copy address', () => copyWeb(doc.docs, link)),
+        // Not for a task state, or a name that doesn't fit.
+        if (link.kind != LinkKind.web &&
+            doc.labelled(row, link, 'text') != null)
+          item('Edit link text…', () => editLabel(row, link)),
         const Divider(height: 9),
       ],
       item('Cut', some ? () => doc.cut(row, selection) : null, '⌘X'),
@@ -98,13 +106,24 @@ class BlockMenuState extends State<BlockMenu> {
         row.text.text.trim().isEmpty ? null : () => doc.copyReference(row),
       ),
       item(
+        'Open block alone',
+        row.text.text.trim().isEmpty ? null : () => doc.docs.zoom(row),
+        '⌃B',
+      ),
+      item('Next task state', () => doc.nextTask(row), '⌘↩'),
+      const Divider(height: 9),
+      item(
         'Indent',
-        doc.canMove(index, 1) ? () => doc.move(index, 1) : null,
+        doc.moved(index, deeper: true) != null
+            ? () => doc.move(index, deeper: true)
+            : null,
         'Tab',
       ),
       item(
         'Outdent',
-        doc.canMove(index, -1) ? () => doc.move(index, -1) : null,
+        doc.moved(index, deeper: false) != null
+            ? () => doc.move(index, deeper: false)
+            : null,
         '⇧Tab',
       ),
       const Divider(height: 9),
@@ -114,6 +133,27 @@ class BlockMenuState extends State<BlockMenu> {
         _ => 'Delete block and $children blocks under it',
       }, () => doc.delete(index)),
     ];
+  }
+
+  /// Asks for the text a link is shown as.
+  Future<void> editLabel(BlockRow row, LinkSpan link) async {
+    final doc = widget.doc;
+    final text = row.text.text;
+    final written = await showDialog<String>(
+      context: context,
+      builder: (context) => LinkTextDialog(
+        text: link.label ?? '',
+        write: (label) => doc.labelled(row, link, label),
+      ),
+    );
+    // The block may have changed meanwhile, or be gone.
+    if (written == null || doc.disposed || !doc.rows.contains(row)) return;
+    if (row.text.text != text) return;
+    doc.put(
+      row,
+      TextSelection(baseOffset: link.start, extentOffset: link.end),
+      written,
+    );
   }
 
   /// Without an action it is greyed out.
@@ -127,4 +167,62 @@ class BlockMenuState extends State<BlockMenu> {
           child: Text(label),
         ),
       );
+}
+
+class LinkTextDialog extends StatefulWidget {
+  const LinkTextDialog({super.key, required this.text, required this.write});
+
+  final String text;
+
+  /// The link with this text. Null if it can't have it.
+  final String? Function(String) write;
+
+  @override
+  State<LinkTextDialog> createState() => _LinkTextDialogState();
+}
+
+class _LinkTextDialogState extends State<LinkTextDialog> {
+  late final input = TextEditingController(
+    text: widget.text,
+  )..selection = TextSelection(baseOffset: 0, extentOffset: widget.text.length);
+  String? problem;
+
+  @override
+  void dispose() {
+    input.dispose();
+    super.dispose();
+  }
+
+  void done() {
+    final written = widget.write(input.text);
+    if (written != null) return Navigator.pop(context, written);
+    setState(() => problem = "The text can't have [ or ]");
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Link text'),
+    content: SizedBox(
+      width: 380,
+      child: TextField(
+        controller: input,
+        autofocus: true,
+        autocorrect: false,
+        enableSuggestions: false,
+        contextMenuBuilder: null,
+        onSubmitted: (_) => done(),
+        decoration: InputDecoration(
+          helperText: 'Empty: no text of its own',
+          errorText: problem,
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(onPressed: done, child: const Text('OK')),
+    ],
+  );
 }

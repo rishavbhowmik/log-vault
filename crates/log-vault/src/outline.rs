@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use lv_core::{Block, Uuid, parse, stored_form};
+use lv_core::{Block, Uuid, next_state, parse, stored_form};
 use lv_store::new_block_id;
 use unicode_width::UnicodeWidthChar;
 
@@ -274,6 +274,18 @@ pub fn marker(rows: &mut Vec<Row>, row: usize, at: usize) -> (usize, usize) {
     let new = open_below(rows, row);
     rows[new].text = rest;
     (new, 0)
+}
+
+/// Moves the task state of a block on. The cursor stays on its character.
+/// Returns its new position.
+pub fn next_task(text: &mut String, at: usize) -> usize {
+    let (range, new) = next_state(text);
+    text.replace_range(range.clone(), &new);
+    if at >= range.end {
+        at - range.len() + new.len()
+    } else {
+        at.min(range.start + new.len())
+    }
 }
 
 /// Pastes `text` at a position. Its lines go into the block as lines; a line

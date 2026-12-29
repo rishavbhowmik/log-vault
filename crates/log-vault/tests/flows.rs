@@ -81,6 +81,13 @@ impl Harness {
         h
     }
 
+    /// Closes the database, as quitting does. The file stays until the end of
+    /// the test. Gives its path.
+    fn quit(&mut self) -> PathBuf {
+        self.backend = Backend::new(TODAY.into());
+        self.path.clone()
+    }
+
     /// The app closed and started again on the same database.
     fn restarted(mut self) -> Self {
         let path = std::mem::take(&mut self.path);
@@ -306,7 +313,28 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
         let _ = std::fs::remove_file(self.config_file());
+        let _ = std::fs::remove_file(self.path.with_extension("db.lock"));
     }
+}
+
+/// While one app has the database open, a second one is refused.
+#[test]
+fn one_app_at_a_time() {
+    let mut first = Harness::in_editor();
+    let mut second = Harness::start(first.path.clone());
+    // A wrong password takes nothing away from the others.
+    for password in ["wrong password", PASSWORD] {
+        second.type_text(&format!("{password}\n"));
+        assert_eq!(
+            second.form_error(),
+            Some("This database is already open in another log-vault")
+        );
+    }
+    first.quit();
+    second.type_text("wrong password\n");
+    let mut third = Harness::start(second.path.clone());
+    third.type_text(&format!("{PASSWORD}\n"));
+    assert_eq!(third.editor().page, TODAY);
 }
 
 #[test]
@@ -327,7 +355,7 @@ fn create_then_open_a_database() {
     );
     assert!(!h.path.exists());
 
-    let mut h = Harness::start(h.path.clone());
+    let mut h = Harness::start(h.quit());
     h.type_text(&format!("{PASSWORD}\tanother password\tPersonal\n"));
     assert_eq!(h.form_error(), Some("Passwords don't match"));
     assert!(!h.path.exists());
@@ -335,7 +363,7 @@ fn create_then_open_a_database() {
 
     // Enter goes to the first field that is still empty, with no error.
     // Only Enter in an empty field says what is missing.
-    let mut h = Harness::start(h.path.clone());
+    let mut h = Harness::start(h.quit());
     h.type_text("\n");
     assert_eq!(h.form_error(), Some("Fill in every field"));
     h.type_text(&format!("{PASSWORD}\n"));
@@ -352,7 +380,7 @@ fn create_then_open_a_database() {
 
     // The file exists now: the Open screen, password only. A wrong password
     // is refused and wiped, and the cursor stays in the password field.
-    let mut h = Harness::start(h.path.clone());
+    let mut h = Harness::start(h.quit());
     let screen = h.screen();
     assert!(
         screen.contains("Open database") && screen.contains(&file),
@@ -372,7 +400,7 @@ fn create_then_open_a_database() {
     h.type_text("\n");
     assert_eq!(h.editor().page, TODAY);
 
-    let mut h = Harness::start(h.path.clone());
+    let mut h = Harness::start(h.quit());
     h.ctrl('q');
     assert!(h.app.quit);
 }
@@ -693,7 +721,7 @@ fn graphs_are_switched_from_the_side_panel() {
     assert!(h.app.quit, "quitting saves first");
 
     // Reopening lands in the last graph used, with what was typed before quitting.
-    let mut h = Harness::start(h.path.clone());
+    let mut h = Harness::start(h.quit());
     h.type_text(&format!("{PASSWORD}\n"));
     assert_eq!(
         (h.editor().graph.name.as_str(), h.sections()[0].as_str()),
@@ -1542,7 +1570,7 @@ fn import_into_an_existing_database_asks_for_the_graph_name() {
     made.ctrl('q');
 
     // A name in use is refused on the form, and nothing is imported.
-    let mut h = Harness::importing(made.path.clone(), Some(export("sample.edn")));
+    let mut h = Harness::importing(made.quit(), Some(export("sample.edn")));
     h.type_text(&format!("{PASSWORD}\t\x08\x08\x08\x08\x08\x08Personal\n"));
     let Screen::Database(form) = &h.app.screen else {
         panic!("the form stays")
@@ -1561,7 +1589,7 @@ fn import_into_an_existing_database_asks_for_the_graph_name() {
     );
 
     // It is the graph that opens next time, and nothing is imported twice.
-    let mut h = Harness::start(h.path.clone());
+    let mut h = Harness::start(h.quit());
     h.type_text(&format!("{PASSWORD}\n"));
     assert_eq!(h.editor().graph.name, "Notes");
     assert_eq!(h.editor().graphs.len(), 2);
@@ -1589,7 +1617,7 @@ fn a_file_that_cannot_be_imported_changes_nothing() {
     ] {
         let mut made = Harness::in_editor();
         made.ctrl('q');
-        let mut h = Harness::importing(made.path.clone(), Some(export(file)));
+        let mut h = Harness::importing(made.quit(), Some(export(file)));
         h.type_text(&format!("{PASSWORD}\n"));
         let editor = h.editor();
         let alert = editor.alert.clone().unwrap_or_default();
@@ -1829,7 +1857,7 @@ fn pages_open_where_you_write_next() {
     h.ctrl('q');
 
     // A journal opens in a new empty block at its end, ready to write.
-    let mut h = Harness::start(h.path.clone());
+    let mut h = Harness::start(h.quit());
     h.type_text(&format!("{PASSWORD}\n"));
     assert_eq!(h.editor().sections[0].rows.len(), 3);
     assert_eq!(h.editor().cursor.row, 2);
@@ -2684,7 +2712,7 @@ fn an_import_without_its_files_keeps_the_links_as_written() {
     let mut made = Harness::in_editor();
     made.ctrl('q');
     let file = file.to_string_lossy().into_owned();
-    let mut h = Harness::importing(made.path.clone(), Some(file));
+    let mut h = Harness::importing(made.quit(), Some(file));
     h.type_text(&format!("{PASSWORD}\n"));
     std::fs::remove_dir_all(&folder).unwrap();
     assert_eq!(

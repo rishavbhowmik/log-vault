@@ -1,7 +1,10 @@
 // The small list under the cursor while a link is typed.
 import 'package:flutter/material.dart';
 
+import 'files.dart';
 import 'page_doc.dart';
+import 'pictures.dart';
+import 'src/rust/api.dart' show LinkKind;
 
 class SuggestBox extends StatefulWidget {
   const SuggestBox({super.key, required this.doc, required this.child});
@@ -37,7 +40,7 @@ class _SuggestBoxState extends State<SuggestBox> {
   );
 
   Widget list(BuildContext context, Suggestions open) {
-    final hint = open.typing.block && open.onlyHot;
+    final hint = open.typing.kind == LinkKind.block && open.onlyHot;
     final rows = open.length + (hint ? 1 : 0);
     final field = open.row.focus.context
         ?.findAncestorStateOfType<EditableTextState>();
@@ -87,13 +90,17 @@ class _SuggestBoxState extends State<SuggestBox> {
   }
 
   Widget row(BuildContext context, Suggestions open, int index) {
-    final (text, page) = switch (open) {
-      _ when open.typing.block => (
-        open.blocks[index].text.trim().split('\n').first,
-        open.blocks[index].page,
+    // A block with its page, a file with its day.
+    final block = index - open.pages.length;
+    final (text, dim) = switch (open.typing.kind) {
+      LinkKind.block when block < 0 => (open.pages[index], 'page'),
+      LinkKind.block => (
+        open.blocks[block].text.trim().split('\n').first,
+        open.blocks[block].page,
       ),
-      _ when index < open.pages.length => (open.pages[index], ''),
-      _ => ('+ New page', ''),
+      LinkKind.file => (open.files[index].name, dayAdded(open.files[index])),
+      LinkKind.page when index < open.pages.length => (open.pages[index], ''),
+      LinkKind.page || LinkKind.web => ('+ New page', ''),
     };
     final colors = Theme.of(context).colorScheme;
     return InkWell(
@@ -107,16 +114,26 @@ class _SuggestBoxState extends State<SuggestBox> {
         color: index == open.selected ? colors.secondaryContainer : null,
         child: Row(
           children: [
+            if (open.typing.kind == LinkKind.file)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FileIcon(
+                  docs: widget.doc.docs,
+                  id: open.files[index].id,
+                  name: open.files[index].name,
+                  size: rowHeight,
+                ),
+              ),
             Expanded(
               child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis),
             ),
-            if (page.isNotEmpty)
+            if (dim.isNotEmpty)
               ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 130),
                 child: Padding(
                   padding: const EdgeInsets.only(left: 12),
                   child: Text(
-                    page,
+                    dim,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: colors.outline),

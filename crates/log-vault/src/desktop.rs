@@ -58,7 +58,10 @@ pub fn run(work: Work, backend: &mut Backend, config_path: Option<&Path>) -> Eve
 
 /// Opens a web address in the browser, with the system's own command. Only
 /// the address leaves the app. It is passed as it is, not through a shell.
-fn open_web(address: &str) -> std::io::Result<()> {
+///
+/// # Errors
+/// If the command can't be started.
+pub fn open_web(address: &str) -> std::io::Result<()> {
     let command = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -78,7 +81,10 @@ fn open_web(address: &str) -> std::io::Result<()> {
 /// Copies a web address to the system's clipboard, with the system's own
 /// command. The address goes in through its input, so that it is not in the
 /// list of running programs.
-fn copy_web(address: &str) -> Result<(), String> {
+///
+/// # Errors
+/// If no command could do it: what the last one said.
+pub fn copy_web(address: &str) -> Result<(), String> {
     // On Linux it depends on the desktop which of the two works.
     let commands: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
         &[("pbcopy", &[])]

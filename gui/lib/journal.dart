@@ -11,10 +11,18 @@ import 'page_doc.dart';
 import 'page_pane.dart';
 
 class Journal extends StatefulWidget {
-  const Journal({super.key, required this.docs, required this.today});
+  const Journal({
+    super.key,
+    required this.docs,
+    required this.today,
+    required this.day,
+  });
 
   final Docs docs;
   final DateTime today;
+
+  /// How many days ago the day at rest on screen is. Kept up to date here.
+  final ValueNotifier<int> day;
 
   @override
   State<Journal> createState() => JournalState();
@@ -53,6 +61,17 @@ class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
   /// The day at rest on screen. It and its neighbours have their text.
   int settled = 0;
 
+  /// The page of the day at rest.
+  String get name => dayName(dateOf(settled));
+
+  DateTime dateOf(int day) {
+    final today = widget.today;
+    return DateTime(today.year, today.month, today.day - day);
+  }
+
+  /// What to do once the day that was asked for is there.
+  VoidCallback? _then;
+
   /// The day a gesture began on.
   int base = 0;
   Drag? innerDrag;
@@ -74,12 +93,24 @@ class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
       pages.position.jumpTo(pixels.clamp(0.0, pages.position.maxScrollExtent));
 
   /// Goes to a day: a neighbour slides in, any other is just there.
-  void show(int day, {bool slowly = true}) {
+  void show(int day, {bool slowly = true, VoidCallback? then}) {
     motion.stop();
+    _then = then;
     if (slowly && (day - settled).abs() == 1) {
       slide(day, 0);
     } else if (day != settled || pages.position.pixels != day * view) {
       arrive(day);
+    } else {
+      _arrived();
+    }
+  }
+
+  void _arrived() {
+    final then = _then;
+    _then = null;
+    if (then != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => then());
+      WidgetsBinding.instance.scheduleFrame();
     }
   }
 
@@ -111,14 +142,16 @@ class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
     if (!mounted) return;
     moveTo(day * view);
     wheelBusy = DateTime.now();
-    if (day == settled) return;
+    if (day == settled) return _arrived();
     FocusManager.instance.primaryFocus?.unfocus();
     // Only now, with nothing moving, the next neighbour gets its text.
     setState(() => settled = day);
+    widget.day.value = day;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       rest(day - 1);
       rest(day + 1);
     });
+    _arrived();
   }
 
   /// Puts a day off screen where you will come into it: a later day at its
@@ -145,6 +178,7 @@ class JournalState extends State<Journal> with SingleTickerProviderStateMixin {
 
   void start(DragStartDetails details) {
     motion.stop();
+    _then = null;
     base = pages.page!.round();
     began = details;
   }
@@ -313,10 +347,7 @@ class _DayState extends State<Day> {
   final scroll = ScrollController();
   PageDoc? doc;
 
-  DateTime get date {
-    final today = widget.journal.widget.today;
-    return DateTime(today.year, today.month, today.day - widget.day);
-  }
+  DateTime get date => widget.journal.dateOf(widget.day);
 
   @override
   void initState() {

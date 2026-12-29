@@ -1,25 +1,27 @@
-// Search over page names and the text of every block.
+// Search over page names, files and the text of every block.
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'page_doc.dart';
+import 'pictures.dart';
 import 'src/rust/api.dart';
 
-/// Where to go: a page, or a block on it.
-typedef Place = ({String page, String? block});
+/// Where to go: a page, or a block on it and a place in its text.
+typedef Place = ({String page, String? block, int? at});
 
-Future<Place?> showSearchBox(BuildContext context, Vault vault) =>
+Future<Place?> showSearchBox(BuildContext context, Docs docs) =>
     showDialog<Place>(
       context: context,
       animationStyle: AnimationStyle.noAnimation,
-      builder: (context) => SearchBox(vault: vault),
+      builder: (context) => SearchBox(docs: docs),
     );
 
 class SearchBox extends StatefulWidget {
-  const SearchBox({super.key, required this.vault});
+  const SearchBox({super.key, required this.docs});
 
-  final Vault vault;
+  final Docs docs;
 
   @override
   State<SearchBox> createState() => _SearchBoxState();
@@ -27,7 +29,11 @@ class SearchBox extends StatefulWidget {
 
 class _SearchBoxState extends State<SearchBox> {
   static const pageStep = 3;
+  static const fileStep = 3;
   static const textStep = 5;
+
+  /// Pictures shown for one block, at most.
+  static const mostPictures = 8;
 
   final input = TextEditingController();
   final chosen = GlobalKey();
@@ -35,6 +41,7 @@ class _SearchBoxState extends State<SearchBox> {
   String query = '';
   String? problem;
   int pages = pageStep;
+  int files = fileStep;
   int texts = textStep;
   int selected = 0;
   int asked = 0;
@@ -49,6 +56,7 @@ class _SearchBoxState extends State<SearchBox> {
     if (text.trim() == query) return;
     query = text.trim();
     pages = pageStep;
+    files = fileStep;
     texts = textStep;
     ask(select: 0);
   }
@@ -58,7 +66,12 @@ class _SearchBoxState extends State<SearchBox> {
     try {
       final answer = query.isEmpty
           ? null
-          : await widget.vault.search(query: query, pages: pages, texts: texts);
+          : await widget.docs.vault.search(
+              query: query,
+              pages: pages,
+              files: files,
+              texts: texts,
+            );
       // An answer to an older question is dropped.
       if (!mounted || mine != asked) return;
       setState(() {
@@ -75,23 +88,40 @@ class _SearchBoxState extends State<SearchBox> {
   List<VoidCallback> get actions {
     final found = this.found;
     if (found == null) return const [];
-    void go(String page, String? block) =>
-        Navigator.pop(context, (page: page, block: block));
+    void go(String page, [String? block, int? at]) =>
+        Navigator.pop(context, (page: page, block: block, at: at));
+    // Where the first file and the first text are.
+    final file = found.pages.length + (found.morePages ? 1 : 0);
+    final text = file + found.files.length + (found.moreFiles ? 1 : 0);
     return [
-      for (final page in found.pages) () => go(page.name, null),
+      for (final page in found.pages) () => go(page.name),
       if (found.morePages)
         () {
           pages += pageStep;
           // The first new result is where this row was.
           ask(select: found.pages.length);
         },
-      for (final hit in found.texts) () => go(hit.page, hit.block),
+      for (final file in found.files) () => show(file),
+      if (found.moreFiles)
+        () {
+          files += fileStep;
+          ask(select: file + found.files.length);
+        },
+      for (final hit in found.texts)
+        () => go(hit.page, hit.block, hit.marks.firstOrNull),
       if (found.moreTexts)
         () {
           texts += textStep;
-          ask(select: selected);
+          ask(select: text + found.texts.length);
         },
     ];
+  }
+
+  /// Over the results, so the next one can be looked at after it.
+  void show(StoredFile file) {
+    // One that can't be shown gets a message, which is under this box.
+    if (!canShow(file.name)) Navigator.pop(context);
+    widget.docs.onView(file.id, file.name);
   }
 
   KeyEventResult onKey(FocusNode _, KeyEvent event) {
@@ -144,7 +174,7 @@ class _SearchBoxState extends State<SearchBox> {
                 contextMenuBuilder: null,
                 onChanged: typed,
                 decoration: const InputDecoration(
-                  hintText: 'Search page names and text',
+                  hintText: 'Search page names, files and text',
                   prefixIcon: Icon(Icons.search),
                   border: InputBorder.none,
                   contentPadding: EdgeInsets.symmetric(vertical: 18),
@@ -197,9 +227,9 @@ class _SearchBoxState extends State<SearchBox> {
       child: Text(text, style: theme.textTheme.labelLarge),
     );
     final words = query.split(RegExp(r'\s+'));
+    final short = words.every((word) => word.runes.length < 3);
     return [
-      heading('Pages'),
-      if (found.pages.isEmpty) note('No pages found'),
+      if (found.pages.isNotEmpty) heading('Pages'),
       for (final page in found.pages)
         row(
           Text.rich(
@@ -213,11 +243,46 @@ class _SearchBoxState extends State<SearchBox> {
           ),
         ),
       if (found.morePages) row(Text('↓ more pages', style: dim)),
-      heading('Text'),
-      if (words.every((word) => word.runes.length < 3))
+      if (found.files.isNotEmpty) heading('Files'),
+      for (final file in found.files)
+        row(
+          Row(
+            children: [
+              FileIcon(
+                key: ValueKey(file.id),
+                docs: widget.docs,
+                id: file.id,
+                name: file.name,
+                size: 40,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      file.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      file.about,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: dim,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (found.moreFiles) row(Text('↓ more files', style: dim)),
+      if (found.texts.isNotEmpty) heading('Text'),
+      if (short)
         note('Type 3 or more letters to search text')
-      else if (found.texts.isEmpty)
-        note('No text found'),
+      else if (actions.isEmpty)
+        note('Nothing found'),
       for (final hit in found.texts)
         row(
           Column(
@@ -228,6 +293,22 @@ class _SearchBoxState extends State<SearchBox> {
                 marked(hit, theme),
                 maxLines: 3,
                 overflow: TextOverflow.ellipsis,
+              ),
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final file
+                      in hit.files
+                          .where((file) => canShow(file.text))
+                          .take(mostPictures))
+                    FileIcon(
+                      key: ValueKey(file.id),
+                      docs: widget.docs,
+                      id: file.id,
+                      name: file.text,
+                      size: 56,
+                    ),
+                ],
               ),
             ],
           ),

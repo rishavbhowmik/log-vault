@@ -97,6 +97,43 @@ pub fn same_file(db: &Mutex<Db>, graph: Id, path: &Path) -> Result<Option<FileIn
     Ok(same.into_iter().find(|file| file.size == size))
 }
 
+/// The contents of a stored file, whole. The database is locked for one step
+/// at a time.
+///
+/// # Errors
+/// `NotFound` if `graph` has no such file, or it goes meanwhile. Database
+/// errors.
+pub fn read_file(db: &Mutex<Db>, graph: Id, file: Uuid) -> Result<Vec<u8>> {
+    let sql = "SELECT id, size FROM file WHERE uuid = ?1 AND graph_id = ?2 AND size != ?3";
+    let found = params![file.as_bytes(), graph, UNFINISHED];
+    let found = lock(db)
+        .conn
+        .query_row(sql, found, |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (row, size): (Id, i64) = found.ok_or(Error::NotFound)?;
+    let size = usize::try_from(size).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(size);
+    while bytes.len() < size {
+        let db = lock(db);
+        let mut stmt = db.conn.prepare_cached(
+            "SELECT data FROM file_part WHERE file_id = ?1 AND position >= ?2
+             ORDER BY position LIMIT ?3",
+        )?;
+        // Every part but the last is full.
+        let next = i64::try_from(bytes.len() / PART).unwrap_or(i64::MAX);
+        let most = i64::try_from(STEP / PART).unwrap_or(i64::MAX);
+        let mut parts = stmt.query(params![row, next, most])?;
+        let before = bytes.len();
+        while let Some(part) = parts.next()? {
+            bytes.extend_from_slice(part.get_ref(0)?.as_blob().unwrap_or_default());
+        }
+        if bytes.len() == before {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(bytes)
+}
+
 /// Opens a file to read no more than it holds now: if it is the database
 /// itself, it grows as it is read.
 fn open(path: &Path) -> Result<Take<File>> {
@@ -305,6 +342,31 @@ impl Db {
         Ok(text)
     }
 
+    /// The small picture of a file. `None`: none was made yet. Empty: none can
+    /// be made.
+    ///
+    /// # Errors
+    /// `NotFound` if `graph` has no such file. Database errors.
+    pub fn thumbnail(&self, graph: Id, file: Uuid) -> Result<Option<Vec<u8>>> {
+        let sql = "SELECT thumbnail FROM file WHERE uuid = ?1 AND graph_id = ?2";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let found = stmt.query_row(params![file.as_bytes(), graph], |r| r.get(0));
+        found.optional()?.ok_or(Error::NotFound)
+    }
+
+    /// Keeps the small picture of a file. Empty if none can be made. Nothing
+    /// happens if the file is gone.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn set_thumbnail(&mut self, graph: Id, file: Uuid, picture: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file SET thumbnail = ?1 WHERE uuid = ?2 AND graph_id = ?3",
+            params![picture, file.as_bytes(), graph],
+        )?;
+        Ok(())
+    }
+
     /// Deletes a file for good, and makes the database smaller. The blocks
     /// that point at it are not changed.
     ///
@@ -384,15 +446,6 @@ mod tests {
     /// What the `md5` command says about the file below.
     const MD5: &str = "15428f5d61f3ac49efba7869fab9faba";
 
-    fn contents(db: &Mutex<Db>, id: Uuid) -> Vec<u8> {
-        let db = lock(db);
-        let sql = "SELECT data FROM file_part p JOIN file f ON f.id = p.file_id
-                   WHERE f.uuid = ?1 ORDER BY position";
-        let mut stmt = db.conn.prepare(sql).unwrap();
-        let parts = stmt.query_map([id.as_bytes()], |r| r.get::<_, Vec<u8>>(0));
-        parts.unwrap().flat_map(|part| part.unwrap()).collect()
-    }
-
     #[test]
     fn files_are_stored_whole_and_stay_until_deleted() {
         let dir = std::env::temp_dir().join(format!("lv-files-{}", std::process::id()));
@@ -408,7 +461,7 @@ mod tests {
         let bytes: Vec<u8> = (0..=250u8).cycle().take(STEP + PART + 7).collect();
         std::fs::write(&from, &bytes).unwrap();
         let long = add_file(&db, graph, "Yoga plan.pdf", &from).unwrap();
-        assert_eq!(contents(&db, long), bytes);
+        assert_eq!(read_file(&db, graph, long).unwrap(), bytes);
 
         // The same contents are found whatever the name, in the same graph.
         let same = |graph: Id| same_file(&db, graph, &from).unwrap().map(|file| file.id);
@@ -423,7 +476,7 @@ mod tests {
 
         std::fs::write(&from, "").unwrap();
         let none = add_file(&db, graph, "a\nb\u{1b}.csv", &from).unwrap();
-        assert_eq!(contents(&db, none), b"");
+        assert_eq!(read_file(&db, graph, none).unwrap(), b"");
         for (name, path) in [("folder", dir.clone()), ("gone", dir.join("gone"))] {
             let problem = add_file(&db, graph, name, &path).unwrap_err();
             assert_eq!(matches!(problem, Error::NotAFile), name == "folder");
@@ -454,6 +507,9 @@ mod tests {
             found(&lock(&db), graph, &["PLAN", "yo"]),
             ["Tree pose Yoga plan.pdf"]
         );
+        let hits = lock(&db).search_text(graph, &["pose"], "pose", 9).unwrap();
+        let files: Vec<_> = hits.into_iter().flat_map(|hit| hit.files).collect();
+        assert_eq!(files, [(long, "Yoga plan.pdf".to_string())]);
         // Found by its text and by its file, it is listed once.
         assert_eq!(found(&lock(&db), graph, &["pose"]).len(), 2);
         assert_eq!(found(&lock(&db), work, &["plan"]), [""; 0]);
@@ -487,6 +543,36 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_thumbnail_is_kept_with_its_file() {
+        let name = format!("lv-thumbnail-{}", std::process::id());
+        let (path, from) = (
+            std::env::temp_dir().join(format!("{name}.db")),
+            std::env::temp_dir().join(name),
+        );
+        std::fs::remove_file(&path).ok();
+        std::fs::write(&from, b"").unwrap();
+        let db = Mutex::new(Db::create(&path, "correct horse", "Personal").unwrap());
+        let graph = lock(&db).last_graph().unwrap().id;
+        let id = add_file(&db, graph, "Tree pose.png", &from).unwrap();
+        assert_eq!(read_file(&db, graph, id).unwrap(), b"");
+        let of = |graph: Id, id: Uuid| lock(&db).thumbnail(graph, id);
+        assert_eq!(of(graph, id).unwrap(), None);
+        for picture in [&b"small"[..], b""] {
+            lock(&db).set_thumbnail(graph, id, picture).unwrap();
+            assert_eq!(of(graph, id).unwrap().as_deref(), Some(picture));
+        }
+        // Not from another graph, and not once the file is gone.
+        assert!(matches!(of(graph + 1, id), Err(Error::NotFound)));
+        lock(&db).delete_file(graph, id).unwrap();
+        lock(&db).set_thumbnail(graph, id, b"late").unwrap();
+        assert!(matches!(of(graph, id), Err(Error::NotFound)));
+        let read = read_file(&db, graph, id);
+        assert!(matches!(read, Err(Error::NotFound)));
+        std::fs::remove_file(&from).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// An import stores its files with its pages: all of them or nothing.
     #[test]
     fn an_import_brings_its_files() {
@@ -511,7 +597,7 @@ mod tests {
 
         let out = lock(&db).import_graph("Yoga", &pages, &files).unwrap();
         assert_eq!((out.blocks, out.files), (1, 2));
-        assert_eq!(contents(&db, files[0].id), long);
+        assert_eq!(read_file(&db, out.graph.id, files[0].id).unwrap(), long);
         let listed = lock(&db).files(out.graph.id).unwrap();
         let plan = listed.iter().find(|file| file.name == "plan.pdf").unwrap();
         assert_eq!((plan.id, plan.added, plan.blocks), (files[0].id, 1000, 1));
