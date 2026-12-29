@@ -55,7 +55,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void takeScreenshots() => listenForScreenshots(
     taken: (png, at) => nav.docs.adding = nav.docs.adding.then(
-      (_) => addScreenshot(nav.docs, dayName(nav.today), png, at),
+      (_) => addScreenshot(nav.docs, png, at),
     ),
     failed: tell,
   );

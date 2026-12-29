@@ -1,5 +1,7 @@
 // What is open, and the way back and forward. How it is laid out is not known
 // here, so a window and a phone can share it.
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 
 import '../src/rust/api.dart';
@@ -18,7 +20,7 @@ abstract interface class JournalView {
   String get name;
 
   /// Goes to a day, by how many days ago it is.
-  void show(int day, {bool slowly, VoidCallback? then});
+  void show(int ago, {bool slowly, VoidCallback? then});
 }
 
 class Navigation extends ChangeNotifier {
@@ -38,6 +40,10 @@ class Navigation extends ChangeNotifier {
       onView: onView,
       tell: tell,
     );
+    _clock = Timer.periodic(
+      const Duration(minutes: 1),
+      (_) => newDay(DateTime.now()),
+    );
   }
 
   late final Docs docs;
@@ -49,8 +55,10 @@ class Navigation extends ChangeNotifier {
   /// Shows a message for a moment.
   final void Function(String text) tell;
 
-  /// Today is the day the app started, as in the terminal app.
-  final today = DateTime.now();
+  /// Looked at every minute, so it is right soon after midnight, and after the
+  /// computer slept.
+  DateTime today = DateTime.now();
+  late final Timer _clock;
 
   /// How many days ago the day on screen is.
   final day = ValueNotifier<int>(0);
@@ -77,6 +85,17 @@ class Navigation extends ChangeNotifier {
 
   /// The page that is open, or the day. Null for a list.
   String? get here => all != null ? null : page ?? journal()?.name;
+
+  /// Moves today on, if `now` is a later day. What is on screen stays: the
+  /// day there is only one more day ago. A clock that is set back changes
+  /// nothing.
+  void newDay(DateTime now) {
+    final passed = daysBetween(today, now);
+    if (passed <= 0) return;
+    today = now;
+    day.value += passed;
+    notifyListeners();
+  }
 
   /// Remembers the open page for Ctrl-O. From one block alone to the next,
   /// back still leads out of them.
@@ -189,11 +208,7 @@ class Navigation extends ChangeNotifier {
   int? dayOf(String name) {
     final date = DateTime.tryParse(name);
     if (date == null || dayName(date) != name) return null;
-    final day = DateTime.utc(
-      today.year,
-      today.month,
-      today.day,
-    ).difference(DateTime.utc(date.year, date.month, date.day)).inDays;
+    final day = daysBetween(date, today);
     return day >= 0 && day < journalDays ? day : null;
   }
 
@@ -208,6 +223,7 @@ class Navigation extends ChangeNotifier {
   @override
   void dispose() {
     disposed = true;
+    _clock.cancel();
     day.dispose();
     lists.dispose();
     super.dispose();

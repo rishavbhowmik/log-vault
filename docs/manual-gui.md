@@ -29,7 +29,7 @@ At the top right of a page is its state: `Typing…`, `Saved`, or what went wron
 ### Journal
 One day fills the window. Scroll past the end of a day to go to the day before; scroll up past its start to come back. One swipe, or one turn of the wheel, goes one day at most.
 
-- *↑ Today's journal*, at the top of an older day, goes to today's journal. Today is the day the app was started.
+- *↑ Today's journal*, at the top of an older day, goes to today's journal. At midnight, or when the Mac wakes up later, today becomes the new day within a minute. What is on your screen stays as it is, also while you write.
 - A day you leave empty is not kept.
 - While a page is open the journal stays on its day.
 - A day after today opens by a link or by search, as a page.
@@ -157,7 +157,7 @@ While the app is open and unlocked, two shortcuts work in every program:
 | `Ctrl+Shift+4` | every screen stands still and gets darker. Drag an area: that part is the picture. `Esc`, or a click without dragging, takes nothing |
 | `Ctrl+Shift+3` | the whole screen the pointer is on. It flashes |
 
-- **The picture goes into today's journal,** as a new block at its end, whatever page is open. The block shows the time it was taken, `Screenshot 2026-12-29 14:03:22`: that is the link's own text, and you can change it (*Edit link text…*). The file is named `Screenshot 2026-12-29 at 14.03.22.png`.
+- **The picture goes into today's journal,** as a new block at its end, whatever page is open. The day is the one on which you pressed the keys. The block shows the time it was taken, `Screenshot 2026-12-29 14:03:22`: that is the link's own text, and you can change it (*Edit link text…*). The file is named `Screenshot 2026-12-29 at 14.03.22.png`.
 - You stay in the program you were in. The window of log-vault doesn't come to the front.
 - **Never on disk, never on the clipboard:** the picture is taken in memory and stored in the encrypted database. The system's own `Cmd+Shift+3` and `Cmd+Shift+4` still save to the Desktop, not encrypted.
 - **Permission:** the first time, macOS asks to allow *Screen Recording* for log-vault (System Settings, Privacy & Security). Allow it, then start log-vault again. From time to time macOS asks again.

@@ -377,7 +377,7 @@ A graph is a named set of pages inside the one database. Use them to keep things
 ## Journals
 
 - A journal is a page named by a date, written `YYYY-MM-DD` with the zeros, and a real day. `2026-01-06` is a journal; `2026-1-6` and `2026-02-30` are ordinary pages. `is_journal` is stored with the page so lists can filter on it, but it always follows from the name.
-- **Today** is the day the app started; it does not roll over at midnight.
+- **Today** is, in the terminal app, the day the app started; it does not roll over at midnight. The Mac app stays open in the background, so there today becomes the new day at midnight. The day on screen doesn't change with it. If the clock is set back, today stays until the clock has caught up.
 - **An empty day is not stored.** Opening a day creates nothing. The page row is written only when you type something into it (or a reference names it).
 - (What can't be renamed: the manual, *Rename and merge*.)
 

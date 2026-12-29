@@ -52,7 +52,17 @@ class JournalState extends State<Journal>
     stiffness: stiffness,
   );
 
-  final pages = PageController();
+  /// Room for the days to come while the app is open. Days are counted here
+  /// from the one that is `room` days after `first`, back in time: so a new day
+  /// moves none of the others.
+  static const room = 3650;
+
+  late final DateTime first = widget.today;
+
+  /// Where today is: the first day that can be shown.
+  int get top => room - daysBetween(first, widget.today);
+
+  final pages = PageController(initialPage: room);
   late final AnimationController motion = AnimationController.unbounded(
     vsync: this,
   )..addListener(() => moveTo(motion.value));
@@ -61,16 +71,14 @@ class JournalState extends State<Journal>
   final inner = <int, ScrollController>{};
 
   /// The day at rest on screen. It and its neighbours have their text.
-  int settled = 0;
+  int settled = room;
 
   /// The page of the day at rest.
   @override
   String get name => dayName(dateOf(settled));
 
-  DateTime dateOf(int day) {
-    final today = widget.today;
-    return DateTime(today.year, today.month, today.day - day);
-  }
+  DateTime dateOf(int day) =>
+      DateTime(first.year, first.month, first.day + room - day);
 
   /// What to do once the day that was asked for is there.
   VoidCallback? _then;
@@ -92,12 +100,14 @@ class JournalState extends State<Journal>
 
   double get view => pages.position.viewportDimension;
 
-  void moveTo(double pixels) =>
-      pages.position.jumpTo(pixels.clamp(0.0, pages.position.maxScrollExtent));
+  void moveTo(double pixels) => pages.position.jumpTo(
+    pixels.clamp(top * view, pages.position.maxScrollExtent),
+  );
 
   /// Goes to a day: a neighbour slides in, any other is just there.
   @override
-  void show(int day, {bool slowly = true, VoidCallback? then}) {
+  void show(int ago, {bool slowly = true, VoidCallback? then}) {
+    final day = top + ago;
     motion.stop();
     _then = then;
     if (slowly && (day - settled).abs() == 1) {
@@ -150,7 +160,7 @@ class JournalState extends State<Journal>
     FocusManager.instance.primaryFocus?.unfocus();
     // Only now, with nothing moving, the next neighbour gets its text.
     setState(() => settled = day);
-    widget.day.value = day;
+    widget.day.value = day - top;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       rest(day - 1);
       rest(day + 1);
@@ -258,7 +268,9 @@ class JournalState extends State<Journal>
       }
       wheel = wheel * move < 0 ? move : wheel + move;
       final day = settled + wheel.sign.toInt();
-      if (wheel.abs() < wheelTurn || day < 0 || day >= journalDays) return;
+      if (wheel.abs() < wheelTurn || day < top || day >= room + journalDays) {
+        return;
+      }
       wheel = 0;
       slide(day, 0);
     });
@@ -295,13 +307,13 @@ class JournalState extends State<Journal>
           physics: const NeverScrollableScrollPhysics(),
           // Builds the day before and after, too.
           allowImplicitScrolling: true,
-          itemCount: journalDays,
+          itemCount: room + journalDays,
           itemBuilder: (context, day) => KeepView(
             child: Day(
               key: ValueKey(day),
               journal: this,
               day: day,
-              near: (day - settled).abs() <= 1,
+              near: day >= top && (day - settled).abs() <= 1,
             ),
           ),
         ),
