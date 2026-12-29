@@ -12,3 +12,7 @@ PRODUCT_BUNDLE_IDENTIFIER = app.logvault.logVault
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2026 app.logvault. All rights reserved.
+
+// The certificate to sign with, if there is one on this computer. With it,
+// macOS keeps the app's permissions when it is built again.
+#include? "Signing.xcconfig"

@@ -66,7 +66,18 @@ impl NewFile {
 /// `NotAFile` for a folder, `Io` if it can't be read, or a database error.
 /// Then nothing is stored.
 pub fn add_file(db: &Mutex<Db>, graph: Id, name: &str, path: &Path) -> Result<Uuid> {
-    let from = open(path)?;
+    add(db, graph, name, open(path)?)
+}
+
+/// Stores `contents`, which were never a file on disk, as [`add_file`] does.
+///
+/// # Errors
+/// Database errors. Then nothing is stored.
+pub fn add_contents(db: &Mutex<Db>, graph: Id, name: &str, contents: &[u8]) -> Result<Uuid> {
+    add(db, graph, name, contents)
+}
+
+fn add(db: &Mutex<Db>, graph: Id, name: &str, from: impl Read) -> Result<Uuid> {
     let id = Uuid::new_v4();
     let row = start_file(&lock(db).conn, graph, id, name, now())?;
     match fill(db, row, from) {
@@ -472,6 +483,10 @@ mod tests {
         // As long, but not the same.
         std::fs::write(&from, vec![1; bytes.len()]).unwrap();
         assert_eq!(same(graph), None);
+        // From memory it is the same file.
+        let kept = add_contents(&db, graph, "Tree pose.png", &vec![1; bytes.len()]).unwrap();
+        assert_eq!(same(graph), Some(kept));
+        lock(&db).delete_file(graph, kept).unwrap();
         assert!(same_file(&db, graph, &dir).is_err());
 
         std::fs::write(&from, "").unwrap();

@@ -5,6 +5,7 @@ class MainFlutterWindow: NSWindow {
   /// Tells the app about files that are dragged over the window.
   private var drops: FlutterMethodChannel?
   private var pictures: Pictures?
+  private var screenshots: Screenshots?
   private var strip: FlutterMethodChannel?
 
   /// The press that a drag of the window begins with.
@@ -32,6 +33,7 @@ class MainFlutterWindow: NSWindow {
       name: "log-vault/drops",
       binaryMessenger: flutterViewController.engine.binaryMessenger)
     pictures = Pictures(messenger: flutterViewController.engine.binaryMessenger)
+    screenshots = Screenshots(messenger: flutterViewController.engine.binaryMessenger)
     strip = FlutterMethodChannel(
       name: "log-vault/window",
       binaryMessenger: flutterViewController.engine.binaryMessenger)

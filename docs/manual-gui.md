@@ -149,6 +149,22 @@ Drag files from the Finder onto the window. Any kind of file works; a folder doe
 - Undo takes the file out of the block, but it stays in the database.
 - Search finds a block by the name of its file, and shows the small pictures of the images and PDFs in it, 8 at most.
 
+### Screenshots
+While the app is open and unlocked, two shortcuts work in every program:
+
+| Key | Action |
+|---|---|
+| `Ctrl+Shift+4` | every screen stands still and gets darker. Drag an area: that part is the picture. `Esc`, or a click without dragging, takes nothing |
+| `Ctrl+Shift+3` | the whole screen the pointer is on. It flashes |
+
+- **The picture goes into today's journal,** as a new block at its end, whatever page is open. The block shows the time it was taken, `Screenshot 2026-12-29 14:03:22`: that is the link's own text, and you can change it (*Edit link text…*). The file is named `Screenshot 2026-12-29 at 14.03.22.png`.
+- You stay in the program you were in. The window of log-vault doesn't come to the front.
+- **Never on disk, never on the clipboard:** the picture is taken in memory and stored in the encrypted database. The system's own `Cmd+Shift+3` and `Cmd+Shift+4` still save to the Desktop, not encrypted.
+- **Permission:** the first time, macOS asks to allow *Screen Recording* for log-vault (System Settings, Privacy & Security). Allow it, then start log-vault again. From time to time macOS asks again.
+- If another program uses the same keys, both get them.
+- It needs macOS 14 or later. The pointer is not in the picture.
+- Undo takes the picture out of the journal, but it stays in the database, as any file does.
+
 ### Images and PDFs
 A click on the small picture shows the file over the whole window. So does `Cmd`+click on its name, *Open link* in the menu, or a click in the list of files.
 
@@ -190,6 +206,9 @@ A click on the small picture shows the file over the whole window. So does `Cmd`
 | `Passwords don't match` | The second one differs from the first. Type it again. |
 | `Couldn't save: …` | Your text is still in the app. It tries again when you type or leave the page. |
 | `Can't show this file: …`, `This PDF can't be read`, `This PDF has a password of its own` | The file is stored, but can't be shown. |
+| `To take screenshots, allow log-vault in System Settings, …` | macOS doesn't let the app see the screen yet. See *Screenshots*. |
+| `macOS didn't give log-vault the keys ⌃⇧3 and ⌃⇧4` | One of the screenshot shortcuts, or both, won't work. Start log-vault again. |
+| `Couldn't take a screenshot…` | Nothing was stored. The rest of the line is the reason. |
 | `Couldn't add …` | The file is not stored. The rest of the line is the reason. |
 | `The block is gone. … is in Files.` | The file is stored, but the block it was dropped on was deleted meanwhile. |
 | `Quit without saving?` | Something could not be saved while quitting, e.g. because the disk is full. The rest was saved. The message says why, and on which pages. *Stay* (`Enter` or `Esc`) keeps the app open with your text: make room, then quit again. *Quit without saving* loses what you wrote there since the last save. |

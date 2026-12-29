@@ -5,3 +5,6 @@
 # Xcode-related
 **/dgph
 **/xcuserdata/
+
+# The certificate to sign with, on this computer only
+Runner/Configs/Signing.xcconfig

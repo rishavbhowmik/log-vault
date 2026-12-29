@@ -7,7 +7,8 @@ Status: in progress.
 | The Mac app, in Flutter (section 2) | Built: writing, files, search, and the same database as the terminal app. What it does: `docs/manual-gui.md` |
 | Files (section 2) | Built: added by drag and drop, shown by name, listed, deleted. Images and PDFs are shown in the app, with small pictures in the blocks |
 | What the Mac app still lacks (section 2) | Listed, order proposed |
-| Screenshots (section 2), Obsidian (3), export (4), auth app (8) | Proposals, not built |
+| Screenshots (section 2) | Built, for the Mac |
+| Obsidian (3), export (4), auth app (8) | Proposals, not built |
 | Backup (section 5) | Moved to spec 0015 |
 
 Contents: 1 Your words · 2 The GUI · 3 Import from Obsidian · 4 Export · 5 Backup · 6 Other gaps · 7 Questions · 8 An auth app
@@ -214,7 +215,19 @@ None planned. Flutter has no drag and drop from Finder; about 30 lines of Swift 
 ### Screenshots
 Your words: "in mac when you do cmd+shift+4 it takes screen shot of area you want and stores it on disk. our screenshot feature stores it directly into log-vault db."
 
-Not built. What it needs, *Files*, is there.
+Built, for the Mac. What follows the next heading in bold was the proposal.
+
+**Your answers:** "Ctrl+Shift+4 for selecting the an area of screen to screenshot / Ctrl+Shift+3 for full-screenshot of selected monitor / screenshot is always added to today's journal, with timestamp mentioned in the description."
+
+**As built:**
+- The shortcuts work in every program while the app is open and unlocked (Carbon `RegisterEventHotKey`, which needs no permission of its own).
+- The pixels come from ScreenCaptureKit, in memory, so it needs macOS 14 and the *Screen Recording* permission. No crate and no package was added. `lv-store` got `add_contents`, which stores a file from memory through the code `add_file` uses.
+- "Selected monitor" is the screen the pointer is on.
+- The timestamp is the link's own text: `[Screenshot 2026-12-29 14:03:22]((file:id))`.
+- Not built: one window alone, drawing on the picture, reading text from it, other systems.
+- Not checked by a test: the permission, the dragging and a second screen. They need a person.
+
+**The proposal:**
 
 - **A shortcut in the desktop app:** drag an area, and the picture goes into the open block as a file. It is never a file on disk and never on the system clipboard.
 - **It must be taken in memory.** The system's own `screencapture` tool writes a file, which breaks "no plaintext journal data outside the database". So the app asks the system for the pixels itself. On a Mac that needs the user's *Screen Recording* permission. Not checked: how to do this from Flutter, on each system. Any crate or package is named before it is added.

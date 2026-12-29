@@ -332,7 +332,7 @@ A page link (`[[x]]`, `#x`, or a task word such as `TODO`) opens its page.
 - **Where a block is shown for choosing,** only the text is shown there too. Search finds the block by the text and by the page name.
 
 ### Files
-Any file can be stored in the database: an image, a PDF, a table. A block points at it with `((file:6b15846e-7042-4fae-a3b3-ab01d6725f89))`. Files are added in the Mac app, or come in with a Logseq import. A file is never linked to by a path: `((file:id))`, or `[text]((file:id))`, is the only form.
+Any file can be stored in the database: an image, a PDF, a table. A block points at it with `((file:6b15846e-7042-4fae-a3b3-ab01d6725f89))`. Files are added in the Mac app, by drag and drop or as a screenshot, or come in with a Logseq import. A file is never linked to by a path: `((file:id))`, or `[text]((file:id))`, is the only form.
 
 - **What counts,** and where, is the same as for a block reference. `file:` is in lower case.
 - **On screen** it is the file's name, in the 45 columns of `((file:id))`, drawn as a block reference is.
@@ -346,6 +346,7 @@ Any file can be stored in the database: an image, a PDF, a table. A block points
 - **The same file twice:** the MD5 of the contents is stored with each file. When you add a file with the size and the MD5 of a stored one, the app asks whether to use that one or to store it again. The names don't matter. A new file is read for this only if a stored one has the same size. MD5 is good for noticing a copy, not for security: someone can make two different files with one MD5 on purpose. Then *Store it again* keeps both.
 - **A thumbnail** is a small picture of an image or of the first page of a PDF. The Mac app makes it when the file is first shown, and keeps it in the table. Empty means that none was made yet; a value of no bytes means that none can be made. So the table itself says what is still to do, and no list of jobs is stored.
 - **To show a file,** the Mac app reads it into memory. It is never written to the disk outside the database.
+- **A screenshot** in the Mac app is never a file on disk: the app asks the system for the pixels, makes a PNG in memory and stores that. It doesn't use the clipboard or the system's `screencapture` tool, which writes a file. It always lands in a new block at the end of today's journal, as `[Screenshot 2026-12-29 14:03:22]((file:id))`, so the time is in your text and can be searched.
 - **The original stays where it was,** not encrypted, until you delete it yourself.
 
 ### The reference index

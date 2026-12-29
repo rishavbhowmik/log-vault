@@ -5,10 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../platform/keys.dart';
+import '../platform/screenshots.dart';
 import '../src/rust/api.dart';
 import '../state/days.dart';
 import '../state/navigation.dart';
 import '../state/pictures.dart';
+import '../state/screenshots.dart';
 import '../widgets/contents.dart';
 import '../widgets/drops.dart';
 import '../widgets/journal.dart';
@@ -48,7 +50,15 @@ class _HomeScreenState extends State<HomeScreen> {
     final doc = nav.docs.use(dayName(nav.today));
     doc.ready.then((_) => doc.writeAtEnd());
     HardwareKeyboard.instance.addHandler(onKey);
+    takeScreenshots();
   }
+
+  void takeScreenshots() => listenForScreenshots(
+    taken: (png, at) => nav.docs.adding = nav.docs.adding.then(
+      (_) => addScreenshot(nav.docs, dayName(nav.today), png, at),
+    ),
+    failed: tell,
+  );
 
   @override
   void dispose() {
@@ -104,10 +114,12 @@ class _HomeScreenState extends State<HomeScreen> {
     // Asked again while the first one still saves, or waits for an answer.
     if (quitting) return AppExitResponse.cancel;
     quitting = true;
+    await stopScreenshots();
     // A file that is half stored would be lost.
     await nav.docs.adding;
     if (!await nav.docs.close() && !await quitUnsaved()) {
       quitting = false;
+      takeScreenshots();
       return AppExitResponse.cancel;
     }
     await nav.docs.pictures.stop();

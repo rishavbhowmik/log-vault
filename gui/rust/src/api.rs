@@ -541,6 +541,14 @@ impl Vault {
             .map_err(|error| error.to_string())
     }
 
+    /// Stores contents that are only in memory as a file, and gives its id.
+    pub fn add_contents(&self, contents: Vec<u8>, name: String) -> Result<String, String> {
+        let added = lv_store::add_contents(&self.db, self.graph, &name, &contents);
+        added
+            .map(|id| id.to_string())
+            .map_err(|error| error.to_string())
+    }
+
     /// Every file, the one added last first.
     pub fn files(&self) -> Result<Vec<StoredFile>, String> {
         let files = self.db()?.files(self.graph);

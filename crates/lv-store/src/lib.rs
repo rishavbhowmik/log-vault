@@ -15,7 +15,7 @@ use std::path::Path;
 use lv_core::{Block, Uuid, is_under, name_key};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub use file::{FileInfo, NewFile, add_file, read_file, same_file};
+pub use file::{FileInfo, NewFile, add_contents, add_file, read_file, same_file};
 pub use lock::InUse;
 pub use search::{BlockOffers, MIN_SEARCH_CHARS, TextHit};
 

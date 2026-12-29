@@ -3,9 +3,8 @@
 
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
-import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
-
 import 'frb_generated.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `blocks_for`, `change`, `db`, `found`, `from_dart`, `id`, `linked`, `listed`, `name_above`, `names`, `shown`, `stored`, `to_dart`, `with`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
@@ -129,6 +128,12 @@ String newBlockId() => RustLib.instance.api.crateApiNewBlockId();
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Vault>>
 abstract class Vault implements RustOpaqueInterface {
+  /// Stores contents that are only in memory as a file, and gives its id.
+  Future<String> addContents({
+    required List<int> contents,
+    required String name,
+  });
+
   /// Stores a file, and gives its id. Texts can be saved meanwhile.
   Future<String> addFile({required String path, required String name});
 

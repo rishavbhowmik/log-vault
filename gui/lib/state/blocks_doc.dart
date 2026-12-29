@@ -606,13 +606,24 @@ abstract class BlocksDoc extends ChangeNotifier {
   }
 
   /// Puts a stored file at the end of a block, or in a block of its `own`
-  /// below that one. Without a block, in one at the end of the page. The
-  /// cursor stays where it is. Gives the block the file is in.
-  BlockRow addFile(String id, BlockRow? row, {bool own = false}) {
-    final file = fileReference(id: id);
+  /// below that one. Without a block, in one at the end of the page: the
+  /// empty one there, or its `own`, above an empty one. The
+  /// cursor stays where it is. With a `label`, that is shown and not the
+  /// name. Gives the block the file is in.
+  BlockRow addFile(
+    String id,
+    BlockRow? row, {
+    bool own = false,
+    String label = '',
+  }) {
+    final file = withLabel(
+      link: fileReference(id: id),
+      label: label,
+    )!;
     BlockRow fill(BlockRow row, String text) {
-      final selection = row.text.selection;
+      final (selection, was) = (row.text.selection, now);
       write(row, text, text.length, Edit.shape);
+      now = Moment(now.blocks, was.cursorId, was.cursorAt);
       quiet = true;
       row.text.selection = selection;
       quiet = false;
@@ -620,9 +631,13 @@ abstract class BlocksDoc extends ChangeNotifier {
     }
 
     if (row == null || !rows.contains(row)) {
-      if (rows.last.text.text.trim().isEmpty) return fill(rows.last, file);
-      rows.add(newRow(newBlockId(), 0, ''));
-      return fill(rows.last, file);
+      final last = rows.last;
+      final empty = last.text.text.trim().isEmpty;
+      if (empty && !own) return fill(last, file);
+      final added = newRow(newBlockId(), 0, '');
+      // A nested one can't be below it: it would become its child.
+      rows.insert(rows.length - (empty && last.depth == 0 ? 1 : 0), added);
+      return fill(added, file);
     }
     if (!own) {
       final old = row.text.text;
