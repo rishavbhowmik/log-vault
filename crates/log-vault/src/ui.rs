@@ -404,7 +404,7 @@ fn page_area(
                 let text_x = x + u16::try_from(MARKER).unwrap_or(0);
                 put(frame, area, text_x, y, shown);
 
-                let stored = &editor.sections[section].rows[row].text;
+                let stored = &editor.block(section, row).text;
                 if editing && line_of(&screen_lines(stored, room, wraps), at.at) == line {
                     let column = width(&text[..at.at - range.start]);
                     if column >= skip && column - skip <= room {

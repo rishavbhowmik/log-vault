@@ -615,7 +615,7 @@ impl Editor {
     pub fn is_finished(&self, section: usize, row: usize) -> bool {
         self.tasks
             && !self.is_editing(section, row)
-            && state_of(&self.sections[section].rows[row].text) == Some("DONE")
+            && state_of(&self.block(section, row).text) == Some("DONE")
     }
 
     /// Tells the backend which rows of the lists are in view, if that changed.
@@ -647,7 +647,13 @@ impl Editor {
 
     /// The block with the cursor.
     fn row(&self) -> &Row {
-        &self.sections[self.cursor.section].rows[self.cursor.row]
+        self.block(self.cursor.section, self.cursor.row)
+    }
+
+    /// A block by its place on the page. A place that doesn't exist is a bug.
+    /// It stops the app here, so that no change reaches the wrong block.
+    pub(crate) fn block(&self, section: usize, row: usize) -> &Row {
+        &self.sections[section].rows[row]
     }
 
     /// The selected part of the cursor's block, if any.
@@ -669,8 +675,7 @@ impl Editor {
     /// How deep a block is drawn: its depth, under the blocks above its box.
     #[must_use]
     pub fn drawn_depth(&self, section: usize, row: usize) -> usize {
-        let section = &self.sections[section];
-        section.above.len() + section.rows[row].depth
+        self.sections[section].above.len() + self.block(section, row).depth
     }
 
     /// Whether a block is being edited: EDIT mode, with the cursor in it.
@@ -685,7 +690,7 @@ impl Editor {
     /// while it is edited, else of [`Drawn`].
     #[must_use]
     pub fn shown(&self, section: usize, row: usize, line: Range<usize>) -> Shown {
-        let text = &self.sections[section].rows[row].text;
+        let text = &self.block(section, row).text;
         if self.is_editing(section, row) {
             Shown::as_stored(&text[line])
         } else {
@@ -715,7 +720,7 @@ impl Editor {
     /// The screen lines of the block with the cursor, or of the block the
     /// cursor is about to enter.
     fn cursor_lines(&self, section: usize, row: usize, page_width: u16) -> Vec<Range<usize>> {
-        let text = &self.sections[section].rows[row].text;
+        let text = &self.block(section, row).text;
         let (_, room) = Self::text_room(page_width, self.drawn_depth(section, row));
         screen_lines(text, room, self.wrap.focused_block)
     }
@@ -1013,7 +1018,7 @@ impl Editor {
     /// Opens a block view. Input waits for the reply.
     fn open_block(&mut self, block: Uuid, fx: &mut Vec<Work>) {
         // The block of a block view is open already.
-        if self.block_view && self.sections[0].rows[0].id == block {
+        if self.block_view && self.block(0, 0).id == block {
             self.set_alert("This block is already open".into());
             return;
         }
@@ -1031,7 +1036,7 @@ impl Editor {
 
     /// Opens the block view of a block on screen.
     fn open_row(&mut self, section: usize, row: usize, fx: &mut Vec<Work>) {
-        let block = &self.sections[section].rows[row];
+        let block = self.block(section, row);
         if block.text.trim().is_empty() {
             self.set_alert("An empty block can't be opened".into());
             return;
@@ -1046,7 +1051,7 @@ impl Editor {
             return;
         };
         let source = source.clone();
-        self.jump = Some((self.sections[section].rows[0].id, String::new()));
+        self.jump = Some((self.block(section, 0).id, String::new()));
         self.go(source, remember, fx);
     }
 
@@ -1248,8 +1253,8 @@ impl Editor {
             self.set_alert(TASKS_OFF.into());
             return;
         }
-        self.edit(Kind::Structure, |rows, cursor| {
-            cursor.at = outline::next_task(&mut rows[cursor.row].text, cursor.at);
+        self.edit_text(Kind::Structure, |text, at| {
+            *at = outline::next_task(text, *at);
         });
     }
 
@@ -1311,9 +1316,9 @@ impl Editor {
         let close = suggest.typed.form.close();
         let closed = text[at..].starts_with(close);
         let end = if closed { at + close.len() } else { at };
-        self.edit(Kind::Structure, |rows, cursor| {
-            rows[cursor.row].text.replace_range(start..end, &link);
-            cursor.at = start + link.len();
+        self.edit_text(Kind::Structure, |text, at| {
+            text.replace_range(start..end, &link);
+            *at = start + link.len();
         });
         // Its text is known, so it needn't wait for the next save to show.
         match suggest.offers {
@@ -1423,13 +1428,11 @@ impl Editor {
         }
         self.settle();
         let rows = &self.sections[0].rows;
-        let Some(row) = rows.iter().position(|r| r.id == block) else {
+        let Some((row, found)) = rows.iter().enumerate().find(|(_, r)| r.id == block) else {
             return;
         };
         let words: Vec<&str> = query.split_whitespace().collect();
-        let at = find_all(&rows[row].text, &words)
-            .first()
-            .map_or(0, |m| m.start);
+        let at = find_all(&found.text, &words).first().map_or(0, |m| m.start);
         self.cursor = Place {
             section: 0,
             row,
@@ -1576,11 +1579,18 @@ impl Editor {
         }
     }
 
+    /// Changes only the text of the cursor's block, and the cursor's place in it.
+    fn edit_text(&mut self, kind: Kind, change: impl FnOnce(&mut String, &mut usize)) {
+        self.edit(kind, |rows, cursor| {
+            change(&mut rows[cursor.row].text, &mut cursor.at);
+        });
+    }
+
     fn delete(&mut self, range: Range<usize>) {
         if !range.is_empty() {
-            self.edit(Kind::Deleting, |rows, cursor| {
-                rows[cursor.row].text.replace_range(range.clone(), "");
-                cursor.at = range.start;
+            self.edit_text(Kind::Deleting, |text, at| {
+                text.replace_range(range.clone(), "");
+                *at = range.start;
             });
         }
     }
@@ -1601,9 +1611,9 @@ impl Editor {
                 (cursor.row, cursor.at) = outline::marker(rows, cursor.row, cursor.at);
             });
         } else {
-            self.edit(Kind::Typing, |rows, cursor| {
-                rows[cursor.row].text.insert(cursor.at, c);
-                cursor.at += c.len_utf8();
+            self.edit_text(Kind::Typing, |text, at| {
+                text.insert(*at, c);
+                *at += c.len_utf8();
             });
         }
     }
@@ -1707,6 +1717,7 @@ impl Editor {
             (false, _) => None,
         };
         let Place { section, row, at } = self.cursor;
+        // Not `block()`: that borrows all of `self`, and the cursor changes here.
         let text = &self.sections[section].rows[row].text;
         let lines = self.cursor_lines(section, row, page_width);
         let line = line_of(&lines, at);
@@ -1732,7 +1743,7 @@ impl Editor {
                 } else if self.other_block(down, fx) {
                     // The same column, on the nearest line of that block.
                     let Place { section, row, .. } = self.cursor;
-                    let text = &self.sections[section].rows[row].text;
+                    let text = &self.block(section, row).text;
                     let lines = self.cursor_lines(section, row, page_width);
                     let line = if down { 0 } else { lines.len() - 1 };
                     self.cursor.at = position_at(text, &lines, line, x);
@@ -2134,7 +2145,7 @@ impl Editor {
                 } => {
                     let depth = self.drawn_depth(section, row);
                     let start = Self::text_room(page.width, depth).0 + MARKER;
-                    let text = &self.sections[section].rows[row].text;
+                    let text = &self.block(section, row).text;
                     if self.is_editing(section, row) {
                         (text, None, range, start, self.hscroll)
                     } else {
@@ -2199,7 +2210,7 @@ impl Editor {
             }
             _ => return,
         };
-        let text = &self.sections[section].rows[row].text;
+        let text = &self.block(section, row).text;
         let (indent, room) = Self::text_room(width, self.drawn_depth(section, row));
         let text_x = usize::from(TEXT_INDENT) + indent + MARKER;
         // The `- ` of a block opens the block alone.
@@ -2290,7 +2301,7 @@ impl Editor {
         }
 
         // Only a block that doesn't wrap scrolls sideways.
-        let block = &self.sections[section].rows[row];
+        let block = self.block(section, row);
         let (_, room) = Self::text_room(regions.page.width, self.drawn_depth(section, row));
         let x = width(&block.text[lines[line].start..at]);
         if self.wrap.focused_block {
