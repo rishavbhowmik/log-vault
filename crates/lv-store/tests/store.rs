@@ -3,6 +3,8 @@
 //! `Db` re-checks integrity after every write in debug builds, so every test
 //! here also proves the rules held at each step.
 
+#![allow(clippy::unwrap_used, reason = "tests, and their helpers")]
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

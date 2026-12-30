@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "tests, and their helpers")]
+
 use lv_core::{Uuid, block_refs, is_valid_name, parse, render, stored_form};
 use lv_edn::{Name, Value};
 use lv_import::logseq::{file_name, link_files, read};

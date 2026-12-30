@@ -2,6 +2,8 @@
 //! the real, encrypted database behind it) is checked. Effects run inline, in
 //! the same order the worker thread would run them.
 
+#![allow(clippy::unwrap_used, reason = "tests, and their helpers")]
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

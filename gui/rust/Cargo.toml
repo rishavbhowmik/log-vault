@@ -26,6 +26,10 @@ lv-store = { version = "0.1.0", path = "../../crates/lv-store" }
 unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
 
+# As at the top.
+[lints.clippy]
+unwrap_used = "deny"
+
 # As at the top: the bundled SQLCipher is slow to unlock when not optimised.
 [profile.dev.package."*"]
 opt-level = 2
