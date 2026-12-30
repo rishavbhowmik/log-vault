@@ -6,7 +6,7 @@ Status: in progress.
 |---|---|
 | The Mac app, in Flutter (section 2) | Built: writing, files, search, and the same database as the terminal app. What it does: `docs/manual-gui.md` |
 | Files (section 2) | Built: added by drag and drop, shown by name, listed, deleted. Images and PDFs are shown in the app, with small pictures in the blocks |
-| What the Mac app still lacks (section 2) | Listed, order proposed |
+| What the Mac app still lacks (section 2) | All five steps are built. Tests for `gui/` and `lv-app` are not |
 | Screenshots (section 2) | Built, for the Mac |
 | Obsidian (3), export (4), auth app (8) | Proposals, not built |
 | Backup (section 5) | Moved to spec 0015 |
@@ -94,8 +94,8 @@ Compared with the terminal app, in the order I'd build it. The order is a propos
 | 1. Safety | Built: the lock, typing a new password twice, a message when saving a linked box fails, and a question when saving fails while quitting |
 | 2. Writing | Built |
 | 3. Finding | Built: the tasks, a list of all pages, back to the previous page |
-| 4. Pages | Rename and merge, hierarchy. (Web links: built) |
-| 5. The rest | Graphs, Logseq import, options. (Block view: built) |
+| 4. Pages | Built: rename and merge, hierarchy, web links |
+| 5. The rest | Built: graphs, Logseq import, options (task tracking, a click asks to open, the colour), block view. The keys can't be changed |
 
 Also missing: automated tests for `gui/`. The trial was tested by hand and by tests that were thrown away.
 
@@ -332,7 +332,7 @@ What Logseq has and neither of our apps does, for you to pick from. Not proposal
 The numbers stay as they were, so earlier answers still fit.
 
 ### Open: can wait
-2. **Order of the big things** after files: the steps in *What the Mac app still lacks*, `lv-app`, sync. Steps 1 to 3 are built. **I recommend step 4 (pages) next.**
+2. **Order of the big things** after files: the steps in *What the Mac app still lacks*, `lv-app`, sync. Your answer: "You can do 4th, 5th steps." All five are built.
 4. **Obsidian folders.** Should `folder/Note.md` become the page `folder/Note` (the folders are the hierarchy, and every link is written again with its folder), or the page `Note` (folders are dropped, and two notes with one name need a rule)? **I recommend the first:** no note is lost.
 5. **Obsidian headings.** Should the text under a heading become its children, or stay beside it as following blocks? **I recommend children:** it gives an outline you can open as a block view.
 7. **Export** (not now)**.** Is a Markdown folder in Logseq's layout the right way out, behind a command and a `y`?

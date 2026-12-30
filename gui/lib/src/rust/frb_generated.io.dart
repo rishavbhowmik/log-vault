@@ -73,10 +73,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Found dco_decode_found(dynamic raw);
 
   @protected
+  Graph dco_decode_graph(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
   PlatformInt64 dco_decode_i_64(dynamic raw);
+
+  @protected
+  ImportedGraph dco_decode_imported_graph(dynamic raw);
 
   @protected
   LinkKind dco_decode_link_kind(dynamic raw);
@@ -94,6 +100,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
+  List<Graph> dco_decode_list_graph(dynamic raw);
+
+  @protected
   List<LinkSpan> dco_decode_list_link_span(dynamic raw);
 
   @protected
@@ -104,6 +113,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<PageFound> dco_decode_list_page_found(dynamic raw);
+
+  @protected
+  List<PageUnder> dco_decode_list_page_under(dynamic raw);
 
   @protected
   Int64List dco_decode_list_prim_i_64_strict(dynamic raw);
@@ -157,10 +169,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  Options dco_decode_options(dynamic raw);
+
+  @protected
   PageBlock dco_decode_page_block(dynamic raw);
 
   @protected
   PageFound dco_decode_page_found(dynamic raw);
+
+  @protected
+  PageUnder dco_decode_page_under(dynamic raw);
+
+  @protected
+  Renamed dco_decode_renamed(dynamic raw);
 
   @protected
   StoredFile dco_decode_stored_file(dynamic raw);
@@ -243,10 +264,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Found sse_decode_found(SseDeserializer deserializer);
 
   @protected
+  Graph sse_decode_graph(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
+
+  @protected
+  ImportedGraph sse_decode_imported_graph(SseDeserializer deserializer);
 
   @protected
   LinkKind sse_decode_link_kind(SseDeserializer deserializer);
@@ -264,6 +291,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
+  List<Graph> sse_decode_list_graph(SseDeserializer deserializer);
+
+  @protected
   List<LinkSpan> sse_decode_list_link_span(SseDeserializer deserializer);
 
   @protected
@@ -276,6 +306,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<PageFound> sse_decode_list_page_found(SseDeserializer deserializer);
+
+  @protected
+  List<PageUnder> sse_decode_list_page_under(SseDeserializer deserializer);
 
   @protected
   Int64List sse_decode_list_prim_i_64_strict(SseDeserializer deserializer);
@@ -333,10 +366,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  Options sse_decode_options(SseDeserializer deserializer);
+
+  @protected
   PageBlock sse_decode_page_block(SseDeserializer deserializer);
 
   @protected
   PageFound sse_decode_page_found(SseDeserializer deserializer);
+
+  @protected
+  PageUnder sse_decode_page_under(SseDeserializer deserializer);
+
+  @protected
+  Renamed sse_decode_renamed(SseDeserializer deserializer);
 
   @protected
   StoredFile sse_decode_stored_file(SseDeserializer deserializer);
@@ -429,10 +471,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_found(Found self, SseSerializer serializer);
 
   @protected
+  void sse_encode_graph(Graph self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_imported_graph(ImportedGraph self, SseSerializer serializer);
 
   @protected
   void sse_encode_link_kind(LinkKind self, SseSerializer serializer);
@@ -448,6 +496,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_graph(List<Graph> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_link_span(List<LinkSpan> self, SseSerializer serializer);
@@ -467,6 +518,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_page_found(
     List<PageFound> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_page_under(
+    List<PageUnder> self,
     SseSerializer serializer,
   );
 
@@ -564,10 +621,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_options(Options self, SseSerializer serializer);
+
+  @protected
   void sse_encode_page_block(PageBlock self, SseSerializer serializer);
 
   @protected
   void sse_encode_page_found(PageFound self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_page_under(PageUnder self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_renamed(Renamed self, SseSerializer serializer);
 
   @protected
   void sse_encode_stored_file(StoredFile self, SseSerializer serializer);

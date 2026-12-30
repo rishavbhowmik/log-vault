@@ -28,6 +28,12 @@ use crate::outline::{self, Row, line_of, position_at, screen_lines, text_line, w
 use crate::search::{Action, Search, find_all};
 use crate::suggest::{MAX_OFFERS, Offers, Suggest};
 
+/// Said for the task key while task tracking is off.
+pub const TASKS_OFF: &str = "Task tracking is off";
+
+/// Said when a page is renamed to the name it has.
+pub const CURRENT_NAME: &str = "That is the current name";
+
 /// Ticks (100 ms each) without typing before an automatic save.
 pub const SAVE_AFTER_TICKS: usize = 8;
 /// Ticks a message stays on screen.
@@ -1239,7 +1245,7 @@ impl Editor {
     /// cursor stays on its character.
     fn next_task_state(&mut self) {
         if !self.tasks {
-            self.set_alert("Task tracking is off".into());
+            self.set_alert(TASKS_OFF.into());
             return;
         }
         self.edit(Kind::Structure, |rows, cursor| {
@@ -1926,7 +1932,7 @@ impl Editor {
                 } else if is_journal_name(&new) {
                     Some(Error::DateName.to_string())
                 } else if new == self.page {
-                    Some("That is the current name".to_string())
+                    Some(CURRENT_NAME.to_string())
                 } else {
                     None
                 };

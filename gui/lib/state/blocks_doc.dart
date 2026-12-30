@@ -12,6 +12,7 @@ import '../src/rust/api.dart' as rust;
 import '../src/rust/api.dart';
 import 'docs.dart';
 import 'linked_text.dart';
+import 'options.dart';
 import 'page_doc.dart';
 
 /// One block on screen, with its own text field.
@@ -744,6 +745,7 @@ abstract class BlocksDoc extends ChangeNotifier {
 
   /// The block in its next task state.
   void nextTask(BlockRow row) {
+    if (!options.value.tasks) return docs.tell(tasksOff());
     final text = row.text.text;
     final at = row.text.selection.extentOffset.clamp(0, text.length);
     final next = rust.nextTask(text: text, at: at);

@@ -4,7 +4,8 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 
-import '../src/rust/api.dart';
+import '../src/rust/api.dart' hide moved;
+import '../src/rust/api.dart' as rust show moved;
 import 'blocks_doc.dart';
 import 'days.dart';
 import 'docs.dart';
@@ -29,6 +30,7 @@ class Navigation extends ChangeNotifier {
     required this.journal,
     required void Function(BlockRow row) onLinks,
     required void Function(String id, String name) onView,
+    required void Function(String name) onRename,
     required this.tell,
   }) {
     docs = Docs(
@@ -38,6 +40,7 @@ class Navigation extends ChangeNotifier {
       onZoom: zoom,
       onLinks: onLinks,
       onView: onView,
+      onRename: onRename,
       tell: tell,
     );
     _clock = Timer.periodic(
@@ -196,6 +199,31 @@ class Navigation extends ChangeNotifier {
     if (day == null) land();
     docs.release(doc);
   }
+
+  /// Gives a page another name. If that merges pages, it only does so with
+  /// `merge`; else it gives the question to ask first.
+  Future<String?> rename(String old, String to, {required bool merge}) =>
+      docs.afterAdding(() async {
+        // The names are changed in the database, so all text must be there.
+        if (!await docs.close()) throw "Couldn't save, so nothing was renamed";
+        final done = await docs.vault.renamePage(
+          old: old,
+          new_: to,
+          merge: merge,
+        );
+        if (done.question != null) return done.question;
+        String now(String name) =>
+            rust.moved(name: name, old: old, new_: to.trim()) ?? name;
+        for (final names in [trail, ahead]) {
+          names.setAll(0, names.map(now).toList());
+        }
+        await docs.renamed(now);
+        if (page case final open? when !disposed) {
+          await goTo(now(open), keep: false);
+        }
+        if (done.notice case final notice?) tell(notice);
+        return null;
+      });
 
   Future<void> openAll(Listing list) async {
     going++;

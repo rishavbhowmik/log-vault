@@ -367,7 +367,7 @@ A graph is a named set of pages inside the one database. Use them to keep things
 - **Names:** not empty, spaces around them are dropped, no two the same. Case counts: *work* and *Work* are two graphs. There are no other limits.
 - (How to make graphs: the manual, *Start* and *Graphs list*.)
 - **Which graph opens:** the one you used last. That is stored inside the database (table `meta`), so nothing outside the encrypted file says which graphs you have or use.
-- **Switching** saves and leaves the open page (an empty page is removed, as on any leave), then opens the other graph on today's journal. Cursor and undo are kept per graph and page until the app quits.
+- **Switching** saves and leaves the open page (an empty page is removed, as on any leave), then opens the other graph on today's journal. Cursor and undo are kept per graph and page until the app quits. In the Mac app they end with the switch: another graph starts as if the app had just been opened.
 - **Renaming** changes only the name. Pages, references and the search index hang on the graph's number, so nothing else is written.
 - (What an import writes into: the manual, *Import from Logseq*.)
 - **Not there yet:** deleting a graph, moving or linking pages between graphs, searching all graphs at once.
@@ -538,6 +538,7 @@ Above the pages list: always all four states, each with the number of blocks in 
 - **In a merge,** *Alice*'s moved blocks keep their identity, all references point to *Alicia*, and *Alice* is deleted. *Alicia* keeps its spelling; the rewritten links have the name as you typed it. When pages under it land on existing pages too, you are asked once for all (`"z/b" and 2 more already exist`), and each pair is merged.
 - **The way back and the recent pages follow the rename:** `Ctrl-O` opens the page under its new name.
 - All of it is one transaction: there is never half a rename.
+- **The Mac app keeps pages in memory,** with links that may have the old name. So it saves everything first. After the rename it reads the pages on screen again, and lets go of the renamed page and of those off screen, with their undo.
 
 ---
 
@@ -616,6 +617,8 @@ A terminal app only gets a Cmd key if the terminal passes it on. So there are tw
 **Your file stays yours.** Only the value that changed is touched. Comments, blank lines, order and spacing stay byte for byte, whichever way the setting was written (`[wrap]` + `blocks = true`, `wrap.blocks = true`, or `wrap = { blocks = true }`). This is why the `toml_edit` crate is used for writing. A setting not yet in the file is added, and a missing file is created.
 
 The file is written only if the app accepts the result. So a file with a mistake is left alone, whether it can't be read as TOML or holds a setting the app doesn't accept. The change then applies until you quit, and a message says the file has a mistake. The same happens, with the reason, if the file can't be written. The one exception is a change that corrects the mistake: if the page width in the file is 5, a new page width from the options screen takes its place and is written.
+
+**The Mac app has a file of its own,** `gui.toml` in the same folder. It is read and written by the same code, so all of this holds for it too. It uses only `[tasks] enabled`, `[mouse] left_click_asks` and `[theme] accent` as `#RRGGBB`.
 
 The config file holds settings only, never journal text, so it is a plain file outside the database.
 

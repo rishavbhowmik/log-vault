@@ -73,10 +73,11 @@ class _DropAreaState extends State<DropArea> {
     );
   }
 
+  /// Not in `dispose`: in another graph the next one listens before that.
   @override
-  void dispose() {
+  void deactivate() {
     stopDrops();
-    super.dispose();
+    super.deactivate();
   }
 
   /// What is at this place of the window.

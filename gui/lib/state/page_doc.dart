@@ -33,11 +33,14 @@ class PageDoc extends BlocksDoc {
   /// How many places on screen show it.
   int users = 0;
 
+  /// The pages under it, as a tree.
+  List<PageUnder> under = const [];
+
   List<LinkedDoc> linked = [];
   int linkedTotal = 0;
   int linkedLimit = linkedStep;
 
-  /// The list of linked blocks changed.
+  /// The list of linked blocks changed, or the pages under this one.
   final linkedChanges = ValueNotifier(0);
 
   @override
@@ -85,8 +88,9 @@ class PageDoc extends BlocksDoc {
       }
     }
     linkedTotal = found.total;
-    if (listEquals(next, linked)) return;
+    if (listEquals(next, linked) && listEquals(found.under, under)) return;
     linked = next;
+    under = found.under;
     linkedChanges.value++;
   }
 

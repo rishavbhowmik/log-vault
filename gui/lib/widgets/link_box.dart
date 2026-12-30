@@ -78,7 +78,10 @@ class _LinkBoxState extends State<LinkBox> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return SimpleDialog(
-      title: const Text('Open a link'),
+      semanticLabel: 'Open a link',
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      // The rows stay clear of the round corners.
+      contentPadding: const EdgeInsets.all(8),
       children: [
         Focus(
           autofocus: true,
@@ -91,13 +94,17 @@ class _LinkBoxState extends State<LinkBox> {
                 for (final (index, link) in widget.links.indexed)
                   InkWell(
                     canRequestFocus: false,
+                    borderRadius: BorderRadius.circular(6),
                     onTap: () => Navigator.pop(context, link),
                     child: Container(
-                      color: index == selected
-                          ? colors.secondaryContainer
-                          : null,
+                      decoration: BoxDecoration(
+                        color: index == selected
+                            ? colors.secondaryContainer
+                            : null,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 24,
+                        horizontal: 12,
                         vertical: 8,
                       ),
                       child: Row(
@@ -123,7 +130,7 @@ class _LinkBoxState extends State<LinkBox> {
                   ),
                 if (link.kind == LinkKind.web)
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
                     child: Text(
                       'C copies the address',
                       style: TextStyle(color: colors.outline),

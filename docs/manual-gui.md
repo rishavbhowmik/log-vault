@@ -1,6 +1,6 @@
 # Manual: the Mac app
 
-A trial of log-vault in a window. The terminal app has its own manual, `docs/manual.md`, and can do more. Both use the same database, the same keys for writing, and the same rules for text, links and search.
+A trial of log-vault in a window. The terminal app has its own manual, `docs/manual.md`. Both use the same database, the same keys for writing, and the same rules for text, links and search.
 
 ## Start
 The app uses the terminal app's file: `~/.local/share/log-vault/log-vault.db` (or `$XDG_DATA_HOME/log-vault/log-vault.db`, if the app is started from a terminal where that is set). The start screen shows it.
@@ -10,7 +10,7 @@ The app uses the terminal app's file: `~/.local/share/log-vault/log-vault.db` (o
 
 **One app at a time:** while one has the database open, the other says `This database is already open in another log-vault`. Quit the first one, then try again.
 
-**Only in the terminal app for now:** another graph, renaming pages, the pages under a page, import from Logseq, and the options. The Mac app opens the graph you used last there. It doesn't read `config.toml`.
+The graph you used last opens, also if that was in the terminal app.
 
 ## The window
 Left: the journal, or the open page. Right: search, tasks and what you used last. There is no title bar: drag the window by the empty space in its top row, or double-click there to zoom it.
@@ -19,6 +19,7 @@ Left: the journal, or the open page. Right: search, tasks and what you used last
 |---|---|
 | Top row, left | `←` back to the page before (`Ctrl-O`), and `→` forward again to the one you came back from. When something else than the journal is open, a third button goes back to the journal, on the day you were on |
 | Top row, middle | *↑ Today's journal*, only while the journal is on an older day |
+| Top row, right of the page | the name of the graph. A click opens a menu: the graphs, import and options (see *Graphs*, *Import from Logseq*, *Options*) |
 | Top row, right | *Search* |
 | *Tasks* | the four task states, each with the number of blocks that name it. A click opens the state: its tasks are in boxes, and you can change them there |
 | *Recent pages* | the 10 pages you wrote in or linked to last. *All* opens the list of every page, A→Z, without the journals |
@@ -57,6 +58,7 @@ Each block is a row with a dot. Click in a block to write in it. Click the empty
 | `Ctrl-B` | open the block alone (see *One block alone*) |
 | `Ctrl-O` | back to the page before |
 | `Cmd+F` | search |
+| `Cmd+,` | options |
 | `Cmd+Q`, or the red button of the window | save and quit |
 
 **The arrow keys** go through the page as one text:
@@ -131,6 +133,56 @@ Below a page's own blocks is a box for each block on another page that links to 
 - Click its title to open that page, with the cursor in that block.
 - Empty or delete it, and it is deleted from its page when you leave the page you are on. Until then undo brings it back.
 - The first 30 are shown. `↓ more` shows the next ones.
+
+## Pages
+### Pages under a page
+A `/` in a name puts a page under another: `[[Yoga/Asanas]]` is under *Yoga*. What counts as such a name: `docs/manual.md`, *Hierarchy*.
+
+- **The way up** is in the title, `Yoga / Asanas`. Click a part to open that page.
+- **The way down** is the list *Hierarchy*, below the page's own blocks. Click a row to open that page.
+
+### Rename and merge
+Click the pencil beside the title of a page, type the new name, `Enter`. Journals and the four task states have no pencil.
+
+- Every link to the page changes too, and the pages under it are renamed with it.
+- **If the name exists already,** you are asked to merge: this page's blocks then go to the end of that page. *Cancel* goes back to the name. A merge can't be undone.
+- Undo starts anew on the renamed page, on the pages whose text changed with it, and on all pages that are not on screen.
+- What is refused, and why: `docs/manual.md`, *Rename and merge*.
+
+## Graphs
+A graph is a set of pages of its own, in the same database. The name of the open one is at the top right of the page. Click it for the menu:
+
+| Entry | Action |
+|---|---|
+| a graph | open it, on today's journal. The one with the tick is open now |
+| *New graph…* | type a name. The new graph opens |
+| *Rename this graph…* | another name for the open graph |
+| *Import from Logseq…* | see *Import from Logseq* |
+| *Options…* | see *Options* |
+
+- Everything is saved first. If that fails, the graph you are in stays open.
+- Undo, the way back, and what you copied in the app end with the switch.
+- A screenshot goes into the graph that is open.
+
+## Import from Logseq
+1. In Logseq: `…` menu → *Export graph* → **EDN**. You get one `.edn` file. For images and other files, put it in the folder of your Logseq graph, beside the folder `assets`.
+2. In the menu with the graphs: *Import from Logseq…*. Choose the file.
+3. The name of the new graph is the file's name; change it if you like. *Import*.
+
+The new graph opens, and a message says what came in. Your other graphs are not touched. If something is wrong with the file, the box says so, and nothing is stored. macOS may ask whether log-vault may read the folder: without that, files in `assets` count as not found.
+
+What is converted, and what to delete afterwards: `docs/manual.md`, *Import from Logseq*.
+
+## Options
+*Options…* in the menu with the graphs, or `Cmd+,`. A change works at once.
+
+| Option | |
+|---|---|
+| *Task tracking* | off: no tasks on the right, and `Ctrl-T` does nothing. The words and pages stay |
+| *Click asks to open* | on: a click on a link lists the links of the block, as `Ctrl-]` does |
+| *Colour* | the colour of the app |
+
+They are kept in `~/.config/log-vault/gui.toml` (or `$XDG_CONFIG_HOME/log-vault/gui.toml`), written as in the terminal app's `config.toml`. That file is not read here: its keys and colours are those of a terminal. The keys of the Mac app can't be changed.
 
 ## Files
 Drag files from the Finder onto the window. Any kind of file works; a folder doesn't. Where it lands is marked while you drag.
@@ -211,5 +263,9 @@ A click on the small picture shows the file over the whole window. So does `Cmd`
 | `Couldn't take a screenshot…` | Nothing was stored. The rest of the line is the reason. |
 | `Couldn't add …` | The file is not stored. The rest of the line is the reason. |
 | `The block is gone. … is in Files.` | The file is stored, but the block it was dropped on was deleted meanwhile. |
+| `gui.toml ignored: …` | The settings file has a mistake, so the app uses its own settings. Fix the file, then start the app again. |
+| `gui.toml has a mistake…`, `Can't write gui.toml: …` | The change works until you quit, but is not in the file. |
+| `Task tracking is off` | You pressed the task key. Turn it on in the options. |
+| `Couldn't save, so nothing was renamed`, `Couldn't save, so nothing opened` | Some text could not be saved. The page it is on says why. |
 | `Quit without saving?` | Something could not be saved while quitting, e.g. because the disk is full. The rest was saved. The message says why, and on which pages. *Stay* (`Enter` or `Esc`) keeps the app open with your text: make room, then quit again. *Quit without saving* loses what you wrote there since the last save. |
 | `Database error: …` | The page could not be read. The rest of the line is the reason. |

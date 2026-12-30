@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../platform/keys.dart';
 import '../state/navigation.dart';
+import '../state/options.dart';
 import '../widgets/pictures.dart';
 import 'title_strip.dart';
 
@@ -111,7 +112,7 @@ class SideBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([nav, nav.lists]),
+    listenable: Listenable.merge([nav, nav.lists, options]),
     builder: (context, _) => bar(context),
   );
 
@@ -129,17 +130,19 @@ class SideBar extends StatelessWidget {
               child: ListView(
                 padding: const EdgeInsets.only(top: 8, bottom: 16),
                 children: [
-                  heading(context, 'Tasks'),
-                  for (final state in lists.tasks)
-                    row(
-                      context,
-                      state.name,
-                      key: ValueKey('task ${state.name}'),
-                      count: '${state.blocks}',
-                      selected: view == null && state.name == nav.page,
-                      onTap: () => nav.goTo(state.name),
-                    ),
-                  const SizedBox(height: 16),
+                  if (options.value.tasks) ...[
+                    heading(context, 'Tasks'),
+                    for (final state in lists.tasks)
+                      row(
+                        context,
+                        state.name,
+                        key: ValueKey('task ${state.name}'),
+                        count: '${state.blocks}',
+                        selected: view == null && state.name == nav.page,
+                        onTap: () => nav.goTo(state.name),
+                      ),
+                    const SizedBox(height: 16),
+                  ],
                   heading(context, 'Recent pages', Listing.pages),
                   if (lists.recent.isEmpty)
                     hint(

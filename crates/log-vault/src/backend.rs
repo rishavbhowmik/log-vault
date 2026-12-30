@@ -17,7 +17,7 @@ use crate::search::{Found, journal_matches};
 use crate::suggest::{MAX_OFFERS, Offers};
 
 /// What was read of an export, ready to store.
-struct Export {
+pub struct Export {
     /// Name and blocks.
     pages: Vec<(String, Vec<Block>)>,
     /// The files that the blocks point at.
@@ -515,7 +515,7 @@ impl Backend {
             Ok(export) => export,
             Err(message) => return self.session_saying(message),
         };
-        match self.db()?.import_graph(&name, &export.pages, &export.files) {
+        match export.store(self.db()?, &name) {
             Ok(out) => self.imported(&out, &export),
             // Back to the form, to type another name.
             Err(error @ (lv_store::Error::NameTaken | lv_store::Error::EmptyName)) => {
@@ -651,7 +651,7 @@ impl Backend {
             page: self.page(&open)?,
             lists: self.lists(true)?,
             removed: None,
-            notice: (renamed > 1).then(|| format!("Renamed {renamed} pages")),
+            notice: renamed_notice(renamed),
             renamed: Some((old, new)),
         })
     }
@@ -713,19 +713,7 @@ impl Backend {
     fn imported(&mut self, out: &ImportOutcome, export: &Export) -> lv_store::Result<Reply> {
         self.db()?.set_last_graph(out.graph.id)?;
         self.graph = out.graph.id;
-        let some = |count: usize, what: &str, then: &str| match count {
-            0 => String::new(),
-            n => format!(", {}{then}", counted(n, what)),
-        };
-        self.session_saying(format!(
-            "Imported {}, {}{} into \"{}\"{}{}",
-            counted(out.pages, "page"),
-            counted(out.blocks, "block"),
-            some(out.files, "file", ""),
-            out.graph.name,
-            some(export.skipped, "page", " skipped (no name)"),
-            some(export.missing, "file", " not found"),
-        ))
+        self.session_saying(export.told(out))
     }
 
     /// [`Backend::session`], with a message for the status bar.
@@ -914,7 +902,10 @@ pub fn read_export(path: &str) -> Result<String, String> {
 impl Export {
     /// Reads an export file, and finds its files in the folder `assets`
     /// beside it. They are not read yet.
-    fn read(path: &str) -> Result<Self, String> {
+    ///
+    /// # Errors
+    /// Says why the file can't be read or converted.
+    pub fn read(path: &str) -> Result<Self, String> {
         let mut imported =
             lv_import::logseq::read(&read_export(path)?).map_err(|e| e.to_string())?;
         let assets = expand(path).with_file_name("assets");
@@ -943,6 +934,38 @@ impl Export {
             missing: ids.values().filter(|id| id.is_none()).count(),
         })
     }
+
+    /// Stores it in a new graph.
+    ///
+    /// # Errors
+    /// Those of [`Db::import_graph`].
+    pub fn store(&self, db: &mut Db, graph: &str) -> lv_store::Result<ImportOutcome> {
+        db.import_graph(graph, &self.pages, &self.files)
+    }
+
+    /// Says what was imported.
+    #[must_use]
+    pub fn told(&self, out: &ImportOutcome) -> String {
+        let some = |count: usize, what: &str, then: &str| match count {
+            0 => String::new(),
+            n => format!(", {}{then}", counted(n, what)),
+        };
+        format!(
+            "Imported {}, {}{} into \"{}\"{}{}",
+            counted(out.pages, "page"),
+            counted(out.blocks, "block"),
+            some(out.files, "file", ""),
+            out.graph.name,
+            some(self.skipped, "page", " skipped (no name)"),
+            some(self.missing, "file", " not found"),
+        )
+    }
+}
+
+/// Says how many pages a rename changed, if it was more than the one.
+#[must_use]
+pub fn renamed_notice(renamed: usize) -> Option<String> {
+    (renamed > 1).then(|| format!("Renamed {renamed} pages"))
 }
 
 /// The name offered for the graph an export file goes into: the file's name without `.edn`.

@@ -3,16 +3,17 @@
 
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use log_vault::config::Config;
+use log_vault::backend::{Export, graph_name, renamed_notice};
+use log_vault::config::{Change, Config, Setting};
 use log_vault::desktop::{copy_web, open_web};
 use log_vault::outline::{self, Row};
 use log_vault::search::{date_in_words, find_all, journal_matches};
 use log_vault::suggest::{MAX_OFFERS, Offers, Suggest};
 use lv_core::{
-    Block, LinkForm, STATES, Uuid, block_ref_text, block_refs, file_ref_text, file_refs, ref_spans,
-    state_of, web_links,
+    Block, LinkForm, STATES, Uuid, block_ref_text, block_refs, file_ref_text, file_refs,
+    is_journal_name, ref_spans, state_index, state_of, web_links,
 };
 use lv_store::{BlockOffers, Db, Error, InUse, LinkedGroup};
 
@@ -35,8 +36,17 @@ pub struct LinkedBlocks {
     pub blocks: Vec<PageBlock>,
 }
 
-/// The first of the linked blocks of a page, and how many there are.
+/// A page under the open one.
+pub struct PageUnder {
+    /// 0 is right under it.
+    pub depth: u32,
+    pub name: String,
+}
+
+/// What is shown below the blocks of a page: the pages under it, the first of
+/// the blocks that link to it, and how many of those there are.
 pub struct Linked {
+    pub under: Vec<PageUnder>,
     pub total: u32,
     pub first: Vec<LinkedBlocks>,
 }
@@ -132,6 +142,37 @@ pub struct BlocksOffered {
     pub blocks: Vec<TextFound>,
     /// Only the hottest blocks were looked at.
     pub only_hot: bool,
+}
+
+pub struct Graph {
+    pub id: i64,
+    pub name: String,
+}
+
+/// What a rename did.
+pub struct Renamed {
+    /// Nothing yet: pages with the new names exist. Asks whether to merge.
+    pub question: Option<String>,
+    /// How many pages it was, if more than one.
+    pub notice: Option<String>,
+}
+
+/// The graph an import made, and what came in.
+pub struct ImportedGraph {
+    pub graph: i64,
+    pub notice: String,
+}
+
+/// The settings of the window.
+pub struct Options {
+    /// Task tracking: the tasks on the right, and the task key.
+    pub tasks: bool,
+    /// A click on a link shows the links of its block, to open one.
+    pub click_asks: bool,
+    /// The colour of the app, as `#RRGGBB`. `None` is its own.
+    pub accent: Option<String>,
+    /// Why the file is not used.
+    pub warning: Option<String>,
 }
 
 /// The blocks after a change to their tree, and where the cursor goes.
@@ -321,6 +362,86 @@ pub fn nothing_to_undo() -> String {
     log_vault::editor::STALE.to_string()
 }
 
+/// What to say for the task key while task tracking is off.
+#[flutter_rust_bridge::frb(sync)]
+pub fn tasks_off() -> String {
+    log_vault::editor::TASKS_OFF.to_string()
+}
+
+/// Whether a page can get another name: not a journal, and not a task state.
+#[flutter_rust_bridge::frb(sync)]
+pub fn can_rename(name: String) -> bool {
+    !is_journal_name(&name) && state_index(&name).is_none()
+}
+
+/// The name a page has after `old` was renamed to `new`: the page itself, or
+/// one under it. `None` if it keeps its name.
+#[flutter_rust_bridge::frb(sync)]
+pub fn moved(name: String, old: String, new: String) -> Option<String> {
+    lv_core::moved(&name, &old, &new)
+}
+
+/// The pages a page is under, the outermost first.
+#[flutter_rust_bridge::frb(sync)]
+pub fn pages_above(name: String) -> Vec<String> {
+    let above = std::iter::successors(lv_core::parent(&name), |name| lv_core::parent(name));
+    let mut above: Vec<String> = above.map(str::to_string).collect();
+    above.reverse();
+    above
+}
+
+/// The name offered for the graph an export file goes into.
+#[flutter_rust_bridge::frb(sync)]
+pub fn graph_name_for(path: String) -> String {
+    graph_name(&path)
+}
+
+/// The settings file: `gui.toml`, beside the terminal app's `config.toml`
+/// and written in the same way.
+fn options_file() -> Option<std::path::PathBuf> {
+    Some(Config::path()?.with_file_name("gui.toml"))
+}
+
+/// The messages are about the terminal app's file.
+fn about_options(problem: &str) -> String {
+    problem.replace("config.toml", "gui.toml")
+}
+
+/// The settings. Those of the app itself if there is no file, or if it has a
+/// mistake.
+#[flutter_rust_bridge::frb(sync)]
+pub fn read_options() -> Options {
+    let (config, warning) = options_file().map_or_else(
+        || (Config::default(), None),
+        |path| Config::load_from(&path),
+    );
+    Options {
+        tasks: config.tasks,
+        click_asks: config.left_click_asks,
+        accent: Some(config.accent.to_string()).filter(|accent| accent.starts_with('#')),
+        warning: warning.as_deref().map(about_options),
+    }
+}
+
+fn write_option(table: &'static str, key: &'static str, value: Setting) -> Result<(), String> {
+    let path = options_file().ok_or("Can't find your home folder")?;
+    let change = Change { table, key, value };
+    Config::write(&path, &change).map_err(|problem| about_options(&problem))
+}
+
+pub fn write_tasks(on: bool) -> Result<(), String> {
+    write_option("tasks", "enabled", Setting::Bool(on))
+}
+
+pub fn write_click_asks(on: bool) -> Result<(), String> {
+    write_option("mouse", "left_click_asks", Setting::Bool(on))
+}
+
+/// `accent` is `#RRGGBB`.
+pub fn write_accent(accent: String) -> Result<(), String> {
+    write_option("theme", "accent", Setting::Text(accent))
+}
+
 /// Opens a web address in the browser.
 pub fn open_address(address: String) -> Result<(), String> {
     open_web(&address).map_err(|problem| format!("Can't open the browser: {problem}"))
@@ -411,11 +532,15 @@ pub fn new_block_id() -> String {
     lv_store::new_block_id().to_string()
 }
 
-/// An open database, in the graph used last.
+/// An open database, in one of its graphs.
 #[flutter_rust_bridge::frb(opaque)]
 pub struct Vault {
-    db: Mutex<Db>,
+    file: Arc<OpenFile>,
     graph: i64,
+}
+
+struct OpenFile {
+    db: Mutex<Db>,
     /// Keeps other apps out. After `db`: let go once that is closed.
     _in_use: InUse,
 }
@@ -437,11 +562,91 @@ impl Vault {
     fn with(db: lv_store::Result<Db>, in_use: lv_store::Result<InUse>) -> Result<Vault, String> {
         let db = db.map_err(|error| error.to_string())?;
         let graph = db.last_graph().map_err(|error| error.to_string())?.id;
-        Ok(Vault {
+        let file = OpenFile {
             db: Mutex::new(db),
-            graph,
             _in_use: in_use.map_err(|error| error.to_string())?,
+        };
+        Ok(Vault {
+            file: Arc::new(file),
+            graph,
         })
+    }
+
+    /// Every graph, A→Z.
+    pub fn graphs(&self) -> Result<Vec<Graph>, String> {
+        let graphs = self.db()?.graphs().map_err(|error| error.to_string())?;
+        let graphs = graphs.into_iter().map(|graph| Graph {
+            id: graph.id,
+            name: graph.name,
+        });
+        Ok(graphs.collect())
+    }
+
+    /// The graph this one is in.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn graph(&self) -> i64 {
+        self.graph
+    }
+
+    /// The same database in another graph, which is now the one used last.
+    pub fn open_graph(&self, id: i64) -> Result<Vault, String> {
+        let set = self.db()?.set_last_graph(id);
+        set.map_err(|error| error.to_string())?;
+        Ok(Vault {
+            file: Arc::clone(&self.file),
+            graph: id,
+        })
+    }
+
+    /// Makes an empty graph. Gives its id.
+    pub fn create_graph(&self, name: String) -> Result<i64, String> {
+        let graph = self.db()?.create_graph(&name);
+        graph
+            .map(|graph| graph.id)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Gives this graph another name.
+    pub fn rename_graph(&self, name: String) -> Result<(), String> {
+        let renamed = self.db()?.rename_graph(self.graph, &name);
+        renamed.map_err(|error| error.to_string())
+    }
+
+    /// Reads an export of Logseq into a new graph: all of it, or nothing.
+    pub fn import_logseq(&self, path: String, graph: String) -> Result<ImportedGraph, String> {
+        let export = Export::read(&path)?;
+        let out = export.store(&mut *self.db()?, &graph);
+        let out = out.map_err(|error| match error {
+            Error::NameTaken | Error::EmptyName => error.to_string(),
+            error => format!("Import failed: {error}"),
+        })?;
+        Ok(ImportedGraph {
+            graph: out.graph.id,
+            notice: export.told(&out),
+        })
+    }
+
+    /// Renames a page and the pages under it, with every link to them. If
+    /// pages with the new names exist it only asks, unless `merge` is set.
+    pub fn rename_page(&self, old: String, new: String, merge: bool) -> Result<Renamed, String> {
+        let new = new.trim();
+        if new == old {
+            return Err(log_vault::editor::CURRENT_NAME.to_string());
+        }
+        let renamed = self
+            .db()?
+            .rename_page(self.graph, &old, new, merge, Some(&old));
+        match renamed {
+            Ok(out) => Ok(Renamed {
+                question: None,
+                notice: renamed_notice(out.renamed),
+            }),
+            Err(error @ Error::MergeNeeded { .. }) => Ok(Renamed {
+                question: Some(error.to_string()),
+                notice: None,
+            }),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// The pages written in or linked to last, the latest first.
@@ -499,14 +704,23 @@ impl Vault {
     /// The blocks on other pages that link to this one: the first `limit`.
     pub fn load_linked(&self, name: String, limit: u32) -> Result<Linked, String> {
         let page = self.db()?.load_page(self.graph, &name);
-        let groups = page.map_err(|error| error.to_string())?.linked;
-        let mut all: Vec<LinkedBlocks> = groups.into_iter().flat_map(linked).collect();
+        let page = page.map_err(|error| error.to_string())?;
+        let under = lv_core::tree(&page.name, &page.children).into_iter();
+        let under = under.map(|(depth, name)| PageUnder {
+            depth: u32::try_from(depth).unwrap_or(u32::MAX),
+            name,
+        });
+        let mut all: Vec<LinkedBlocks> = page.linked.into_iter().flat_map(linked).collect();
         let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
         all.truncate(limit as usize);
         for one in &mut all {
             self.name_above(one)?;
         }
-        Ok(Linked { total, first: all })
+        Ok(Linked {
+            under: under.collect(),
+            total,
+            first: all,
+        })
     }
 
     /// A linked block, read again. `None` if it is gone.
@@ -535,7 +749,7 @@ impl Vault {
 
     /// Stores a file, and gives its id. Texts can be saved meanwhile.
     pub fn add_file(&self, path: String, name: String) -> Result<String, String> {
-        let added = lv_store::add_file(&self.db, self.graph, &name, Path::new(&path));
+        let added = lv_store::add_file(&self.file.db, self.graph, &name, Path::new(&path));
         added
             .map(|id| id.to_string())
             .map_err(|error| error.to_string())
@@ -543,7 +757,7 @@ impl Vault {
 
     /// Stores contents that are only in memory as a file, and gives its id.
     pub fn add_contents(&self, contents: Vec<u8>, name: String) -> Result<String, String> {
-        let added = lv_store::add_contents(&self.db, self.graph, &name, &contents);
+        let added = lv_store::add_contents(&self.file.db, self.graph, &name, &contents);
         added
             .map(|id| id.to_string())
             .map_err(|error| error.to_string())
@@ -558,7 +772,7 @@ impl Vault {
 
     /// The stored file with the same contents as the one at `path`, if any.
     pub fn same_file(&self, path: String) -> Result<Option<StoredFile>, String> {
-        let same = lv_store::same_file(&self.db, self.graph, Path::new(&path));
+        let same = lv_store::same_file(&self.file.db, self.graph, Path::new(&path));
         same.map(|file| file.map(listed))
             .map_err(|error| error.to_string())
     }
@@ -572,7 +786,7 @@ impl Vault {
         if files.iter().any(|file| file.id == id && file.size > most) {
             return Ok(None);
         }
-        let read = lv_store::read_file(&self.db, self.graph, id);
+        let read = lv_store::read_file(&self.file.db, self.graph, id);
         read.map(Some).map_err(|error| error.to_string())
     }
 
@@ -769,7 +983,7 @@ impl Vault {
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Db>, String> {
-        self.db.lock().map_err(|error| error.to_string())
+        self.file.db.lock().map_err(|error| error.to_string())
     }
 }
 

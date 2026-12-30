@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import UniformTypeIdentifiers
 
 class MainFlutterWindow: NSWindow {
   /// Tells the app about files that are dragged over the window.
@@ -41,6 +42,7 @@ class MainFlutterWindow: NSWindow {
       switch call.method {
       case "drag": self?.drag()
       case "doubleClick": self?.doubleClick()
+      case "chooseExport": return self?.chooseExport(reply) ?? reply(nil)
       default: return reply(FlutterMethodNotImplemented)
       }
       reply(nil)
@@ -67,6 +69,17 @@ class MainFlutterWindow: NSWindow {
     case "None": break
     case "Minimize": performMiniaturize(nil)
     default: performZoom(nil)
+    }
+  }
+
+  /// Asks for an `.edn` file. Gives its path, or nothing.
+  private func chooseExport(_ reply: @escaping FlutterResult) {
+    let panel = NSOpenPanel()
+    panel.message = "Choose the .edn file that Logseq exported"
+    panel.prompt = "Choose"
+    if let edn = UTType(filenameExtension: "edn") { panel.allowedContentTypes = [edn] }
+    panel.beginSheetModal(for: self) { answer in
+      reply(answer == .OK ? panel.url?.path : nil)
     }
   }
 

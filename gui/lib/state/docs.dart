@@ -20,6 +20,7 @@ class Docs {
     required this.onZoom,
     required this.onLinks,
     required this.onView,
+    required this.onRename,
     required this.tell,
   });
 
@@ -41,6 +42,9 @@ class Docs {
   /// Shows a stored file.
   final void Function(String id, String name) onView;
 
+  /// Asks for another name for a page.
+  final void Function(String name) onRename;
+
   /// Shows a message for a moment.
   final void Function(String text) tell;
 
@@ -60,6 +64,13 @@ class Docs {
 
   /// The files being stored now, if any. Never fails.
   Future<void> adding = Future.value();
+
+  /// Does what quitting waits for, after the files that are being stored.
+  Future<T> afterAdding<T>(Future<T> Function() work) {
+    final done = adding.then((_) => work());
+    adding = done.then((_) {}, onError: (Object _) {});
+    return done;
+  }
 
   /// Where files would land if they were let go now. See `drops.dart`.
   final over = ValueNotifier<DropPlace?>(null);
@@ -110,7 +121,10 @@ class Docs {
 
   void release(PageDoc doc) {
     doc.users--;
-    if (doc.users == 0) doc.leave().then((_) => trim());
+    if (doc.users > 0) return;
+    // Another page has its place since a rename.
+    if (open[doc.name] != doc) return doc.dispose();
+    doc.leave().then((_) => trim());
   }
 
   /// The cursor is in these blocks now. Those it left are saved at once.
@@ -163,6 +177,26 @@ class Docs {
     if (targets.value.isNotEmpty) await read(targets.value.keys.toList());
     onSaved();
   }
+
+  /// Pages were renamed: `name` gives the name a page has now. Those with
+  /// another one are let go, and so are those off screen. The others are read
+  /// again, as links in them may have changed.
+  Future<void> renamed(String Function(String) name) => inOrder(() async {
+    for (final page in open.values.toList()) {
+      if (page.users == 0 || name(page.name) != page.name) {
+        open.remove(page.name);
+        if (page.users == 0) page.dispose();
+        continue;
+      }
+      await page.reload();
+      for (final doc in page.linked.toList()) {
+        name(doc.source) == doc.source ? await doc.reload() : page.drop(doc);
+      }
+      await page.readLinked();
+    }
+    if (targets.value.isNotEmpty) await read(targets.value.keys.toList());
+    onSaved();
+  });
 
   /// Reads what the references in these blocks show.
   void want(BlocksDoc doc) =>

@@ -529,7 +529,9 @@ impl Config {
         Self::path().map_or_else(|| (Self::default(), None), |path| Self::load_from(&path))
     }
 
-    fn load_from(path: &Path) -> (Self, Option<String>) {
+    /// [`Config::load`] for the file at `path`.
+    #[must_use]
+    pub fn load_from(path: &Path) -> (Self, Option<String>) {
         let ignored = |problem: String| {
             let warning = format!("config.toml ignored: {problem}");
             (Self::default(), Some(warning))

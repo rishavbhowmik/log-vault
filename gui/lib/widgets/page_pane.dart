@@ -4,10 +4,12 @@ import 'package:flutter/material.dart';
 
 import '../platform/keys.dart';
 import '../state/blocks_doc.dart';
+import '../state/options.dart';
 import '../state/page_doc.dart';
 import 'block_keys.dart';
 import 'block_menu.dart';
 import 'drops.dart';
+import 'hierarchy.dart';
 import 'pictures.dart';
 import 'suggest_box.dart';
 
@@ -67,12 +69,14 @@ class PagePane extends StatelessWidget {
                         Row(
                           children: [
                             Expanded(
-                              child: Text(
-                                title,
-                                style: Theme.of(
-                                  context,
-                                ).textTheme.headlineSmall,
-                              ),
+                              child: doc == null
+                                  ? Text(
+                                      title,
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.headlineSmall,
+                                    )
+                                  : PageTitle(name: title, docs: doc.docs),
                             ),
                             if (doc != null)
                               StatusText(
@@ -97,7 +101,8 @@ class PagePane extends StatelessWidget {
   }
 }
 
-/// The blocks on other pages that link to this one, each in a box.
+/// The pages under this one, and the blocks on other pages that link to it,
+/// each in a box.
 class LinkedList extends StatelessWidget {
   const LinkedList({super.key, required this.doc});
 
@@ -112,6 +117,7 @@ class LinkedList extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (doc.under.isNotEmpty) HierarchyList(doc: doc),
             if (doc.linked.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 40, bottom: 4),
@@ -354,12 +360,16 @@ class Blocks extends StatelessWidget {
     autocorrect: false,
     enableSuggestions: false,
     contextMenuBuilder: null,
-    // A click with Cmd opens the link it is on.
+    // A click with Cmd opens the link it is on. One without can ask to.
     onTapAlwaysCalled: true,
     onTap: () {
-      if (!commandPressed) return;
       final link = row.text.linkAt(row.text.selection.end);
-      if (link != null) doc.docs.follow(link);
+      if (link == null) return;
+      if (commandPressed) {
+        doc.docs.follow(link);
+      } else if (options.value.clickAsks && row.text.selection.isCollapsed) {
+        doc.docs.onLinks(row);
+      }
     },
     decoration: const InputDecoration.collapsed(hintText: null),
   );

@@ -6,7 +6,8 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `blocks_for`, `change`, `db`, `found`, `from_dart`, `id`, `linked`, `listed`, `name_above`, `names`, `shown`, `stored`, `to_dart`, `with`
+// These functions are ignored because they are not marked as `pub`: `about_options`, `blocks_for`, `change`, `db`, `found`, `from_dart`, `id`, `linked`, `listed`, `name_above`, `names`, `options_file`, `shown`, `stored`, `to_dart`, `with`, `write_option`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `OpenFile`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
 
 /// The links to pages, blocks and files in a block's text, in order.
@@ -87,6 +88,43 @@ bool isDone({required String text}) =>
 /// from another place.
 String nothingToUndo() => RustLib.instance.api.crateApiNothingToUndo();
 
+/// What to say for the task key while task tracking is off.
+String tasksOff() => RustLib.instance.api.crateApiTasksOff();
+
+/// Whether a page can get another name: not a journal, and not a task state.
+bool canRename({required String name}) =>
+    RustLib.instance.api.crateApiCanRename(name: name);
+
+/// The name a page has after `old` was renamed to `new`: the page itself, or
+/// one under it. `None` if it keeps its name.
+String? moved({
+  required String name,
+  required String old,
+  required String new_,
+}) => RustLib.instance.api.crateApiMoved(name: name, old: old, new_: new_);
+
+/// The pages a page is under, the outermost first.
+List<String> pagesAbove({required String name}) =>
+    RustLib.instance.api.crateApiPagesAbove(name: name);
+
+/// The name offered for the graph an export file goes into.
+String graphNameFor({required String path}) =>
+    RustLib.instance.api.crateApiGraphNameFor(path: path);
+
+/// The settings. Those of the app itself if there is no file, or if it has a
+/// mistake.
+Options readOptions() => RustLib.instance.api.crateApiReadOptions();
+
+Future<void> writeTasks({required bool on_}) =>
+    RustLib.instance.api.crateApiWriteTasks(on_: on_);
+
+Future<void> writeClickAsks({required bool on_}) =>
+    RustLib.instance.api.crateApiWriteClickAsks(on_: on_);
+
+/// `accent` is `#RRGGBB`.
+Future<void> writeAccent({required String accent}) =>
+    RustLib.instance.api.crateApiWriteAccent(accent: accent);
+
 /// Opens a web address in the browser.
 Future<void> openAddress({required String address}) =>
     RustLib.instance.api.crateApiOpenAddress(address: address);
@@ -148,6 +186,9 @@ abstract class Vault implements RustOpaqueInterface {
     graph: graph,
   );
 
+  /// Makes an empty graph. Gives its id.
+  Future<PlatformInt64> createGraph({required String name});
+
   /// Deletes a file for good. The blocks that point at it stay.
   Future<void> deleteFile({required String id});
 
@@ -161,6 +202,18 @@ abstract class Vault implements RustOpaqueInterface {
   /// Every file, the one added last first.
   Future<List<StoredFile>> files();
 
+  /// The graph this one is in.
+  PlatformInt64 graph();
+
+  /// Every graph, A→Z.
+  Future<List<Graph>> graphs();
+
+  /// Reads an export of Logseq into a new graph: all of it, or nothing.
+  Future<ImportedGraph> importLogseq({
+    required String path,
+    required String graph,
+  });
+
   /// Keeps the small picture of a file. Empty if none can be made.
   Future<void> keepThumbnail({required String id, required List<int> picture});
 
@@ -172,6 +225,9 @@ abstract class Vault implements RustOpaqueInterface {
 
   static Future<Vault> open({required String path, required String password}) =>
       RustLib.instance.api.crateApiVaultOpen(path: path, password: password);
+
+  /// The same database in another graph, which is now the one used last.
+  Future<Vault> openGraph({required PlatformInt64 id});
 
   /// How many pages there are that are not journals.
   Future<int> pageCount();
@@ -187,6 +243,17 @@ abstract class Vault implements RustOpaqueInterface {
 
   /// A linked block, read again. `None` if it is gone.
   Future<LinkedBlocks?> reloadLinked({required String block});
+
+  /// Gives this graph another name.
+  Future<void> renameGraph({required String name});
+
+  /// Renames a page and the pages under it, with every link to them. If
+  /// pages with the new names exist it only asks, unless `merge` is set.
+  Future<Renamed> renamePage({
+    required String old,
+    required String new_,
+    required bool merge,
+  });
 
   /// The stored file with the same contents as the one at `path`, if any.
   Future<StoredFile?> sameFile({required String path});
@@ -356,6 +423,43 @@ class Found {
           moreTexts == other.moreTexts;
 }
 
+class Graph {
+  final PlatformInt64 id;
+  final String name;
+
+  const Graph({required this.id, required this.name});
+
+  @override
+  int get hashCode => id.hashCode ^ name.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Graph &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name;
+}
+
+/// The graph an import made, and what came in.
+class ImportedGraph {
+  final PlatformInt64 graph;
+  final String notice;
+
+  const ImportedGraph({required this.graph, required this.notice});
+
+  @override
+  int get hashCode => graph.hashCode ^ notice.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ImportedGraph &&
+          runtimeType == other.runtimeType &&
+          graph == other.graph &&
+          notice == other.notice;
+}
+
 enum LinkKind { page, block, file, web }
 
 /// A link in a text. Places in a text are counted as Dart counts them.
@@ -398,21 +502,24 @@ class LinkSpan {
           label == other.label;
 }
 
-/// The first of the linked blocks of a page, and how many there are.
+/// What is shown below the blocks of a page: the pages under it, the first of
+/// the blocks that link to it, and how many of those there are.
 class Linked {
+  final List<PageUnder> under;
   final int total;
   final List<LinkedBlocks> first;
 
-  const Linked({required this.total, required this.first});
+  const Linked({required this.under, required this.total, required this.first});
 
   @override
-  int get hashCode => total.hashCode ^ first.hashCode;
+  int get hashCode => under.hashCode ^ total.hashCode ^ first.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is Linked &&
           runtimeType == other.runtimeType &&
+          under == other.under &&
           total == other.total &&
           first == other.first;
 }
@@ -450,6 +557,42 @@ class LinkedBlocks {
           roots == other.roots &&
           above == other.above &&
           blocks == other.blocks;
+}
+
+/// The settings of the window.
+class Options {
+  /// Task tracking: the tasks on the right, and the task key.
+  final bool tasks;
+
+  /// A click on a link shows the links of its block, to open one.
+  final bool clickAsks;
+
+  /// The colour of the app, as `#RRGGBB`. `None` is its own.
+  final String? accent;
+
+  /// Why the file is not used.
+  final String? warning;
+
+  const Options({
+    required this.tasks,
+    required this.clickAsks,
+    this.accent,
+    this.warning,
+  });
+
+  @override
+  int get hashCode =>
+      tasks.hashCode ^ clickAsks.hashCode ^ accent.hashCode ^ warning.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Options &&
+          runtimeType == other.runtimeType &&
+          tasks == other.tasks &&
+          clickAsks == other.clickAsks &&
+          accent == other.accent &&
+          warning == other.warning;
 }
 
 /// One block of a page. `depth` 0 is the top level.
@@ -491,6 +634,48 @@ class PageFound {
           runtimeType == other.runtimeType &&
           name == other.name &&
           date == other.date;
+}
+
+/// A page under the open one.
+class PageUnder {
+  /// 0 is right under it.
+  final int depth;
+  final String name;
+
+  const PageUnder({required this.depth, required this.name});
+
+  @override
+  int get hashCode => depth.hashCode ^ name.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PageUnder &&
+          runtimeType == other.runtimeType &&
+          depth == other.depth &&
+          name == other.name;
+}
+
+/// What a rename did.
+class Renamed {
+  /// Nothing yet: pages with the new names exist. Asks whether to merge.
+  final String? question;
+
+  /// How many pages it was, if more than one.
+  final String? notice;
+
+  const Renamed({this.question, this.notice});
+
+  @override
+  int get hashCode => question.hashCode ^ notice.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Renamed &&
+          runtimeType == other.runtimeType &&
+          question == other.question &&
+          notice == other.notice;
 }
 
 /// A stored file, without its contents.

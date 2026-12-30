@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../platform/keys.dart';
 import '../platform/screenshots.dart';
+import '../platform/window.dart';
 import '../src/rust/api.dart';
 import '../state/days.dart';
 import '../state/navigation.dart';
@@ -15,15 +16,29 @@ import '../widgets/contents.dart';
 import '../widgets/drops.dart';
 import '../widgets/journal.dart';
 import '../widgets/link_box.dart';
+import '../widgets/name_box.dart';
+import '../widgets/options_box.dart';
 import '../widgets/search.dart';
 import '../widgets/viewer.dart';
+import 'graph_menu.dart';
 import 'side_bar.dart';
 import 'title_strip.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.vault});
+  const HomeScreen({
+    super.key,
+    required this.vault,
+    required this.onGraph,
+    this.notice,
+  });
 
   final Vault vault;
+
+  /// Another graph was opened. The vault from before is closed.
+  final void Function(Vault vault, String? notice) onGraph;
+
+  /// Said when it is on screen.
+  final String? notice;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -36,6 +51,7 @@ class _HomeScreenState extends State<HomeScreen> {
     journal: () => journal.currentState,
     onLinks: (row) => askLink(context, nav.docs, row),
     onView: view,
+    onRename: renamePage,
     tell: tell,
   );
   late final AppLifecycleListener lifecycle;
@@ -51,6 +67,9 @@ class _HomeScreenState extends State<HomeScreen> {
     doc.ready.then((_) => doc.writeAtEnd());
     HardwareKeyboard.instance.addHandler(onKey);
     takeScreenshots();
+    if (widget.notice case final notice?) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => tell(notice));
+    }
   }
 
   void takeScreenshots() => listenForScreenshots(
@@ -81,10 +100,121 @@ class _HomeScreenState extends State<HomeScreen> {
     await showFile(context, widget.vault, id, name, top: TitleStrip.beside);
   }
 
-  /// Cmd+F searches, and Ctrl-O goes back, wherever the cursor is.
+  /// Asks for another name for a page, and before it merges pages.
+  Future<void> renamePage(String name) => askName(
+    context,
+    title: 'Rename page',
+    action: 'Rename',
+    name: name,
+    note: 'Every link to it, and the pages under it, change too.',
+    run: (to) async {
+      final question = await nav.rename(name, to, merge: false);
+      if (question == null) return true;
+      if (!mounted || !await askMerge(question)) return false;
+      await nav.rename(name, to, merge: true);
+      return true;
+    },
+  );
+
+  Future<bool> askMerge(String question) async {
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(question),
+        content: const Text(
+          "The blocks go to the end of that page. This can't be undone.",
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Merge'),
+          ),
+        ],
+      ),
+    );
+    return sure ?? false;
+  }
+
+  Future<void> newGraph() async {
+    int? made;
+    await askName(
+      context,
+      title: 'New graph',
+      action: 'Create',
+      run: (name) async {
+        made = await widget.vault.createGraph(name: name);
+        return true;
+      },
+    );
+    if (made case final made?) await openGraph(made);
+  }
+
+  Future<void> renameGraph(String name) => askName(
+    context,
+    title: 'Rename graph',
+    action: 'Rename',
+    name: name,
+    run: (to) async {
+      await widget.vault.renameGraph(name: to);
+      return true;
+    },
+  );
+
+  Future<void> importLogseq() async {
+    final path = await chooseExport();
+    if (path == null || !mounted) return;
+    ImportedGraph? made;
+    await askName(
+      context,
+      title: 'Import into a new graph',
+      action: 'Import',
+      name: graphNameFor(path: path),
+      note:
+          'Your other graphs are not touched. Images and other files come in '
+          'too, if the folder assets is beside the .edn file.',
+      run: (name) async {
+        made = await nav.docs.afterAdding(
+          () => widget.vault.importLogseq(path: path, graph: name),
+        );
+        return true;
+      },
+    );
+    if (made case final made?) await openGraph(made.graph, made.notice);
+  }
+
+  /// Saves, then opens another graph on today's journal.
+  Future<void> openGraph(int graph, [String? notice]) async {
+    // What is typed from here on would go to the graph that closes.
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (!await saveAll(() async {
+      tell("Couldn't save, so nothing opened");
+      return false;
+    })) {
+      return;
+    }
+    final Vault next;
+    try {
+      next = await widget.vault.openGraph(id: graph);
+    } catch (problem) {
+      stay();
+      return tell('$problem');
+    }
+    await letGo();
+    widget.onGraph(next, notice);
+  }
+
+  /// Cmd+F searches, Ctrl-O goes back and Cmd+comma shows the options,
+  /// wherever the cursor is.
   bool onKey(KeyEvent event) {
     // Not under a box or a file that is open.
-    if (event is! KeyDownEvent || ModalRoute.of(context)?.isCurrent == false) {
+    if (event is! KeyDownEvent ||
+        leaving ||
+        ModalRoute.of(context)?.isCurrent == false) {
       return false;
     }
     final keys = HardwareKeyboard.instance;
@@ -93,6 +223,8 @@ class _HomeScreenState extends State<HomeScreen> {
         search();
       case LogicalKeyboardKey.keyO when keys.isControlPressed:
         nav.back();
+      case LogicalKeyboardKey.comma when commandPressed:
+        showOptions(context, tell);
       default:
         return false;
     }
@@ -108,24 +240,39 @@ class _HomeScreenState extends State<HomeScreen> {
     await nav.goTo(place.page, block: place.block, at: place.at);
   }
 
-  bool quitting = false;
+  /// The app is quitting, or another graph is opening: no more is written.
+  bool leaving = false;
 
   Future<AppExitResponse> beforeQuit() async {
+    if (!await saveAll(quitUnsaved)) return AppExitResponse.cancel;
+    await letGo();
+    return AppExitResponse.exit;
+  }
+
+  /// Saves everything, to leave. If something could not be saved, `anyway`
+  /// decides. False to stay.
+  Future<bool> saveAll(Future<bool> Function() anyway) async {
     // Asked again while the first one still saves, or waits for an answer.
-    if (quitting) return AppExitResponse.cancel;
-    quitting = true;
+    if (leaving) return false;
+    setState(() => leaving = true);
     await stopScreenshots();
     // A file that is half stored would be lost.
     await nav.docs.adding;
-    if (!await nav.docs.close() && !await quitUnsaved()) {
-      quitting = false;
-      takeScreenshots();
-      return AppExitResponse.cancel;
-    }
+    if (await nav.docs.close() || await anyway()) return true;
+    stay();
+    return false;
+  }
+
+  void stay() {
+    if (mounted) setState(() => leaving = false);
+    takeScreenshots();
+  }
+
+  /// Ends what still uses the database, and closes it here.
+  Future<void> letGo() async {
     await nav.docs.pictures.stop();
     nav.lists.stop();
     widget.vault.dispose();
-    return AppExitResponse.exit;
   }
 
   /// Something could not be saved: asks whether to quit all the same.
@@ -164,25 +311,28 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    body: DropArea(
-      docs: nav.docs,
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              children: [
-                ListenableBuilder(
-                  listenable: nav,
-                  builder: (context, _) => strip(),
-                ),
-                Expanded(
-                  child: Contents(nav: nav, journal: journal),
-                ),
-              ],
+    body: AbsorbPointer(
+      absorbing: leaving,
+      child: DropArea(
+        docs: nav.docs,
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                children: [
+                  ListenableBuilder(
+                    listenable: nav,
+                    builder: (context, _) => strip(),
+                  ),
+                  Expanded(
+                    child: Contents(nav: nav, journal: journal),
+                  ),
+                ],
+              ),
             ),
-          ),
-          SideBar(nav: nav, onSearch: search),
-        ],
+            SideBar(nav: nav, onSearch: search),
+          ],
+        ),
       ),
     ),
   );
@@ -211,6 +361,16 @@ class _HomeScreenState extends State<HomeScreen> {
                 'Back to journal',
                 () => nav.goTo(journal.currentState!.name),
               ),
+            const Spacer(),
+            GraphMenu(
+              vault: widget.vault,
+              onOpen: openGraph,
+              onNew: newGraph,
+              onRename: renameGraph,
+              onImport: importLogseq,
+              onOptions: () => showOptions(context, tell),
+            ),
+            const SizedBox(width: 8),
           ],
         ),
         // Over an older day: the way back up to today.

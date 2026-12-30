@@ -6,6 +6,8 @@ import 'desktop/title_strip.dart';
 import 'platform/library.dart';
 import 'src/rust/api.dart';
 import 'src/rust/frb_generated.dart';
+import 'state/options.dart';
+import 'widgets/options_box.dart';
 import 'widgets/unlock.dart';
 
 /// The same database as the terminal app's. Only one of them can have it open.
@@ -27,14 +29,23 @@ class TrialApp extends StatefulWidget {
 class _TrialAppState extends State<TrialApp> {
   Vault? vault;
 
+  /// What to say when the graph is on screen.
+  String? notice;
+
+  void open(Vault opened, String? notice) => setState(() {
+    vault = opened;
+    this.notice = notice;
+  });
+
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: options,
+    builder: (context, options, _) => MaterialApp(
       title: 'log-vault',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.teal,
+          seedColor: colorOf(options.accent ?? accents.values.first),
           brightness: Brightness.dark,
         ),
       ),
@@ -51,10 +62,16 @@ class _TrialAppState extends State<TrialApp> {
         null => UnlockScreen(
           path: databasePath,
           top: const TitleStrip(),
-          onOpen: (opened) => setState(() => vault = opened),
+          onOpen: (opened) => open(opened, options.warning),
         ),
-        final vault => HomeScreen(vault: vault),
+        final vault => HomeScreen(
+          // Another graph is another screen: nothing of the old one stays.
+          key: ObjectKey(vault),
+          vault: vault,
+          notice: notice,
+          onGraph: open,
+        ),
       },
-    );
-  }
+    ),
+  );
 }
