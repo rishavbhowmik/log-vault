@@ -23,6 +23,14 @@ class MainFlutterWindow: NSWindow {
     // and puts the three buttons lower.
     self.toolbar = NSToolbar(identifier: "main")
     self.toolbarStyle = .unified
+    // In full screen macOS would show the empty toolbar as a bar over the app.
+    let center = NotificationCenter.default
+    center.addObserver(
+      self, selector: #selector(enterFullScreen),
+      name: NSWindow.willEnterFullScreenNotification, object: self)
+    center.addObserver(
+      self, selector: #selector(exitFullScreen),
+      name: NSWindow.willExitFullScreenNotification, object: self)
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)
 
@@ -50,6 +58,14 @@ class MainFlutterWindow: NSWindow {
     registerForDraggedTypes([.fileURL])
 
     super.awakeFromNib()
+  }
+
+  @objc private func enterFullScreen() {
+    toolbar = nil
+  }
+
+  @objc private func exitFullScreen() {
+    toolbar = NSToolbar(identifier: "main")
   }
 
   override func sendEvent(_ event: NSEvent) {
