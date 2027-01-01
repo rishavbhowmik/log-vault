@@ -8,13 +8,14 @@ import 'src/rust/api.dart';
 import 'src/rust/frb_generated.dart';
 import 'state/options.dart';
 import 'widgets/options_box.dart';
+import 'widgets/smooth_wheel.dart';
 import 'widgets/unlock.dart';
 
 /// The same database as the terminal app's. Only one of them can have it open.
 final databasePath = defaultDatabase();
 
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+  AppBinding();
   await RustLib.init(externalLibrary: openLibrary());
   runApp(const TrialApp());
 }

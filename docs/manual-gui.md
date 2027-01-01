@@ -30,6 +30,8 @@ At the top right of a page is its state: `Typing…`, `Saved`, or what went wron
 ### Journal
 One day fills the window. Scroll past the end of a day to go to the day before; scroll up past its start to come back. One swipe goes one day at most. One that scrolls within the day stops at its end, where the day gives a little and springs back: the next one goes on. A mouse wheel stops at the end for a moment, and goes on if you keep turning.
 
+A mouse wheel glides everywhere in the app, instead of jumping by a step at each notch. It does not if *Reduce motion* is on in the system settings.
+
 There is empty space below the text of a day or a page, so you can scroll the last line up to the middle of the window and go on writing there.
 
 - *↑ Today's journal*, at the top of an older day, goes to today's journal. At midnight, or when the Mac wakes up later, today becomes the new day within a minute. What is on your screen stays as it is, also while you write.
