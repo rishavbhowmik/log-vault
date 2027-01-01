@@ -28,7 +28,7 @@ Left: the journal, or the open page. Right: search, tasks and what you used last
 At the top right of a page is its state: `Typing…`, `Saved`, or what went wrong.
 
 ### Journal
-One day fills the window. Scroll past the end of a day to go to the day before; scroll up past its start to come back. One swipe, or one turn of the wheel, goes one day at most. One that scrolls within the day stops at its end: the next one goes on.
+One day fills the window. Scroll past the end of a day to go to the day before; scroll up past its start to come back. One swipe goes one day at most. One that scrolls within the day stops at its end, where the day gives a little and springs back: the next one goes on. A mouse wheel stops at the end for a moment, and goes on if you keep turning.
 
 There is empty space below the text of a day or a page, so you can scroll the last line up to the middle of the window and go on writing there.
 

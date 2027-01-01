@@ -4,7 +4,6 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 
 import '../state/days.dart';
@@ -12,6 +11,8 @@ import '../state/docs.dart';
 import '../state/navigation.dart' show JournalView;
 import '../state/page_doc.dart';
 import 'page_pane.dart';
+import 'spring.dart';
+import 'wheel.dart';
 
 class Journal extends StatefulWidget {
   const Journal({
@@ -32,7 +33,7 @@ class Journal extends StatefulWidget {
 }
 
 class JournalState extends State<Journal>
-    with SingleTickerProviderStateMixin
+    with TickerProviderStateMixin
     implements JournalView {
   /// How far a day must be pulled, as a part of the window, to let it go.
   static const pull = 0.18;
@@ -40,17 +41,8 @@ class JournalState extends State<Journal>
   /// Pixels a second that let it go however short the pull.
   static const flick = 350.0;
 
-  /// How much turning of a mouse wheel goes to the next day.
-  static const wheelTurn = 60.0;
-  static const wheelRest = Duration(milliseconds: 200);
-
+  /// Of the slide from day to day.
   static const stiffness = 800.0;
-
-  /// Comes to rest as fast as it can without swinging past the day.
-  static final spring = SpringDescription.withDampingRatio(
-    mass: 1,
-    stiffness: stiffness,
-  );
 
   /// Room for the days to come while the app is open. Days are counted here
   /// from the one that is `room` days after `first`, back in time: so a new day
@@ -66,6 +58,13 @@ class JournalState extends State<Journal>
   late final AnimationController motion = AnimationController.unbounded(
     vsync: this,
   )..addListener(() => moveTo(motion.value));
+
+  /// At the ends of a day, where it goes no further, it gives a little.
+  late final stretch = Stretch(
+    this,
+    limit: () => MediaQuery.disableAnimationsOf(context) ? 0 : view / 8,
+  );
+  final wheel = Wheel();
 
   /// The scrolling within each day that is built.
   final inner = <int, ScrollController>{};
@@ -91,12 +90,10 @@ class JournalState extends State<Journal>
   /// How far the gesture has scrolled within the day.
   double scrolled = 0;
 
-  double wheel = 0;
-  DateTime wheelBusy = DateTime(0);
-
   @override
   void dispose() {
     motion.dispose();
+    stretch.dispose();
     pages.dispose();
     super.dispose();
   }
@@ -142,13 +139,11 @@ class JournalState extends State<Journal>
     final most = math.sqrt(stiffness) * (to - from).abs();
     motion
         .animateWith(
-          SpringSimulation(
-            spring,
-            from,
+          springTo(
             to,
-            speed.clamp(-most, most),
-            tolerance: const Tolerance(distance: 0.5, velocity: 10),
-            snapToEnd: true,
+            from: from,
+            speed: speed.clamp(-most, most),
+            stiffness: stiffness,
           ),
         )
         // Not when a new gesture stops it.
@@ -158,7 +153,7 @@ class JournalState extends State<Journal>
   void arrive(int day) {
     if (!mounted) return;
     moveTo(day * view);
-    wheelBusy = DateTime.now();
+    wheel.arrived();
     if (day == settled) return _arrived();
     FocusManager.instance.primaryFocus?.unfocus();
     // Only now, with nothing moving, the next neighbour gets its text.
@@ -194,6 +189,14 @@ class JournalState extends State<Journal>
         : math.max(0, position.pixels - position.minScrollExtent);
   }
 
+  bool isDay(int day) => day >= top && day < room + journalDays;
+
+  /// A day that was still rolling ran into its end.
+  bool ranOut(OverscrollNotification end) {
+    if (end.depth == 0 && end.velocity != 0) stretch.release(end.velocity);
+    return false;
+  }
+
   // ---- Trackpad and touch: the day follows the fingers ----
 
   void start(DragStartDetails details) {
@@ -202,6 +205,7 @@ class JournalState extends State<Journal>
     base = pages.page!.round();
     began = details;
     scrolled = 0;
+    stretch.begin();
   }
 
   void update(DragUpdateDetails details) {
@@ -214,6 +218,7 @@ class JournalState extends State<Journal>
       moveTo(base * view);
       move = next;
     }
+    if (stretch.held) move = stretch.pull(move);
     final can = left(base, move);
     final own = move.clamp(-can, can);
     if (own != 0) {
@@ -228,10 +233,14 @@ class JournalState extends State<Journal>
         ),
       );
     }
+    final rest = move - own;
+    if (rest == 0) return;
+    innerDrag?.cancel();
     // A swipe that scrolled the day to its end does not go on to the next one.
-    if (move - own != 0 && scrolled <= kTouchSlop) {
-      innerDrag?.cancel();
-      moveTo(base * view + within(move - own));
+    if (scrolled > kTouchSlop || !isDay(base + rest.sign.toInt())) {
+      stretch.start(rest);
+    } else {
+      moveTo(base * view + within(rest));
     }
   }
 
@@ -241,6 +250,7 @@ class JournalState extends State<Journal>
   void end(DragEndDetails details) {
     final speed = -(details.primaryVelocity ?? 0);
     final off = pages.position.pixels - base * view;
+    if (stretch.held) stretch.release(speed);
     if (off == 0) {
       innerDrag?.end(details);
       if (base != settled) arrive(base);
@@ -253,6 +263,7 @@ class JournalState extends State<Journal>
 
   void cancel() {
     innerDrag?.cancel();
+    if (stretch.held) stretch.release(0);
     if (pages.position.pixels != settled * view) slide(base, 0);
   }
 
@@ -262,26 +273,13 @@ class JournalState extends State<Journal>
     if (event is! PointerScrollEvent) return;
     GestureBinding.instance.pointerSignalResolver.register(event, (event) {
       final move = (event as PointerScrollEvent).scrollDelta.dy;
-      final now = DateTime.now();
       if (motion.isAnimating || move == 0) return;
       if (left(settled, move) > 0) {
         inner[settled]!.position.pointerScroll(move);
-        wheel = 0;
-        wheelBusy = now;
-        return;
+        return wheel.scrolled();
       }
-      // The same turn of the wheel that reached the end does not go on.
-      if (now.difference(wheelBusy) < wheelRest) {
-        wheelBusy = now;
-        return;
-      }
-      wheel = wheel * move < 0 ? move : wheel + move;
-      final day = settled + wheel.sign.toInt();
-      if (wheel.abs() < wheelTurn || day < top || day >= room + journalDays) {
-        return;
-      }
-      wheel = 0;
-      slide(day, 0);
+      final way = wheel.turn(move);
+      if (way != 0 && isDay(settled + way)) slide(settled + way, 0);
     });
   }
 
@@ -310,19 +308,22 @@ class JournalState extends State<Journal>
                   ..onCancel = cancel,
               ),
         },
-        child: PageView.builder(
-          controller: pages,
-          scrollDirection: Axis.vertical,
-          physics: const NeverScrollableScrollPhysics(),
-          // Builds the day before and after, too.
-          allowImplicitScrolling: true,
-          itemCount: room + journalDays,
-          itemBuilder: (context, day) => KeepView(
-            child: Day(
-              key: ValueKey(day),
-              journal: this,
-              day: day,
-              near: day >= top && (day - settled).abs() <= 1,
+        child: Stretched(
+          stretch: stretch,
+          child: PageView.builder(
+            controller: pages,
+            scrollDirection: Axis.vertical,
+            physics: const NeverScrollableScrollPhysics(),
+            // Builds the day before and after, too.
+            allowImplicitScrolling: true,
+            itemCount: room + journalDays,
+            itemBuilder: (context, day) => KeepView(
+              child: Day(
+                key: ValueKey(day),
+                journal: this,
+                day: day,
+                near: day >= top && (day - settled).abs() <= 1,
+              ),
             ),
           ),
         ),
@@ -407,10 +408,13 @@ class _DayState extends State<Day> {
   }
 
   @override
-  Widget build(BuildContext context) => PagePane(
-    title: MaterialLocalizations.of(context).formatFullDate(date),
-    doc: doc,
-    scroll: scroll,
-    physics: const HeldScrollPhysics(),
+  Widget build(BuildContext context) => NotificationListener(
+    onNotification: widget.journal.ranOut,
+    child: PagePane(
+      title: MaterialLocalizations.of(context).formatFullDate(date),
+      doc: doc,
+      scroll: scroll,
+      physics: const HeldScrollPhysics(),
+    ),
   );
 }
