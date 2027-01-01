@@ -88,6 +88,9 @@ class JournalState extends State<Journal>
   Drag? innerDrag;
   DragStartDetails? began;
 
+  /// How far the gesture has scrolled within the day.
+  double scrolled = 0;
+
   double wheel = 0;
   DateTime wheelBusy = DateTime(0);
 
@@ -169,13 +172,16 @@ class JournalState extends State<Journal>
   }
 
   /// Puts a day off screen where you will come into it: a later day at its
-  /// end, an earlier one at its start.
+  /// end, without the space below it, an earlier one at its start.
   void rest(int day) {
     final scroll = inner[day];
     if (!mounted || scroll == null || !scroll.hasClients) return;
     if (day == settled) return;
     final position = scroll.position;
-    position.jumpTo(day < settled ? position.maxScrollExtent : 0);
+    final end =
+        position.maxScrollExtent -
+        PagePane.spaceBelow(position.viewportDimension);
+    position.jumpTo(day < settled ? math.max(0, end) : 0);
   }
 
   /// How far the day can still scroll in the direction of `move`.
@@ -195,6 +201,7 @@ class JournalState extends State<Journal>
     _then = null;
     base = pages.page!.round();
     began = details;
+    scrolled = 0;
   }
 
   void update(DragUpdateDetails details) {
@@ -210,6 +217,7 @@ class JournalState extends State<Journal>
     final can = left(base, move);
     final own = move.clamp(-can, can);
     if (own != 0) {
+      scrolled += own.abs();
       innerDrag ??= inner[base]!.position.drag(began!, () => innerDrag = null);
       innerDrag?.update(
         DragUpdateDetails(
@@ -220,7 +228,8 @@ class JournalState extends State<Journal>
         ),
       );
     }
-    if (move - own != 0) {
+    // A swipe that scrolled the day to its end does not go on to the next one.
+    if (move - own != 0 && scrolled <= kTouchSlop) {
       innerDrag?.cancel();
       moveTo(base * view + within(move - own));
     }

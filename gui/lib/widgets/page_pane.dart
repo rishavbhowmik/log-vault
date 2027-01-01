@@ -35,6 +35,10 @@ class PagePane extends StatelessWidget {
     this.physics,
   });
 
+  /// Under the text, when the window is `view` high: so the last line can be
+  /// scrolled up to the middle, and you needn't write at the edge.
+  static double spaceBelow(double view) => view / 2;
+
   final String title;
 
   /// Null while the page is not needed yet: only its title is drawn.
@@ -62,7 +66,12 @@ class PagePane extends StatelessWidget {
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 820),
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(32, 16, 32, 64),
+                    padding: EdgeInsets.fromLTRB(
+                      32,
+                      16,
+                      32,
+                      spaceBelow(room.maxHeight),
+                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
