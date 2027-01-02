@@ -1,6 +1,8 @@
 //! References (links) inside block content: `[[page]]`, `#tag` and
-//! `#[[Multi word]]`, and block references: `((block id))`. Also the
-//! page-name and journal-name rules.
+//! `#[[Multi word]]`, block references: `((block id))`, and file references:
+//! `((file:file id))`. Each of the last two, and a page, can be linked to with
+//! a text of its own: `[text]((id))`, `[text]((page))`. Also the page-name and
+//! journal-name rules.
 
 use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,22 +12,37 @@ use uuid::Uuid;
 
 use crate::task::plain_state;
 
-/// One link: `[[name]]`, `#name`, `#[[name]]`, or a task state as a plain
-/// word at the start of a block.
+/// One link: `[[name]]`, `#name`, `#[[name]]`, `[text]((name))`, or a task
+/// state as a plain word at the start of a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefSpan {
-    /// Byte range of the whole link, with its `[[ ]]` or `#`.
+    /// Byte range of the whole link, with its brackets or `#`.
     pub range: Range<usize>,
+    /// Where the text of `[text]((name))` is.
+    pub label: Option<Range<usize>>,
     /// The trimmed page name.
     pub name: String,
 }
 
-/// One block reference: `((block id))`.
+/// One block reference: `((block id))` or `[text]((block id))`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockRef {
-    /// Byte range of the whole reference, with its `(( ))`.
+    /// Byte range of the whole reference, with its brackets.
     pub range: Range<usize>,
+    /// Where its own text is, if it has one.
+    pub label: Option<Range<usize>>,
     /// The block it points at. That block may not exist.
+    pub id: Uuid,
+}
+
+/// One file reference: `((file:file id))` or `[text]((file:file id))`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRef {
+    /// Byte range of the whole reference, with its brackets.
+    pub range: Range<usize>,
+    /// Where its own text is, if it has one.
+    pub label: Option<Range<usize>>,
+    /// The file it points at. That file may not exist.
     pub id: Uuid,
 }
 
@@ -34,6 +51,7 @@ pub struct BlockRef {
 struct Found {
     links: Vec<RefSpan>,
     blocks: Vec<BlockRef>,
+    files: Vec<FileRef>,
     web: Vec<Range<usize>>,
 }
 
@@ -48,6 +66,10 @@ pub enum LinkForm {
     Tag,
     /// `((block id))`. While it is typed, words of the block stand in it.
     Block,
+    /// `((file:file id))`. While it is typed, words of the file's name do.
+    File,
+    /// The `((…))` of `[text]((…))`: a page or a block.
+    Labelled,
 }
 
 impl LinkForm {
@@ -57,7 +79,7 @@ impl LinkForm {
         match self {
             Self::Brackets | Self::TagBrackets => "]]",
             Self::Tag => "",
-            Self::Block => "))",
+            Self::Block | Self::File | Self::Labelled => "))",
         }
     }
 }
@@ -65,10 +87,11 @@ impl LinkForm {
 /// A link that is being typed, up to the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedLink {
-    /// Where the link starts in the text: its `[[`, `#` or `((`.
+    /// Where the link starts in the text: its `[[`, `#` or `((`. The `[text]`
+    /// before a `((` is not part of what is being typed.
     pub start: usize,
     pub form: LinkForm,
-    /// The name so far, or the words to find a block by.
+    /// The name so far, or the words to find a block or a file by.
     pub name: String,
 }
 
@@ -89,6 +112,13 @@ pub fn block_refs(content: &str) -> Vec<BlockRef> {
     scan(content).blocks
 }
 
+/// Finds every file reference in `content`, by the same rules as block
+/// references: `((file:id))`, with nothing else inside.
+#[must_use]
+pub fn file_refs(content: &str) -> Vec<FileRef> {
+    scan(content).files
+}
+
 /// Finds every web address in `content`, the text of one block: where each
 /// one is. Not in code, and not in a page link.
 #[must_use]
@@ -102,7 +132,48 @@ pub fn block_ref_text(id: Uuid) -> String {
     format!("(({id}))")
 }
 
-/// The links written with `[[ ]]` or `#`, and the block references.
+/// The reference to a file, as it is written in a text.
+#[must_use]
+pub fn file_ref_text(id: Uuid) -> String {
+    format!("{FILE_REF_OPEN}{id}))")
+}
+
+/// The part of `[text]((name))` that points at the page `name`. `None` for a
+/// name that would not read back: one with `((` or `))` in it, one that starts
+/// with `(` or `file:`, and an id.
+#[must_use]
+pub fn page_target_text(name: &str) -> Option<String> {
+    let target = format!("(({name}))");
+    let (len, inside) = read_target(&target)?;
+    (len == target.len() && inside == Target::Page(name.to_string())).then_some(target)
+}
+
+/// The link `link`, which is one whole link, with another text of its own:
+/// `[label]((…))`. Without a label it is `((id))`, `((file:id))` or
+/// `[[name]]`. `None` if there is no such form.
+#[must_use]
+pub fn with_label(link: &str, label: &str) -> Option<String> {
+    let label = label.trim();
+    let found = scan(link);
+    let whole = 0..link.len();
+    let target = if let Some(block) = found.blocks.iter().find(|b| b.range == whole) {
+        block_ref_text(block.id)
+    } else if let Some(file) = found.files.iter().find(|f| f.range == whole) {
+        file_ref_text(file.id)
+    } else {
+        let page = found.links.iter().find(|l| l.range == whole)?;
+        if label.is_empty() {
+            return Some(format!("[[{}]]", page.name));
+        }
+        page_target_text(&page.name)?
+    };
+    if label.is_empty() {
+        return Some(target);
+    }
+    is_label(label).then(|| format!("[{label}]{target}"))
+}
+
+/// Every link but a task state, and every web address.
 fn scan(content: &str) -> Found {
     let mut found = Found::default();
     for (start, line) in text_lines(content) {
@@ -168,6 +239,7 @@ fn scan_line(line: &str, end: usize, offset: usize, found: &mut Found) -> Option
             if let Some((len, name)) = bracket_name(&head[i..]) {
                 found.links.push(RefSpan {
                     range: offset + i..offset + i + len,
+                    label: None,
                     name,
                 });
                 i += len;
@@ -179,12 +251,10 @@ fn scan_line(line: &str, end: usize, offset: usize, found: &mut Found) -> Option
                 let tag = i > 0 && bytes[i - 1] == b'#' && starts_tag(i - 1);
                 open = Some((i, tag));
             }
-        } else if let Some(id) = block_ref_id(&bytes[i..]) {
-            found.blocks.push(BlockRef {
-                range: offset + i..offset + i + BLOCK_REF_LEN,
-                id,
-            });
-            i += BLOCK_REF_LEN;
+        } else if matches!(bytes[i], b'[' | b'(')
+            && let Some(len) = read_reference(&head[i..], offset + i, found)
+        {
+            i += len;
             continue;
         } else if bytes[i..].starts_with(b"((") {
             // The innermost one, as for `[[`. In a page link it is part of
@@ -206,6 +276,7 @@ fn scan_line(line: &str, end: usize, offset: usize, found: &mut Found) -> Option
                 }
                 found.links.push(RefSpan {
                     range: offset + i..offset + stop,
+                    label: None,
                     name,
                 });
                 let after = &head[stop..];
@@ -232,10 +303,11 @@ fn scan_line(line: &str, end: usize, offset: usize, found: &mut Found) -> Option
         });
     }
     if let Some(at) = open_block {
+        let (form, words) = typed_reference(head, at);
         return Some(TypedLink {
             start: offset + at,
-            form: LinkForm::Block,
-            name: head[at + 2..].to_string(),
+            form,
+            name: words.to_string(),
         });
     }
     typed_tag.map(|(at, name)| TypedLink {
@@ -245,16 +317,95 @@ fn scan_line(line: &str, end: usize, offset: usize, found: &mut Found) -> Option
     })
 }
 
-/// `((`, the 36 characters of an id, `))`.
-const BLOCK_REF_LEN: usize = 40;
+/// What is being typed at the `((` at `at`, and the words to find it by.
+fn typed_reference(head: &str, at: usize) -> (LinkForm, &str) {
+    let typed = &head[at..];
+    if let Some(words) = typed.strip_prefix(FILE_REF_OPEN) {
+        return (LinkForm::File, words);
+    }
+    let before = head[..at].strip_suffix(']');
+    let label = before.and_then(|before| before.rsplit_once('['));
+    let form = if label.is_some_and(|(_, label)| is_label(label)) {
+        LinkForm::Labelled
+    } else {
+        LinkForm::Block
+    };
+    (form, &typed[2..])
+}
 
-/// The id in the block reference at the start of `text`, if there is one.
-fn block_ref_id(text: &[u8]) -> Option<Uuid> {
-    let id = text
-        .get(..BLOCK_REF_LEN)?
-        .strip_prefix(b"((")?
-        .strip_suffix(b"))")?;
-    Uuid::try_parse_ascii(id).ok()
+/// How many characters an id has.
+const ID_LEN: usize = 36;
+
+/// What a file reference starts with.
+const FILE_REF_OPEN: &str = "((file:";
+
+/// What a `((…))` points at.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Block(Uuid),
+    File(Uuid),
+    /// Only after a `[text]`.
+    Page(String),
+}
+
+/// Reads a `((…))` or a `[text]((…))` at the start of `text`, adds it to
+/// `found`, and gives its length. `at` is where it is in the whole text.
+/// Without a text of its own, a name in `(( ))` is plain text.
+fn read_reference(text: &str, at: usize, found: &mut Found) -> Option<usize> {
+    let (label, before) = if text.starts_with('[') {
+        let end = text.find(']')?;
+        if !is_label(&text[1..end]) {
+            return None;
+        }
+        (Some(at + 1..at + end), end + 1)
+    } else {
+        (None, 0)
+    };
+    let (len, target) = read_target(&text[before..])?;
+    let range = at..at + before + len;
+    match target {
+        Target::Block(id) => found.blocks.push(BlockRef { range, label, id }),
+        Target::File(id) => found.files.push(FileRef { range, label, id }),
+        Target::Page(_) if label.is_none() => return None,
+        Target::Page(name) => found.links.push(RefSpan { range, label, name }),
+    }
+    Some(before + len)
+}
+
+/// Reads the `((…))` at the start of `text`: its length, and what is in it.
+/// An id comes first, then `file:` and an id, then the name of a page. As
+/// in a web address, a `)` that was opened in the name belongs to it.
+fn read_target(text: &str) -> Option<(usize, Target)> {
+    let id = |open: &str| {
+        let rest = text.strip_prefix(open)?;
+        let id = rest.as_bytes().get(..ID_LEN)?;
+        let id = Uuid::try_parse_ascii(id).ok()?;
+        let len = open.len() + ID_LEN + 2;
+        rest[ID_LEN..].starts_with("))").then_some((len, id))
+    };
+    if let Some((len, id)) = id("((") {
+        return Some((len, Target::Block(id)));
+    }
+    if text.starts_with(FILE_REF_OPEN) {
+        return id(FILE_REF_OPEN).map(|(len, id)| (len, Target::File(id)));
+    }
+    let inside = text.strip_prefix("((")?;
+    let mut end = inside.find("))")?;
+    while inside[..end].matches('(').count() > inside[..end].matches(')').count()
+        && inside[end + 2..].starts_with(')')
+    {
+        end += 1;
+    }
+    let name = inside[..end].trim();
+    // `(((id)))` is how Logseq writes a block, not a page. And of two `((` the
+    // inner one is the link, as for `[[`.
+    let fits = !name.starts_with('(') && !name.contains("((") && is_valid_name(name);
+    fits.then(|| (end + 4, Target::Page(name.to_string())))
+}
+
+/// Whether `text` can be the text of a `[text]((…))`.
+fn is_label(text: &str) -> bool {
+    !text.trim().is_empty() && !text.contains(['[', ']', '\n'])
 }
 
 /// The length of the web address that starts at position `i`, if one does:
@@ -382,8 +533,15 @@ pub fn map_refs(content: &str, mut rename: impl FnMut(&str) -> Option<String>) -
 /// `#[[name]]` or `#name`. A plain tag is kept plain only if `#name` reads
 /// back as the same name; otherwise (spaces, or punctuation at its end) it
 /// becomes `#[[name]]`. A `#[[ ]]` tag stays as it is: text may follow it
-/// directly, which a plain tag would swallow.
+/// directly, which a plain tag would swallow. `[text]((name))` keeps its
+/// text, unless the name can't be written in that form: then it is `[[name]]`.
 pub(crate) fn write_link(original: &str, name: &str) -> String {
+    if original.starts_with('[') && !original.starts_with("[[") {
+        // A link that works matters more than its text.
+        let label = original.find(']').map_or("", |end| &original[1..end]);
+        let link = format!("[[{name}]]");
+        return with_label(&link, label).unwrap_or(link);
+    }
     let plain =
         !original.starts_with("#[[") && tag_name(name) == Some((name.len(), name.to_string()));
     if original.starts_with("[[") {
@@ -540,6 +698,98 @@ mod tests {
     }
 
     #[test]
+    fn finds_file_references() {
+        const ID: &str = "6b15846e-7042-4fae-a3b3-ab01d6725f89";
+        let id = Uuid::try_parse(ID).unwrap();
+        let written = file_ref_text(id);
+        assert_eq!(written, format!("((file:{ID}))"));
+        let text = format!("é {written}{written}\n(({ID}))");
+        let found = file_refs(&text);
+        assert_eq!(found.len(), 2);
+        for file in found {
+            assert_eq!((&text[file.range], file.id), (&*written, id));
+        }
+        // The two kinds are never taken for each other.
+        assert_eq!(block_refs(&text).len(), 1);
+        // Not in code, not in a page link, and with nothing else inside.
+        for text in [
+            format!("`{written}`"),
+            format!("```\n{written}\n```"),
+            format!("[[{written}]]"),
+            format!("((file: {ID}))"),
+            format!("((File:{ID}))"),
+            format!("((file:{ID} ))"),
+            format!("((file:{ID})"),
+        ] {
+            assert_eq!(file_refs(&text), [], "{text}");
+        }
+        assert_eq!(typed_link(&written, written.len()), None);
+    }
+
+    #[test]
+    fn a_link_can_have_its_own_text() {
+        const ID: &str = "6b15846e-7042-4fae-a3b3-ab01d6725f89";
+        let id = Uuid::try_parse(ID).unwrap();
+        let text = format!("é [my é]((Alicia Keys)) [b](({ID}))[f]((file:{ID}))[[P]](({ID}))");
+        let page = &ref_spans(&text)[0];
+        let label = |label: &Option<Range<usize>>| label.clone().map(|l| text[l].to_string());
+        assert_eq!(&text[page.range.clone()], "[my é]((Alicia Keys))");
+        assert_eq!(
+            (&*page.name, label(&page.label)),
+            ("Alicia Keys", Some("my é".into()))
+        );
+        let blocks = block_refs(&text);
+        assert_eq!(&text[blocks[0].range.clone()], format!("[b](({ID}))"));
+        assert_eq!(
+            (blocks[0].id, label(&blocks[0].label)),
+            (id, Some("b".into()))
+        );
+        // A page link before a reference is not its text.
+        assert_eq!((label(&blocks[1].label), names(&text).len()), (None, 2));
+        assert_eq!(label(&file_refs(&text)[0].label), Some("f".into()));
+
+        // Brackets in a name, and around the link.
+        assert_eq!(names("[x]((Yoga (plan)))"), ["Yoga (plan)"]);
+        assert_eq!(names("([x]((Yoga)))"), ["Yoga"]);
+        assert_eq!(names("[x](( a )) [ ]((b)) []((c)) [x] ((d)) ((e))"), ["a"]);
+        for plain in [
+            "`[x]((a))`".to_string(),
+            "[x](a)".into(),
+            "[x](())".into(),
+            "[x](( (a)))".into(),
+            "[x]((a ((b))".into(),
+            "[x]((file:a))".into(),
+            "[x\ny]((a))".into(),
+            format!("[x]((({ID})))"),
+        ] {
+            assert_eq!(names(&plain), [""; 0], "{plain}");
+        }
+
+        // A rename keeps the text, or the link if the name does not fit.
+        let renamed = |new: &str| rewrite_refs("see [x]((a/b))", "a", new).unwrap();
+        assert_eq!(renamed("c (d)"), "see [x]((c (d)/b))");
+        assert_eq!(renamed("c))"), "see [[c))/b]]");
+        assert_eq!(renamed("(c"), "see [[(c/b]]");
+
+        // Another text, and none.
+        let block = block_ref_text(id);
+        assert_eq!(with_label(&block, " x "), Some(format!("[x]{block}")));
+        assert_eq!(with_label(&format!("[x]{block}"), ""), Some(block.clone()));
+        assert_eq!(with_label("[[a]]", "x").as_deref(), Some("[x]((a))"));
+        assert_eq!(with_label("[x]((a))", "").as_deref(), Some("[[a]]"));
+        for (link, label) in [("[[a]]", "x]"), ("[[a))]]", "x"), ("a", "x")] {
+            assert_eq!(with_label(link, label), None);
+        }
+
+        // Typed after a text, a page or a block is meant.
+        let form = |text: &str| typed_link(text, text.len()).map(|t| (t.start, t.form, t.name));
+        assert_eq!(form("[x]((al"), Some((3, LinkForm::Labelled, "al".into())));
+        assert_eq!(form("[x]((file:al"), Some((3, LinkForm::File, "al".into())));
+        assert_eq!(form("[[x]]((al"), Some((5, LinkForm::Block, "al".into())));
+        assert_eq!(form("[x]((al))"), None);
+    }
+
+    #[test]
     fn finds_block_references() {
         const ID: &str = "6b15846e-7042-4fae-a3b3-ab01d6725f89";
         let id = Uuid::try_parse(ID).unwrap();
@@ -554,6 +804,7 @@ mod tests {
         assert_eq!(written, format!("(({ID}))"));
         let upper = format!("(({}))", ID.to_uppercase());
         // Anywhere in the text, on any line, and right beside each other.
+        // The last one is how Logseq gives a reference a text: not our form.
         assert_eq!(
             found(&format!("é{written}{upper}x\n[label]({written})")),
             [written.clone(), upper, written.clone()]
@@ -668,6 +919,12 @@ mod tests {
         assert_eq!(typed("é ((buy #milk"), block(3, "buy #milk"));
         assert_eq!(typed("((a)) (((b (c) d"), block(7, "b (c) d"));
         assert_eq!(typed("((a [[B]] c"), block(0, "a [[B]] c"));
+        // With `file:` right after it, a file.
+        let file = |start, words: &str| Some((start, LinkForm::File, words.to_string()));
+        assert_eq!(typed("é ((file:"), file(3, ""));
+        assert_eq!(typed("((file: plan.p"), file(0, " plan.p"));
+        assert_eq!(typed("((file"), block(0, "file"));
+        assert_eq!(typed("(( file:a"), block(0, " file:a"));
         assert_eq!(typed("((a [[B"), Some((4, LinkForm::Brackets, "B".into())));
         assert_eq!(
             typed("[[f((x"),
@@ -860,12 +1117,21 @@ mod tests {
         fn the_typed_link_is_the_link_once_closed(text in "[ab\\[\\] #.`\n]{0,10}") {
             let Some(typed) = typed_link(&text, text.len()) else { return Ok(()); };
             let name = typed.name.trim();
-            if typed.form == LinkForm::Block || !is_valid_name(name) {
+            if typed.form.close() == "))" || !is_valid_name(name) {
                 return Ok(());
             }
             let closed = format!("{text}{}", typed.form.close());
             let found = ref_spans(&closed).into_iter().find(|s| s.range.start == typed.start);
             prop_assert_eq!(found.map(|s| s.name), Some(name.to_string()));
+        }
+
+        /// Every name that is written after a text reads back as itself.
+        #[test]
+        fn a_labelled_page_reads_back(name in "[ab()\\[\\] #`:]{1,8}") {
+            if !is_valid_name(&name) { return Ok(()); }
+            if let Some(link) = with_label(&format!("[[{name}]]"), "x") {
+                prop_assert_eq!(names(&link), [name]);
+            }
         }
 
         /// A block chosen for a `((` reads back as a reference to it.

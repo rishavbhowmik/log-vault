@@ -4,9 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use lv_core::{Block, STATES, Uuid, block_refs, is_journal_name, moved, name_key};
+use lv_core::{Block, STATES, Uuid, block_refs, file_refs, is_journal_name, moved, name_key};
+use lv_import::logseq::{file_name, link_files};
 use lv_store::{
-    BlockOffers, Db, Error, GraphInfo, Id, ImportOutcome, LinkedRef, PageInfo, PageView,
+    BlockOffers, Db, Error, FileInfo, GraphInfo, Id, ImportOutcome, InUse, LinkedRef, NewFile,
+    PageInfo, PageView,
 };
 use zeroize::Zeroizing;
 
@@ -14,8 +16,17 @@ use crate::links::{PREVIEW_ROWS, Targets};
 use crate::search::{Found, journal_matches};
 use crate::suggest::{MAX_OFFERS, Offers};
 
-/// Imported pages: name and blocks.
-type Pages = Vec<(String, Vec<Block>)>;
+/// What was read of an export, ready to store.
+pub struct Export {
+    /// Name and blocks.
+    pages: Vec<(String, Vec<Block>)>,
+    /// The files that the blocks point at.
+    files: Vec<NewFile>,
+    /// How many pages had no name.
+    skipped: usize,
+    /// How many files the export links to that are not there.
+    missing: usize,
+}
 
 /// The spinner's words while an import runs.
 pub const IMPORTING: &str = "Importing…";
@@ -99,6 +110,25 @@ pub enum Effect {
         query: String,
         inside: Uuid,
     },
+    /// Pages and blocks for a link with its own text that is being typed in
+    /// the block `inside`. With nothing typed yet, the pages are `recent`.
+    SuggestTargets {
+        id: u64,
+        query: String,
+        inside: Uuid,
+        recent: Vec<String>,
+    },
+    /// Files for the reference being typed.
+    SuggestFiles {
+        id: u64,
+        query: String,
+    },
+    /// Every file of the graph, for the files list.
+    Files,
+    /// Delete a file for good.
+    DeleteFile {
+        id: Uuid,
+    },
     Quit {
         leave: Option<String>,
     },
@@ -124,10 +154,14 @@ impl Effect {
             Self::View { .. }
             | Self::Search { .. }
             | Self::Suggest { .. }
-            | Self::SuggestBlocks { .. } => "",
+            | Self::SuggestBlocks { .. }
+            | Self::SuggestTargets { .. }
+            | Self::SuggestFiles { .. } => "",
             Self::OpenGraph { .. } => "Opening graph…",
             Self::CreateGraph { .. } => "Creating graph…",
             Self::Rename { .. } | Self::RenameGraph { .. } => "Renaming…",
+            Self::Files => "Reading files…",
+            Self::DeleteFile { .. } => "Deleting…",
         }
     }
 }
@@ -220,13 +254,20 @@ pub enum Reply {
         id: u64,
         found: Found,
     },
-    /// Answer to [`Effect::Suggest`] and [`Effect::SuggestBlocks`].
+    /// Answer to [`Effect::Suggest`], [`Effect::SuggestBlocks`],
+    /// [`Effect::SuggestTargets`] and [`Effect::SuggestFiles`].
     Suggested {
         id: u64,
         offers: Offers,
     },
     /// Answer to [`Effect::RenameGraph`]: all graphs, with the new name.
     Graphs(Vec<GraphInfo>),
+    /// Answer to [`Effect::Files`] and [`Effect::DeleteFile`]: every file that
+    /// is there now, and the one that was deleted.
+    Files {
+        files: Vec<FileInfo>,
+        deleted: Option<Uuid>,
+    },
     /// Answer to [`Effect::StepPage`] when there is no page to step to.
     Stay,
     /// A rename would land on pages that exist. `question` says which.
@@ -251,6 +292,8 @@ pub enum Reply {
 pub struct Backend {
     today: String,
     db: Option<Db>,
+    /// Keeps others out while the database is open.
+    in_use: Option<InUse>,
     graph: Id,
     /// The page open in the editor. It is never removed while open.
     open: String,
@@ -274,6 +317,7 @@ impl Backend {
             open: today.clone(),
             today,
             db: None,
+            in_use: None,
             graph: 0,
             bindings: HashMap::new(),
             referred: HashSet::new(),
@@ -406,6 +450,18 @@ impl Backend {
                 let offers = Offers::Blocks(self.find_blocks(&query, inside)?);
                 Ok(Reply::Suggested { id, offers })
             }
+            Effect::SuggestTargets {
+                id,
+                query,
+                inside,
+                recent,
+            } => {
+                let offers = self.find_targets(&query, inside, recent)?;
+                Ok(Reply::Suggested { id, offers })
+            }
+            Effect::SuggestFiles { id, query } => self.find_files(id, &query),
+            Effect::Files => self.files(None),
+            Effect::DeleteFile { id } => self.files(Some(id)),
             Effect::Quit { leave } => {
                 if let (Some(leave), Some(db)) = (leave, self.db.as_mut()) {
                     db.leave_page(self.graph, &leave)?;
@@ -415,24 +471,52 @@ impl Backend {
         }
     }
 
+    /// Files for the reference being typed.
+    fn find_files(&mut self, id: u64, query: &str) -> lv_store::Result<Reply> {
+        let graph = self.graph;
+        let offers = Offers::Files(self.db()?.offer_files(graph, query, MAX_OFFERS)?);
+        Ok(Reply::Suggested { id, offers })
+    }
+
+    /// Deletes the file `delete`, if there is one to delete, and gives the
+    /// files that are there then.
+    fn files(&mut self, delete: Option<Uuid>) -> lv_store::Result<Reply> {
+        let graph = self.graph;
+        let db = self.db()?;
+        if let Some(id) = delete {
+            db.delete_file(graph, id)?;
+        }
+        let files = db.files(graph)?;
+        Ok(Reply::Files {
+            files,
+            deleted: delete,
+        })
+    }
+
     fn open_db(
         &mut self,
         path: &str,
         password: &str,
         import: Option<(String, String)>,
     ) -> lv_store::Result<Reply> {
-        self.db = Some(Db::open(&expand(path), password)?);
+        let path = expand(path);
+        // Its own lock, from a try before this one.
+        self.in_use = None;
+        // Without a file there is nothing to lock, and `open` says so.
+        let in_use = path.is_file().then(|| InUse::take(&path)).transpose()?;
+        self.db = Some(Db::open(&path, password)?);
+        self.in_use = in_use;
         self.graph = self.db()?.last_graph()?.id;
         let Some((file, name)) = import else {
             return self.session();
         };
         // A file that can't be imported: the database still opens, and says why.
-        let (pages, skipped) = match read_pages(&file) {
-            Ok(read) => read,
+        let export = match Export::read(&file) {
+            Ok(export) => export,
             Err(message) => return self.session_saying(message),
         };
-        match self.db()?.import_graph(&name, &pages) {
-            Ok(out) => self.imported(&out, skipped),
+        match export.store(self.db()?, &name) {
+            Ok(out) => self.imported(&out, &export),
             // Back to the form, to type another name.
             Err(error @ (lv_store::Error::NameTaken | lv_store::Error::EmptyName)) => {
                 self.db = None;
@@ -451,18 +535,20 @@ impl Backend {
         import: Option<&str>,
     ) -> lv_store::Result<Reply> {
         // Read the export first: if it can't be imported, no database is created.
-        let read = match import.map(read_pages).transpose() {
+        let read = match import.map(Export::read).transpose() {
             Ok(read) => read,
             Err(message) => return Ok(Reply::Session(Err(message))),
         };
-        self.db = Some(Db::create(&expand(path), password, graph)?);
+        let path = expand(path);
+        self.db = Some(Db::create(&path, password, graph)?);
+        self.in_use = Some(InUse::take(&path)?);
         self.graph = self.db()?.last_graph()?.id;
-        let Some((pages, skipped)) = read else {
+        let Some(export) = read else {
             return self.session();
         };
         let graph = self.graph;
-        match self.db()?.import_into(graph, &pages) {
-            Ok(out) => self.imported(&out, skipped),
+        match self.db()?.import_into(graph, &export.pages, &export.files) {
+            Ok(out) => self.imported(&out, &export),
             Err(error) => self.session_saying(format!("Import failed: {error}")),
         }
     }
@@ -525,6 +611,22 @@ impl Backend {
         Ok(found)
     }
 
+    /// The pages and blocks to offer for a link with its own text.
+    fn find_targets(
+        &mut self,
+        query: &str,
+        inside: Uuid,
+        recent: Vec<String>,
+    ) -> lv_store::Result<Offers> {
+        let names = if query.is_empty() {
+            recent
+        } else {
+            let found = self.find_names(query, MAX_OFFERS)?.into_iter();
+            found.map(|page| page.name).collect()
+        };
+        Ok(Offers::targets(names, self.find_blocks(query, inside)?))
+    }
+
     fn rename_page(&mut self, old: String, new: String, merge: bool) -> lv_store::Result<Reply> {
         let (graph, open) = (self.graph, self.open.clone());
         let renamed = match self
@@ -549,7 +651,7 @@ impl Backend {
             page: self.page(&open)?,
             lists: self.lists(true)?,
             removed: None,
-            notice: (renamed > 1).then(|| format!("Renamed {renamed} pages")),
+            notice: renamed_notice(renamed),
             renamed: Some((old, new)),
         })
     }
@@ -608,19 +710,10 @@ impl Backend {
     }
 
     /// Opens the graph an import filled, and says what was imported.
-    fn imported(&mut self, out: &ImportOutcome, skipped: usize) -> lv_store::Result<Reply> {
+    fn imported(&mut self, out: &ImportOutcome, export: &Export) -> lv_store::Result<Reply> {
         self.db()?.set_last_graph(out.graph.id)?;
         self.graph = out.graph.id;
-        let skipped = match skipped {
-            0 => String::new(),
-            n => format!(", {} skipped (no name)", counted(n, "page")),
-        };
-        self.session_saying(format!(
-            "Imported {}, {} into \"{}\"{skipped}",
-            counted(out.pages, "page"),
-            counted(out.blocks, "block"),
-            out.graph.name
-        ))
+        self.session_saying(export.told(out))
     }
 
     /// [`Backend::session`], with a message for the status bar.
@@ -642,22 +735,28 @@ impl Backend {
         })
     }
 
-    /// Notes which blocks these texts, now on screen, refer to.
+    /// Notes which blocks and files these texts, now on screen, refer to.
     fn refer<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
-        let found = texts.flat_map(block_refs);
-        self.referred.extend(found.map(|found| found.id));
+        for text in texts {
+            let blocks = block_refs(text).into_iter().map(|found| found.id);
+            let files = file_refs(text).into_iter().map(|found| found.id);
+            self.referred.extend(blocks.chain(files));
+        }
     }
 
-    /// What the block references on screen show: the start of each target.
-    /// An empty one shows nothing, so it counts as missing.
+    /// What the references on screen show: the start of each block, and the
+    /// name of each file. An empty block shows nothing, so it counts as
+    /// missing.
     fn targets(&mut self) -> lv_store::Result<Targets> {
         let (graph, ids) = (self.graph, self.referred.clone());
+        let names = self.db()?.file_names(graph, ids.iter().copied())?;
         let mut texts = self.db()?.block_texts(graph, ids)?;
         texts.retain(|_, text| {
             let end = text.match_indices('\n').nth(PREVIEW_ROWS);
             text.truncate(end.map_or(text.len(), |(at, _)| at));
             !text.trim().is_empty()
         });
+        texts.extend(names);
         Ok(texts)
     }
 
@@ -800,15 +899,73 @@ pub fn read_export(path: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("Can't read {path}: not a text file"))
 }
 
-/// The pages of an export file, and how many pages were skipped for having no name.
-fn read_pages(path: &str) -> Result<(Pages, usize), String> {
-    let imported = lv_import::logseq::read(&read_export(path)?).map_err(|e| e.to_string())?;
-    let pages = imported
-        .pages
-        .into_iter()
-        .map(|page| (page.name, page.blocks))
-        .collect();
-    Ok((pages, imported.skipped))
+impl Export {
+    /// Reads an export file, and finds its files in the folder `assets`
+    /// beside it. They are not read yet.
+    ///
+    /// # Errors
+    /// Says why the file can't be read or converted.
+    pub fn read(path: &str) -> Result<Self, String> {
+        let mut imported =
+            lv_import::logseq::read(&read_export(path)?).map_err(|e| e.to_string())?;
+        let assets = expand(path).with_file_name("assets");
+        // Each file once, however many blocks link to it.
+        let mut ids: HashMap<String, Option<Uuid>> = HashMap::new();
+        let mut files = Vec::new();
+        link_files(&mut imported.pages, |asset| {
+            let found = ids.entry(asset.to_string()).or_insert_with(|| {
+                let path = assets.join(asset);
+                // A folder, or a file that may not be read, is not there.
+                let there = path.is_file() && std::fs::File::open(&path).is_ok();
+                there.then(|| {
+                    let file = NewFile::new(file_name(asset), path);
+                    let id = file.id;
+                    files.push(file);
+                    id
+                })
+            });
+            *found
+        });
+        let pages = imported.pages.into_iter();
+        Ok(Self {
+            pages: pages.map(|page| (page.name, page.blocks)).collect(),
+            files,
+            skipped: imported.skipped,
+            missing: ids.values().filter(|id| id.is_none()).count(),
+        })
+    }
+
+    /// Stores it in a new graph.
+    ///
+    /// # Errors
+    /// Those of [`Db::import_graph`].
+    pub fn store(&self, db: &mut Db, graph: &str) -> lv_store::Result<ImportOutcome> {
+        db.import_graph(graph, &self.pages, &self.files)
+    }
+
+    /// Says what was imported.
+    #[must_use]
+    pub fn told(&self, out: &ImportOutcome) -> String {
+        let some = |count: usize, what: &str, then: &str| match count {
+            0 => String::new(),
+            n => format!(", {}{then}", counted(n, what)),
+        };
+        format!(
+            "Imported {}, {}{} into \"{}\"{}{}",
+            counted(out.pages, "page"),
+            counted(out.blocks, "block"),
+            some(out.files, "file", ""),
+            out.graph.name,
+            some(self.skipped, "page", " skipped (no name)"),
+            some(self.missing, "file", " not found"),
+        )
+    }
+}
+
+/// Says how many pages a rename changed, if it was more than the one.
+#[must_use]
+pub fn renamed_notice(renamed: usize) -> Option<String> {
+    (renamed > 1).then(|| format!("Renamed {renamed} pages"))
 }
 
 /// The name offered for the graph an export file goes into: the file's name without `.edn`.

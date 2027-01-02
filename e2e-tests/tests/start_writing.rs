@@ -71,10 +71,29 @@ fn writing() {
     // It saves by itself shortly after the typing stops.
     app.wait_stored(GRAPH, &page, written);
 
-    // Backspace at the start of a block joins it to the block above. Undo
-    // takes the join back, redo makes it again.
+    // Enter in a text breaks the block in two. At the start of one it puts an
+    // empty block above.
     app.key("Enter");
     app.type_text("next time");
+    for _ in 0..4 {
+        app.key("Left");
+    }
+    app.key("Enter");
+    app.see("- time");
+    app.key("Ctrl+Z");
+    app.see("- next time");
+    app.key("Home");
+    app.key("Enter");
+    app.key("Up");
+    app.type_text("above");
+    app.see("- above");
+    app.see("- next time");
+    app.key("Ctrl+Z");
+    app.key("Ctrl+Z");
+    app.gone("- above");
+
+    // Backspace at the start of a block joins it to the block above. Undo
+    // takes the join back, redo makes it again.
     app.key("Home");
     app.key("Backspace");
     app.see("slow is steadynext time");
@@ -193,6 +212,203 @@ fn lines_and_joins() {
 
     let all = format!("{lines}\n- Tree pose heldMountain pose after\n- a quiet close");
     app.finish(GRAPH, &page, &all, &["then stillness", "- a quiet close"]);
+}
+
+/// *Writing*: Enter in an empty nested block goes one level up each time,
+/// and starts new blocks again at the top.
+#[test]
+fn enter_goes_up_from_an_empty_block() {
+    let app = App::create("enter_goes_up_from_an_empty_block");
+    let page = today();
+    app.type_text("standing poses");
+    for text in ["balance", "Tree pose", "left foot"] {
+        app.key("Enter");
+        app.key("Tab");
+        app.type_text(text);
+    }
+    // The first Enter stays on the level, the second one goes up.
+    app.keys("Enter", 2);
+    app.type_text("Mountain pose");
+    app.keys("Enter", 2);
+    app.type_text("slow breath");
+    let nested = "- standing poses\n  - balance\n    - Tree pose\n      - left foot\n    \
+                  - Mountain pose\n  - slow breath";
+    app.wait_stored(GRAPH, &page, nested);
+    // At the top there is no level left: every Enter is a new block.
+    app.keys("Enter", 3);
+    app.type_text("evening rest");
+    let all = format!("{nested}\n- \n- evening rest");
+    app.wait_stored(GRAPH, &page, &all);
+
+    // Each step up is one undo, and can be done again.
+    app.key("Enter");
+    app.key("Tab");
+    app.type_text("lights off");
+    app.key("Enter");
+    app.key("Tab");
+    app.type_text("quiet");
+    app.keys("Enter", 3);
+    app.keys("Ctrl+Z", 2);
+    app.type_text("deep");
+    let deep = format!("{all}\n  - lights off\n    - quiet\n    - deep");
+    app.wait_stored(GRAPH, &page, &deep);
+    app.key("Ctrl+Z");
+    app.gone("deep");
+    app.key("Enter");
+    app.key("Ctrl+Z");
+    app.key("Ctrl+R");
+    app.type_text("half way");
+    let all = format!("{all}\n  - lights off\n    - quiet\n  - half way");
+    app.wait_stored(GRAPH, &page, &all);
+
+    app.finish(GRAPH, &page, &all, &["Mountain pose", "- half way"]);
+}
+
+/// *Writing*: Enter in an empty block that has blocks after it or under it.
+#[test]
+fn enter_in_an_empty_block_beside_others() {
+    let page = today();
+    let text = "- warm up\n  - neck\n  - back\n    - slowly\n    - both sides\n- close";
+    let mut app = App::with_pages(
+        "enter_in_an_empty_block_beside_others",
+        &[(page.clone(), text.to_string())],
+    );
+    app.start();
+    app.unlock();
+    app.see("both sides");
+    // From the new block at the end up to "neck". A block after it is on the
+    // same level: Enter stays there, or that one would end up under it.
+    app.keys("Up", 5);
+    app.key("End");
+    app.keys("Enter", 3);
+    app.type_text("arms");
+    let text = "- warm up\n  - neck\n  - \n  - \n  - arms\n  - back\n    - slowly\n    \
+                - both sides\n- close";
+    app.wait_stored(GRAPH, &page, text);
+
+    // The last of its level goes up, and the block after it is untouched.
+    app.keys("Down", 3);
+    app.key("End");
+    app.keys("Enter", 3);
+    app.type_text("Tree pose");
+    let text = text.replace("\n- close", "\n- Tree pose\n- close");
+    app.wait_stored(GRAPH, &page, &text);
+
+    // A block that was emptied goes up too, and its children with it.
+    app.keys("Up", 3);
+    app.key("End");
+    app.keys("Backspace", "back".len());
+    app.key("Enter");
+    app.type_text("spine");
+    let text = text.replace(
+        "  - back\n    - slowly\n    - both sides",
+        "- spine\n  - slowly\n  - both sides",
+    );
+    app.wait_stored(GRAPH, &page, &text);
+    app.finish(GRAPH, &page, &text, &["- arms", "- spine"]);
+}
+
+/// *Writing*: Enter in an empty block, when it is saved in between, held
+/// down, pressed right after a suggestion, or in a block with only spaces.
+#[test]
+fn enter_goes_up_whatever_happens_around_it() {
+    let app = App::create("enter_goes_up_whatever_happens_around_it");
+    let page = today();
+    let down = |texts: &[&str]| {
+        for text in texts {
+            app.key("Enter");
+            app.key("Tab");
+            app.type_text(text);
+        }
+    };
+    // It saves by itself after each step.
+    app.type_text("morning");
+    down(&["breath", "count to four"]);
+    for _ in 0..3 {
+        app.key("Enter");
+        app.pause(1200);
+    }
+    app.type_text("noon");
+    let mut all = "- morning\n  - breath\n    - count to four\n- noon".to_string();
+    app.wait_stored(GRAPH, &page, &all);
+
+    // Enter chooses a suggestion first. Only then it makes blocks.
+    down(&["short walk", "[[Tree po"]);
+    app.see("+ New page");
+    app.keys("Enter", 3);
+    app.type_text("tea");
+    all += "\n  - short walk\n    - [[Tree po]]\n  - tea";
+    app.wait_stored(GRAPH, &page, &all);
+
+    // Only spaces are no text. A line break in it is not Enter.
+    app.key("Enter");
+    app.type_text("   ");
+    app.key("Alt+Enter");
+    app.key("Enter");
+    app.type_text("evening");
+    app.wait_for("the last block at the top", |_| {
+        let stored = app.stored(GRAPH, &page);
+        stored.starts_with(&all) && stored.contains("\n- evening")
+    });
+    app.key("Ctrl+K");
+    all = app.stored(GRAPH, &page);
+
+    // Held down: up to the top, then new blocks. None of them is stored
+    // while nothing follows.
+    down(&["candle", "music"]);
+    app.keys("Enter", 30);
+    all += "\n  - candle\n    - music";
+    app.wait_stored(GRAPH, &page, &all);
+    app.type_text("sleep");
+    // 3 of them were the same block, on its way up.
+    all += &"\n- ".repeat(27);
+    all += "\n- sleep";
+    app.wait_stored(GRAPH, &page, &all);
+    app.finish(GRAPH, &page, &all, &["- sleep"]);
+}
+
+/// *Writing*, *Linked references* and *Block view*: a box shows a part of a
+/// page. Enter goes up to the level of its first block, not further.
+#[test]
+fn enter_goes_up_inside_a_box() {
+    let page = today();
+    let text = "- plan\n  - ask about [[Tree pose]]\n    - which foot\n  - call home\n- rest";
+    let mut app = App::with_pages(
+        "enter_goes_up_inside_a_box",
+        &[(page.clone(), text.to_string())],
+    );
+    app.start();
+    app.unlock();
+    app.see("which foot");
+    app.keys("Up", 3);
+    app.key("End");
+    app.key("Up");
+    app.key("Ctrl+B");
+    app.gone("call home");
+    app.key("Down");
+    app.key("End");
+    app.keys("Enter", 2);
+    app.type_text("ask again");
+    app.keys("Enter", 2);
+    app.type_text("write it down");
+    let text = text.replace(
+        "which foot",
+        "which foot\n  - ask again\n  - \n  - write it down",
+    );
+    app.wait_stored(GRAPH, &page, &text);
+
+    // The same in the box of a linked reference.
+    app.key("Escape");
+    app.see(" NAV ");
+    app.click("# Tree pose");
+    app.see("Linked references");
+    app.click("which foot");
+    app.key("End");
+    app.keys("Enter", 2);
+    app.type_text("in the box");
+    let text = text.replace("which foot", "which foot\n  - in the box");
+    app.wait_stored(GRAPH, &page, &text);
+    app.finish(GRAPH, &page, &text, &["- in the box"]);
 }
 
 /// *Writing*: Shift+arrows select inside one block; Ctrl-C copies, Ctrl-X

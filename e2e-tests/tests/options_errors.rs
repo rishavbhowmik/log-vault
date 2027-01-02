@@ -327,6 +327,13 @@ fn if_something_goes_wrong() {
     app.type_text("not the password");
     app.key("Enter");
     app.see("Wrong password, or not a log-vault database");
+
+    // Another log-vault, such as the Mac app, has the database open.
+    let other = lv_store::InUse::take(&app.database()).unwrap();
+    app.type_text(PASSWORD);
+    app.key("Enter");
+    app.see("This database is already open in another log-vault");
+    drop(other);
     app.unlock();
     app.see("evening calm with #balance");
 

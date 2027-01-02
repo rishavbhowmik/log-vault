@@ -7,3 +7,4 @@
 cc c34a6c42b1ba688d28cc43723a0c5c2816f03ce417abcb523747a6ce774f9289 # shrinks to content = "#[[a]][[]]"
 cc d13f693c2ffeb83897fb771326c026f5554591388572c895bfad326a65744366 # shrinks to text = "[[`[[`"
 cc fe916bd3ce59b2523fbb6b536eeceb57839d90aaeb30eefb75fdd4318ea4c0e2 # shrinks to text = "#((["
+cc d0d20d9f53dc0b0ec68d1afcfdd1f85daad3510f614c07d6a892296032dc7647 # shrinks to text = "[`](( (("

@@ -1,0 +1,35 @@
+[package]
+name = "lv-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "The Rust side of the GUI: lv-store for Dart"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+# The same version as in pubspec.yaml and the generator.
+flutter_rust_bridge = "=2.13.0"
+# Only its functions without a terminal, such as finding a journal by "nov 3".
+# They move to a crate that both apps share.
+log-vault = { version = "0.1.0", path = "../../crates/log-vault" }
+lv-core = { version = "0.1.0", path = "../../crates/lv-core" }
+lv-store = { version = "0.1.0", path = "../../crates/lv-store" }
+
+# A workspace of its own: the generated code holds `unsafe`, which the
+# workspace at the top forbids.
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+# As at the top.
+[lints.clippy]
+unwrap_used = "deny"
+
+# As at the top: the bundled SQLCipher is slow to unlock when not optimised.
+[profile.dev.package."*"]
+opt-level = 2

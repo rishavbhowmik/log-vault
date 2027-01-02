@@ -3,6 +3,8 @@
 //! `Db` re-checks integrity after every write in debug builds, so every test
 //! here also proves the rules held at each step.
 
+#![allow(clippy::unwrap_used, reason = "tests, and their helpers")]
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -257,7 +259,7 @@ fn a_block_is_found_by_its_id_and_nothing_else() {
     // Two graphs may hold the same ids, and each finds its own.
     let page = [("P".to_string(), swapped.clone())];
     for name in ["One", "Two"] {
-        let graph = t.db.import_graph(name, &page).unwrap().graph.id;
+        let graph = t.db.import_graph(name, &page, &[]).unwrap().graph.id;
         let stored = t.db.load_page(graph, "P").unwrap().blocks;
         assert_eq!(with_ids(&stored), swapped);
         let found = t.db.load_block(graph, stored[1].uuid).unwrap();
@@ -710,7 +712,7 @@ fn import_writes_a_new_graph_or_nothing() {
     let mut t = TempDb::new();
     t.save("Mine", "- untouched");
 
-    let out = t.db.import_graph("logseq", &pages()).unwrap();
+    let out = t.db.import_graph("logseq", &pages(), &[]).unwrap();
     assert_eq!(out.graph.name, "logseq");
     // Referenced pages exist; pages without text don't.
     let names: Vec<String> =
@@ -733,14 +735,14 @@ fn import_writes_a_new_graph_or_nothing() {
 
     // A name in use is refused. An empty graph can be filled; one with pages can't.
     assert!(matches!(
-        t.db.import_graph("logseq", &pages()),
+        t.db.import_graph("logseq", &pages(), &[]),
         Err(Error::NameTaken)
     ));
     let empty = t.db.create_graph("Empty").unwrap();
-    let filled = t.db.import_into(empty.id, &pages()).unwrap();
+    let filled = t.db.import_into(empty.id, &pages(), &[]).unwrap();
     assert_eq!((filled.graph, filled.pages), (empty, 4));
     assert!(matches!(
-        t.db.import_into(t.graph, &pages()),
+        t.db.import_into(t.graph, &pages(), &[]),
         Err(Error::NotEmpty)
     ));
     // Existing graphs are untouched.
@@ -750,13 +752,13 @@ fn import_writes_a_new_graph_or_nothing() {
     let mut bad = pages();
     bad.push(("a]]b".to_string(), parse("- x")));
     assert!(matches!(
-        t.db.import_graph("bad", &bad),
+        t.db.import_graph("bad", &bad, &[]),
         Err(Error::InvalidName)
     ));
     bad.pop();
     bad.push(("Rust".to_string(), parse("- twice")));
     assert!(matches!(
-        t.db.import_graph("bad", &bad),
+        t.db.import_graph("bad", &bad, &[]),
         Err(Error::InvalidName)
     ));
     let graphs: Vec<String> = t.db.graphs().unwrap().into_iter().map(|g| g.name).collect();
@@ -799,7 +801,10 @@ const NAMES: [&str; 9] = [
     "2026-01-02",
 ];
 const PAGES: usize = 7;
-const CONTENT: [&str; 20] = [
+const CONTENT: [&str; 23] = [
+    "[my teacher]((A)) [[B]]",
+    "[x]((b/C)) and [y]((file:6b15846e-7042-4fae-a3b3-ab01d6725f89))",
+    "[z]((6b15846e-7042-4fae-a3b3-ab01d6725f89)) [t]((todo))",
     "((6b15846e-7042-4fae-a3b3-ab01d6725f89))",
     "[[A]] ((6B15846E-7042-4FAE-A3B3-AB01D6725F89)) ((6b15846e-7042-4fae-a3b3-ab01d6725f80))",
     "`((6b15846e-7042-4fae-a3b3-ab01d6725f89))` code",

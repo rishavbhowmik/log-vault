@@ -4,7 +4,7 @@ Status: to be discussed. Nothing is built. **The layout of one file per block is
 
 Overrides: spec 0014, section 5 (*Backup*). The monthly image packs and the whole-file copies of that section are dropped.
 
-Contents: 1 Your words · 2 The two goals · 3 The sync folder · 4 One file · 5 Keys · 6 Decoys · 7 Deleted blocks, media, a fresh folder · 8 What I would change, and why · 9 Two devices · 10 What the database needs · 11 What an outsider still sees · 12 Questions · 13 Rules touched, crates, tests
+Contents: 1 Your words · 2 The two goals · 3 The sync folder · 4 One file · 5 Keys · 6 Decoys · 7 Deleted blocks, media, a fresh folder · 8 What I would change, and why · 9 Two devices · 10 What the database needs · 11 What an outsider still sees · 12 Questions · 13 Rules touched, crates, tests · 14 Links with their own text (not about sync)
 
 ---
 
@@ -260,3 +260,46 @@ A provider that kept records of the old folder still knows that folder's past. I
 - **New crates:** `argon2`, `chacha20poly1305`, `blake3` (section 5). None added yet.
 - **Tests:** two databases in the temp folder with random edits, deletes and moves on both, synced in every order: both must end the same. A folder alone must rebuild the database. The app killed with a full queue must finish it at the next start, in order. A changed byte in any file must be noticed. No test touches a real cloud folder.
 - **Not known yet:** how each file service treats thousands of small files that change often; how fast a folder of 100,000 files is read.
+
+---
+
+## 14. Links with their own text
+Not about sync; written here because you asked for it here. **Built.**
+
+Your words: "we can support `[<text>]((link or reference))` syntax, which looks similar to markdown link `[]()`, but `(())` is meant for internal refrence. (that means both flutter & TUI code has to accomodate it)"
+
+### What it does
+| You write | Points at |
+|---|---|
+| `[how I started]((6b15846e-…))` | a block |
+| `[the plan]((file:6b15846e-…))` | a file (spec 0014, *Files*) |
+| `[my teacher]((Alicia Keys))` | a page, by its name |
+
+Only the text in `[ ]` is shown, as a link. Without `[text]` nothing changes: `((id))` shows the block's first line, `((file:id))` the file's name, and `((some words))` stays plain text.
+
+### Rules
+- **The text** is not empty and has no `[`, `]` or line break. So `[[Page]]((id))` stays what it is today: a page link, then a block reference.
+- **Nothing between `]` and `((`.** With a space it is plain text and a normal reference.
+- **What is inside `(( ))`** is read as an id first, then as `file:` and an id, then as a page name. It ends at the first `))`, so a page with `))` in its name can't be linked this way. A `)` that was opened in the name belongs to it. A name that starts with `(` or `file:` can't be linked this way either.
+- **It counts as a link** like the others: it makes the page if it doesn't exist, it is in the reference index, it shows under *Linked references*, and it counts for heat.
+- **A rename rewrites the page name inside it** and leaves the text. If the new name doesn't fit, the link becomes `[[new name]]`.
+- **Not in code,** as for all links.
+- **A target that is gone:** the text is still shown, dim.
+- **Search** finds the text in `[ ]`, since it is in the block. It also finds a page name inside `(( ))`.
+
+### What each part has to do
+| Part | Work |
+|---|---|
+| `lv-core` | Read the form, once, for both apps. The owner of the rule |
+| `lv-store` | The indexes and the rename take it in. The schema number changes, because what counts as a link does. Best done together with files, so you create a fresh database only once |
+| `lv-import` | Logseq has `[text](((id)))` and `[text]([[Page]])`. They become this form |
+| Terminal app | Draw it, open it, offer it in the list of links, copy it |
+| Mac app | Draw it as one unit, like a block reference. Open it by `Cmd`+click and the right-click menu |
+
+### Questions, answered
+You told me to build it; I followed my recommendations. In 15, blocks and pages come in one list; files after `[text]((file:`. The schema number is now 8.
+
+12. **A page inside:** `[text]((Page name))`, as above, or `[text](([[Page name]]))`? **I recommend the first:** shorter, and closer to what you wrote.
+13. **How do you change the text in the Mac app?** There the link is one character for the cursor, so its text can't be typed into. **I recommend an entry in the right-click menu,** *Edit link text*.
+14. **In the terminal app,** `((id))` is always drawn 40 columns wide, so no line moves when you start editing. Here the stored form is much longer than its text. Draw only the text, and accept that lines can move when you edit? **I recommend yes:** padding would leave a gap of 40 columns or more in the middle of a sentence.
+15. **Typing it:** should `[text]((` open the suggestions, with pages, blocks and files? **I recommend yes.**

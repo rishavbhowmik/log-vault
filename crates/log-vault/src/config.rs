@@ -33,7 +33,7 @@ pub const COLORS: [&str; 16] = [
 const TAKEN: &str = "qfaekjimh";
 
 /// Letters NAV mode already uses, so the search key can't be one of them.
-const NAV_LETTERS: &str = "rgouh";
+const NAV_LETTERS: &str = "rgouhl";
 
 /// Checks a letter for the search key: one plain letter, pressed in NAV mode.
 ///
@@ -529,7 +529,9 @@ impl Config {
         Self::path().map_or_else(|| (Self::default(), None), |path| Self::load_from(&path))
     }
 
-    fn load_from(path: &Path) -> (Self, Option<String>) {
+    /// [`Config::load`] for the file at `path`.
+    #[must_use]
+    pub fn load_from(path: &Path) -> (Self, Option<String>) {
         let ignored = |problem: String| {
             let warning = format!("config.toml ignored: {problem}");
             (Self::default(), Some(warning))
@@ -626,6 +628,7 @@ mod tests {
             "search = \"g\"",
             "search = \"u\"",
             "search = \"h\"",
+            "search = \"l\"",
             "search = \"ff\"",
             "search = \"F\"",
         ] {

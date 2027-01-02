@@ -249,6 +249,26 @@ fn links_to_pages_and_blocks() {
     let dim = app.cell_of(&day(10)).fg;
     assert_eq!(app.cell_of("((").fg, dim);
 
+    // Your own words for a link: only they are shown, until you write there.
+    app.key("Enter");
+    app.see(" EDIT ");
+    app.key("End");
+    app.key("Enter");
+    app.type_text("ask [my teacher]((slow");
+    app.see("▶ Tree pose: a wobble");
+    for _ in 0.."slow".len() {
+        app.key("Backspace");
+    }
+    app.type_text("Mountain pose)) again");
+    app.see("[my teacher]((Mountain pose))");
+    app.key("Escape");
+    app.see("ask my teacher again");
+    assert!(app.cell_of("my teacher").underline);
+    app.right_click("my teacher");
+    app.see("▸ Mountain pose");
+    app.key("Escape");
+    app.gone("Open link");
+
     // Both ids were made by the program: take them from the file.
     let stored = app.stored(GRAPH, &page);
     let id = |after: &str| {
@@ -256,7 +276,8 @@ fn links_to_pages_and_blocks() {
         stored[start..start + 40].to_string()
     };
     let all = format!(
-        "- Same wobble as last Thursday {}\nteacher's video {video}\n- once more: {}",
+        "- Same wobble as last Thursday {}\nteacher's video {video}\n\
+         - ask [my teacher]((Mountain pose)) again\n- once more: {}",
         id("Thursday "),
         id("once more: "),
     );
@@ -264,7 +285,11 @@ fn links_to_pages_and_blocks() {
         GRAPH,
         &page,
         &all,
-        &["Same wobble as last Thursday", "teacher's video"],
+        &[
+            "Same wobble as last Thursday",
+            "teacher's video",
+            "ask my teacher again",
+        ],
     );
 }
 

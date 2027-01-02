@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use lv_core::{Block, Uuid, parse, stored_form};
+use lv_core::{Block, Uuid, block_refs, file_refs, next_state, parse, stored_form};
 use lv_store::new_block_id;
 use unicode_width::UnicodeWidthChar;
 
@@ -195,7 +195,48 @@ fn tidy(rows: &mut [Row]) {
     }
 }
 
-/// Enter: a new empty block on the row right below. If `row` has children
+/// Enter at a position: breaks the block in two. The text after it goes to a
+/// new block, see [`open_below`]. A line break right there is used up. A
+/// reference to a block or a file stays whole: the break is after it. At the
+/// start, a new empty block goes above instead, so the block with the text
+/// keeps its id and its children.
+///
+/// In a nested block without text, with no sibling after it, the block goes
+/// one level up, with its children. A block with a later sibling stays: one
+/// level up it would take that one over as a child.
+///
+/// Returns the row and position of the cursor.
+pub fn enter(rows: &mut Vec<Row>, row: usize, at: usize) -> (usize, usize) {
+    let depth = rows[row].depth;
+    if rows[row].text.trim().is_empty() {
+        let next = rows.get(subtree_end(rows, row));
+        let last = next.is_none_or(|next| next.depth < depth);
+        if last && outdent(rows, row) {
+            return (row, 0);
+        }
+        return (open_below(rows, row), 0);
+    }
+    if at == 0 {
+        rows.insert(row, Row::new(depth, String::new()));
+        return (row + 1, 0);
+    }
+    let text = &rows[row].text;
+    let blocks = block_refs(text).into_iter().map(|link| link.range);
+    let files = file_refs(text).into_iter().map(|link| link.range);
+    let inside = blocks.chain(files).find(|r| r.start < at && at < r.end);
+    let at = inside.map_or(at, |range| range.end);
+    let mut rest = rows[row].text.split_off(at);
+    if rows[row].text.ends_with('\n') {
+        rows[row].text.pop();
+    } else if rest.starts_with('\n') {
+        rest.remove(0);
+    }
+    let new = open_below(rows, row);
+    rows[new].text = rest;
+    (new, 0)
+}
+
+/// A new empty block on the row right below. If `row` has children
 /// that is its first child, otherwise its next sibling. Returns the new row.
 pub fn open_below(rows: &mut Vec<Row>, row: usize) -> usize {
     let depth = rows[row].depth;
@@ -260,6 +301,18 @@ pub fn marker(rows: &mut Vec<Row>, row: usize, at: usize) -> (usize, usize) {
     let new = open_below(rows, row);
     rows[new].text = rest;
     (new, 0)
+}
+
+/// Moves the task state of a block on. The cursor stays on its character.
+/// Returns its new position.
+pub fn next_task(text: &mut String, at: usize) -> usize {
+    let (range, new) = next_state(text);
+    text.replace_range(range.clone(), &new);
+    if at >= range.end {
+        at - range.len() + new.len()
+    } else {
+        at.min(range.start + new.len())
+    }
 }
 
 /// Pastes `text` at a position. Its lines go into the block as lines; a line
@@ -425,6 +478,75 @@ mod tests {
         // Without: the next sibling.
         assert_eq!(open_below(&mut page, 3), 4);
         assert_eq!(page[4].depth, 0);
+    }
+
+    #[test]
+    fn enter_in_an_empty_block_goes_up_a_level() {
+        let depths = |rows: &[Row]| rows.iter().map(|r| r.depth).collect::<Vec<_>>();
+        let mut page = rows("- a\n  - b\n    - c\n    - ");
+        let id = page[3].id;
+        // Up to the top level it is the same block. Then a new one.
+        for depth in [1, 0] {
+            assert_eq!(enter(&mut page, 3, 0), (3, 0));
+            assert_eq!((page.len(), page[3].id, page[3].depth), (4, id, depth));
+        }
+        assert_eq!(enter(&mut page, 3, 0), (4, 0));
+        assert_eq!(depths(&page), [0, 1, 2, 0, 0]);
+
+        // With a sibling after it, it stays, and so does the sibling.
+        let mut page = rows("- a\n  - \n  - b");
+        assert_eq!(enter(&mut page, 1, 0), (2, 0));
+        assert_eq!(depths(&page), [0, 1, 1, 1]);
+        // A block after it that is not a sibling doesn't matter.
+        let mut page = rows("- a\n  - b\n    - \n  - c");
+        assert_eq!(enter(&mut page, 2, 0), (2, 0));
+        assert_eq!(depths(&page), [0, 1, 1, 1]);
+        // Its children go along.
+        let mut page = rows("- a\n  - \n    - b\n- c");
+        assert_eq!(enter(&mut page, 1, 0), (1, 0));
+        assert_eq!(depths(&page), [0, 0, 1, 0]);
+        // White space is no text. Text is.
+        page[2].text = " \n".into();
+        assert_eq!((enter(&mut page, 2, 1), page[2].depth), ((2, 0), 0));
+        let mut page = rows("- a\n  - b");
+        assert_eq!(enter(&mut page, 1, 1), (2, 0));
+        assert_eq!(depths(&page), [0, 1, 1]);
+    }
+
+    #[test]
+    fn enter_breaks_a_block_in_two() {
+        // In the text: the rest goes to the row below, a new block.
+        let mut page = rows("- one two\n- b");
+        let id = page[0].id;
+        assert_eq!(enter(&mut page, 0, 4), (1, 0));
+        assert_eq!(text(&page), "- one\n- two\n- b");
+        assert_eq!(page[0].id, id);
+        // With children: it is the first of them. A join takes it back.
+        let mut page = rows("- ab\n  - c");
+        assert_eq!(enter(&mut page, 0, 1), (1, 0));
+        assert_eq!(text(&page), "- a\n  - b\n  - c");
+        assert_eq!(join_up(&mut page, 1), Some(1));
+        assert_eq!(text(&page), "- ab\n  - c");
+        // At the start: an empty block above. The text keeps its block, its
+        // children and the cursor.
+        let mut page = rows("- a\n  - b\n    - c");
+        let id = page[1].id;
+        assert_eq!(enter(&mut page, 1, 0), (2, 0));
+        assert_eq!((page[1].depth, page[1].text.as_str()), (1, ""));
+        assert_eq!((page[2].id, page[2].depth, page[3].depth), (id, 1, 2));
+        // A reference is not broken: the break is after it.
+        let id = page[2].id;
+        for link in [lv_core::block_ref_text(id), lv_core::file_ref_text(id)] {
+            let mut page = rows(&format!("- see {link} first"));
+            assert_eq!(enter(&mut page, 0, 10), (1, 0));
+            assert_eq!(text(&page), format!("- see {link}\n-  first"));
+        }
+        // Between two lines, on either side of the break, the break goes.
+        for at in [3, 4] {
+            let mut page = rows("- one\n  two");
+            assert_eq!(enter(&mut page, 0, at), (1, 0));
+            assert_eq!(text(&page), "- one\n- two");
+        }
     }
 
     #[test]

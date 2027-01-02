@@ -28,7 +28,7 @@ A page is a tree of blocks, one database row each. The `- ` in front of a block 
 
 | You press | What happens |
 |---|---|
-| `Enter` | A new empty block on the row right below: the first child if the block has children, otherwise the next sibling. (A sibling there would take the children over.) The text is **not** split, wherever the cursor is. |
+| `Enter` | The block breaks in two at the cursor. The text after the cursor goes to a new block on the row right below: the first child if the block has children, otherwise the next sibling. (A sibling there would take the children over.) At the end of the text the new block is empty. At the start, a new empty block goes above. In a nested block that is still empty, the block goes one level up instead. |
 | `Backspace` at the start of a block | It joins the block above. Its children stay. |
 
 (`Shift+Enter`, `Tab` / `Shift+Tab` and `Delete` at the end of a block: the manual, *Writing (EDIT mode)*.)
@@ -108,13 +108,14 @@ log-vault has its own small text editor. A ready-made one (`tui-textarea`) was u
 | | Being edited | Every other block |
 |---|---|---|
 | Block reference | as written, `((id))` | the first line of its target, in the same 40 columns (see *Block references*) |
+| Link with its own text | as written, `[text]((…))` | only the text (see *Links with their own text*) |
 | Long lines | the `focused_block` setting | the `blocks` setting |
 | A line that is not wrapped | scrolls sideways with the cursor | from its start, cut with `…` |
 | Selected text | marked | not marked |
 
 A page keeps its cursor in NAV mode, so `Enter` goes on where you were, with the same selection. In NAV the cursor's block is drawn like any other, but its box has the highlighted border while you are on the page column, and the page scrolls to keep its row in view. With a row of the hierarchy list selected, it keeps that row in view.
 
-If the two wrap settings differ, a block can take more or fewer rows when it starts or stops being edited, and the rows below it move.
+If the two wrap settings differ, or the block has a link with its own text, it can take more or fewer rows when it starts or stops being edited, and the rows below it move.
 
 ### How a block is drawn
 ```
@@ -154,7 +155,9 @@ The pages list never loads the whole graph: it fetches one name per row on scree
 ### Making and changing blocks
 | Key | Rule |
 |---|---|
-| `Enter` | An empty block on the row right below, with the cursor in it: the first child if the block has children, otherwise the next sibling. The text is never split. |
+| `Enter` | The text after the cursor goes to a new block on the row right below, with the cursor at its start: the first child if the block has children, otherwise the next sibling. At the end of the text that block is empty. Next to a line break, the break is used up, so no empty line is left. A reference to a block or a file is never broken: inside one, the break is after it. Selected text is removed first. |
+| `Enter` at the start of a block with text | An empty block above, on the same level. The cursor stays with the text, which keeps its block, so references to it and its children stay too. |
+| `Enter` in an empty nested block | The block goes one level up, with its children, as with `Shift+Tab`. Pressed again and again, it goes up to the top level of its box; from there on `Enter` makes new blocks. A block with only white space is empty. Not if a sibling comes after the block: that one would become its child. Then `Enter` makes a new block below. |
 | `Shift+Enter` (`Alt+Enter`, `Ctrl-J`) | A line break at the cursor. |
 | `Tab` | The block goes one level deeper, with all its children. It becomes the last child of the block above it at its own level. Not possible for the first block of a box, or a block already one level deeper than the block above. |
 | `Shift+Tab` | The block goes one level up, with its children. Not possible at the top level. Its later siblings stay where they are, so they become its children. |
@@ -217,7 +220,7 @@ Block after:    - top x
 (Why it is built this way: *Undo and redo*, below.)
 - **A run of edits is one step:** several characters typed in a row, or several presses of `Backspace`.
 - **A run ends** when you pause for about 0.8 seconds, move the cursor (keys or mouse), move into another box, change from typing to deleting or back, or leave the page.
-- **Changes to the blocks are one step each:** `Enter`, `Tab`, `Shift+Tab`, a join. With no text selected, so are a typed `- `, a paste and a line break. With text selected, removing it is a step of its own.
+- **Changes to the blocks are one step each:** `Tab`, `Shift+Tab`, a join. With no text selected, so are `Enter`, a typed `- `, a paste and a line break. With text selected, removing it is a step of its own.
 - **A step holds** only the blocks that changed, as they were and as they became, and the cursor before and after. Unchanged blocks before and after the change are not copied.
 - **Undo** puts the old blocks back and the cursor where it was before the edit. **Redo** puts the new blocks back and the cursor where it was after.
 - **A new edit after an undo** clears what could be redone.
@@ -241,6 +244,7 @@ Block after:    - top x
   - Why not at the ends: `[see [[Rust]]]` must link to *Rust*, not to *Rust]*. So every allowed name reads back as itself from `[[name]]`.
   - `[[[Go]]` links to *Go*: of a run of `[`, the last two open the link.
 - **What is not a link is plain text:** `[[]]`, `[[ ]]`, `[[x` with no `]]` after it, `[[ [abc]]`.
+- **A page link can have a text of its own:** `[my teacher]((Alicia Keys))` (see *Links with their own text*).
 - **One kind of link has no `[[ ]]` or `#`:** a task state as the first word of a block, `TODO buy milk` (see *Tasks*).
 - **Code is not read:** `[[ ]]` inside `` `inline code` `` or a ```` ``` ```` fenced code block is not a reference. After a ```` ``` ```` line that is never closed, the rest of the block is code. A single `` ` `` with no second one on the line is not code.
 - `[[2026-12-01]]` references that day's journal and creates it if needed, also for a future date.
@@ -294,7 +298,7 @@ A page link (`[[x]]`, `#x`, or a task word such as `TODO`) opens its page.
 ### Block references
 `((6b15846e-7042-4fae-a3b3-ab01d6725f89))` in a block points at the block with that id, as in Logseq.
 
-- **What counts:** `((`, the id's 36 characters (upper or lower case), `))`, and nothing else inside. Anything else in `(( ))` is plain text.
+- **What counts:** `((`, the id's 36 characters (upper or lower case), `))`, and nothing else inside. Anything else in `(( ))` is plain text, unless a `[text]` is right before it (see *Links with their own text*).
 - **Not in code,** as for page links. `[[((…))]]` is a link to a page with that name.
 - **On screen** it is shown as the first line of its target, underlined. Your text isn't changed.
   - It always takes the 40 columns of `((id))`. A shorter line is centred in them, a longer one is cut with `…`. So a block has the same rows when you write in it and when you read it.
@@ -307,8 +311,46 @@ A page link (`[[x]]`, `#x`, or a task word such as `TODO`) opens its page.
 - **A reference doesn't keep its target alive,** nor any page.
 - **A page rename never touches it.** It holds an id, not a name.
 
+### Links with their own text
+`[text]((…))` is a link that is read as *text*. It looks like Markdown's `[text](address)`; the double brackets say that it points inside the graph.
+
+| Written | Points at |
+|---|---|
+| `[how I started]((6b15846e-7042-4fae-a3b3-ab01d6725f89))` | a block |
+| `[the plan]((file:6b15846e-7042-4fae-a3b3-ab01d6725f89))` | a file |
+| `[my teacher]((Alicia Keys))` | a page |
+
+- **It is a link like the others.** It makes the page if it doesn't exist, is in the reference index, shows under linked references, counts for heat, and opens in the same way.
+- **The text** is on one line, is not empty, and has no `[` or `]`. A link or a tag written in it is plain text.
+- **Nothing between `]` and `((`.** With a space, `[text] ((id))` is plain text and a normal reference.
+- **What is in `(( ))`** is read as an id, then as `file:` and an id, then as a page name. White space at the ends of a name is dropped.
+- **It ends at the first `))`.** A `)` that was opened in the name belongs to it, as in a web address: `[x]((Yoga (plan)))` links to *Yoga (plan)*.
+- **A few page names don't fit:** one with `((` or `))` in it, one that starts with `(` or `file:`, and one that looks like an id. They are not offered while you type such a link.
+- **Not in code,** as for all links.
+- **A page rename** keeps the text and changes the name. If the new name doesn't fit, the link becomes `[[new name]]` and the text is lost: a link that works matters more.
+- **On screen** only the text is drawn, underlined, and dim if the block or file is gone. In the terminal app the block you write in shows the whole link, which is longer. So the rows below can move when you start or stop writing in it. Padding, as for `((id))`, would leave a gap in the middle of a sentence.
+- **Where a block is shown for choosing,** only the text is shown there too. Search finds the block by the text and by the page name.
+
+### Files
+Any file can be stored in the database: an image, a PDF, a table. A block points at it with `((file:6b15846e-7042-4fae-a3b3-ab01d6725f89))`. Files are added in the Mac app, by drag and drop or as a screenshot, or come in with a Logseq import. A file is never linked to by a path: `((file:id))`, or `[text]((file:id))`, is the only form.
+
+- **What counts,** and where, is the same as for a block reference. `file:` is in lower case.
+- **On screen** it is the file's name, in the 45 columns of `((file:id))`, drawn as a block reference is.
+- **The name is not in your text.** It is only in the table of files. Written in the text it would be a second copy, and names break links: `Invoice #12.pdf` would make a tag.
+- **Where a block is shown for choosing** (search results, suggested blocks, what a block reference shows), the name stands in place of the reference.
+- **A file stays until you delete it,** whether a block points at it or not. So undo can always bring a reference back. Both apps have a list of all files, and they are deleted there.
+- **The files list** (the manual, *Files list*) shows all files of the graph, read anew each time it opens. `Enter` there is a search for the file's name, so it can also find blocks that hold a file with a similar name. Sizes are counted as the Finder does: 1 MB is 1,000,000 bytes.
+- **Deleting is for good.** The blocks are not changed: the reference is then shown as written, dim. The database gets smaller by the size of the file.
+- **A file belongs to one graph,** as a page does.
+- **Stored in parts** of 256 KB, 32 of them (8 MB) in one write (in an import: all in the import's one write). So your text can be saved in between, and a big file is never in memory as a whole. The size and the MD5 are written last. A file that was cut off has none: it is not in the list, and is removed when the database is next opened.
+- **The same file twice:** the MD5 of the contents is stored with each file. When you add a file with the size and the MD5 of a stored one, the app asks whether to use that one or to store it again. The names don't matter. A new file is read for this only if a stored one has the same size. MD5 is good for noticing a copy, not for security: someone can make two different files with one MD5 on purpose. Then *Store it again* keeps both.
+- **A thumbnail** is a small picture of an image or of the first page of a PDF. The Mac app makes it when the file is first shown, and keeps it in the table. Empty means that none was made yet; a value of no bytes means that none can be made. So the table itself says what is still to do, and no list of jobs is stored.
+- **To show a file,** the Mac app reads it into memory. It is never written to the disk outside the database.
+- **A screenshot** in the Mac app is never a file on disk: the app asks the system for the pixels, makes a PNG in memory and stores that. It doesn't use the clipboard or the system's `screencapture` tool, which writes a file. It always lands in a new block at the end of today's journal, as `[Screenshot 2026-12-29 14:03:22]((file:id))`, so the time is in your text and can be searched.
+- **The original stays where it was,** not encrypted, until you delete it yourself.
+
 ### The reference index
-Every block's page references are also stored in a separate table: one row per (block, page it references). Block references have a table of the same kind: one row per (block, id it points at). Both are updated in the same write as the block, only for blocks whose text changed.
+Every block's page references are also stored in a separate table: one row per (block, page it references). Block references and file references have a table of the same kind each: one row per (block, id it points at). All are updated in the same write as the block, only for blocks whose text changed.
 
 So "Which blocks mention *Alice*?" is one lookup in the index, not a scan of every block in the graph. Linked references, rename and page clean-up all use it.
 
@@ -325,7 +367,7 @@ A graph is a named set of pages inside the one database. Use them to keep things
 - **Names:** not empty, spaces around them are dropped, no two the same. Case counts: *work* and *Work* are two graphs. There are no other limits.
 - (How to make graphs: the manual, *Start* and *Graphs list*.)
 - **Which graph opens:** the one you used last. That is stored inside the database (table `meta`), so nothing outside the encrypted file says which graphs you have or use.
-- **Switching** saves and leaves the open page (an empty page is removed, as on any leave), then opens the other graph on today's journal. Cursor and undo are kept per graph and page until the app quits.
+- **Switching** saves and leaves the open page (an empty page is removed, as on any leave), then opens the other graph on today's journal. Cursor and undo are kept per graph and page until the app quits. In the Mac app they end with the switch: another graph starts as if the app had just been opened.
 - **Renaming** changes only the name. Pages, references and the search index hang on the graph's number, so nothing else is written.
 - (What an import writes into: the manual, *Import from Logseq*.)
 - **Not there yet:** deleting a graph, moving or linking pages between graphs, searching all graphs at once.
@@ -335,7 +377,7 @@ A graph is a named set of pages inside the one database. Use them to keep things
 ## Journals
 
 - A journal is a page named by a date, written `YYYY-MM-DD` with the zeros, and a real day. `2026-01-06` is a journal; `2026-1-6` and `2026-02-30` are ordinary pages. `is_journal` is stored with the page so lists can filter on it, but it always follows from the name.
-- **Today** is the day the app started; it does not roll over at midnight.
+- **Today** is, in the terminal app, the day the app started; it does not roll over at midnight. The Mac app stays open in the background, so there today becomes the new day at midnight. The day on screen doesn't change with it. If the clock is set back, today stays until the clock has caught up.
 - **An empty day is not stored.** Opening a day creates nothing. The page row is written only when you type something into it (or a reference names it).
 - (What can't be renamed: the manual, *Rename and merge*.)
 
@@ -496,6 +538,7 @@ Above the pages list: always all four states, each with the number of blocks in 
 - **In a merge,** *Alice*'s moved blocks keep their identity, all references point to *Alicia*, and *Alice* is deleted. *Alicia* keeps its spelling; the rewritten links have the name as you typed it. When pages under it land on existing pages too, you are asked once for all (`"z/b" and 2 more already exist`), and each pair is merged.
 - **The way back and the recent pages follow the rename:** `Ctrl-O` opens the page under its new name.
 - All of it is one transaction: there is never half a rename.
+- **The Mac app keeps pages in memory,** with links that may have the old name. So it saves everything first. After the rename it reads the pages on screen again, and lets go of the renamed page and of those off screen, with their undo.
 
 ---
 
@@ -523,7 +566,7 @@ Every block has an id: a UUID, such as `6b15846e-7042-4fae-a3b3-ab01d6725f89`. I
 | You do | The id |
 |---|---|
 | Type, `Tab`, `Shift+Tab` | stays |
-| `Enter`, a typed `- ` on a later line | the old block keeps its own, the new block gets a new one |
+| `Enter`, a typed `- ` on a later line | the old block keeps its own, the new block gets a new one. The old one is the one with the text before the cursor, or at the start of a block the one with all of it |
 | Join two blocks | the upper one keeps its own, the lower one's is gone |
 | Undo, redo | every block has the id it had, even if its deletion was already saved |
 | Paste | new ids. If the paste starts with a block and goes into an empty block with nothing under it, its first block keeps the id of that empty block |
@@ -575,6 +618,8 @@ A terminal app only gets a Cmd key if the terminal passes it on. So there are tw
 
 The file is written only if the app accepts the result. So a file with a mistake is left alone, whether it can't be read as TOML or holds a setting the app doesn't accept. The change then applies until you quit, and a message says the file has a mistake. The same happens, with the reason, if the file can't be written. The one exception is a change that corrects the mistake: if the page width in the file is 5, a new page width from the options screen takes its place and is written.
 
+**The Mac app has a file of its own,** `gui.toml` in the same folder. It is read and written by the same code, so all of this holds for it too. It uses only `[tasks] enabled`, `[mouse] left_click_asks` and `[theme] accent` as `#RRGGBB`.
+
 The config file holds settings only, never journal text, so it is a plain file outside the database.
 
 ---
@@ -590,6 +635,7 @@ log-vault keeps **everything in one SQLCipher file**, and SQLCipher encrypts all
 - **Permissions:** the file is created readable only by you (`0600`). When the app makes the default folder, it makes it openable only by you (`0700`). A folder you name yourself (`log-vault <path>`) is left as it is.
 - **Temporary data** of SQLite is kept in memory, not in temp files. The short-lived rollback file SQLite writes next to the database during a write is encrypted too.
 - **Our copies of the password are wiped from memory after use.** Password fields are our own small input, not the text editor, which keeps undo copies. The database library also gets the password, in the text of a command. The app can't wipe that text.
+- **One app at a time:** while an app has the database open, it holds a lock on a small file beside it, `log-vault.db.lock`. Both apps use the same database, and without the lock each could save its old text over what the other wrote. The file is empty and stays there; the system releases the lock when the app ends, also after a crash. Where no lock can be made, as in a folder you can't write to, the database opens without one.
 - **The only other file the app writes is `config.toml`,** which holds settings only (see *Settings*). Even "which graph did I use last" is stored inside the database.
 
 ### The tables
@@ -599,6 +645,9 @@ page       id, graph, name, name_key, is_journal  name_key unique per graph
 block      id, uuid, page, parent, position, content, edited
 block_ref  block, page                          the reference index: links to pages
 block_link block, target uuid                   the reference index: links to blocks
+block_file block, file uuid                     the reference index: links to files
+file       id, uuid, graph, name, size, added, md5, thumbnail
+file_part  id, file, position, data             the contents, 256 KB in a row
 meta       key, value                           "this is log-vault", schema version, last graph
 block_text the search index over block.content  (FTS5)
 ```
@@ -608,9 +657,10 @@ block_text the search index over block.content  (FTS5)
 - **`id`** of a block is its row number. The other tables and the search index point at it, and the app keeps it in memory for linked references. It is never written in text or shown.
 - **`uuid`** is the block's id everywhere else (see *Block identity*): 16 bytes, with an index, so a block is found by it in one lookup.
 - **`edited`** is when a save last stored new text for the block, or made it, in seconds. A move, and the link rewrite of a page rename, do not change it. It is empty for an imported block until you edit it. Only heat uses it (see *Heat: which blocks come first*). Its index holds only the blocks with a time.
-- **`block_link`** holds the id as written in the text, not a row number. So a reference to a block that doesn't exist can be stored, and is right again when undo brings the block back.
+- **`block_link`** holds the id as written in the text, not a row number. So a reference to a block that doesn't exist can be stored, and is right again when undo brings the block back. **`block_file`** does the same for files.
+- **`auto_vacuum`** is set to *incremental* when the database is made. Without it, SQLite would keep the space of a deleted file.
 
-The schema version is 5. It changes when the tables do, and when what counts as a link does: the reference index of an older file would not match its text. There is no upgrade from another version: such a database is refused when it opens. (What you see then: the manual, *If something goes wrong*.)
+The schema version is 9. It changes when the tables do, and when what counts as a link does: the reference index of an older file would not match its text. There is no upgrade from another version: such a database is refused when it opens. (What you see then: the manual, *If something goes wrong*.)
 
 ### The search index
 `block_text` is an SQLite FTS5 table over the text of every block. It is what makes text search fast (see *Search*).
@@ -650,16 +700,17 @@ Current limit: a page's linked references are all loaded when the page opens. A 
 ## Integrity: the rules that must always hold
 
 1. A page exists only while it has non-empty text or a reference (the open page waits until you leave it).
-2. The reference index, to pages and to blocks, equals what re-reading every block's text gives.
-3. No orphans: every block is in an existing page, its parent is in the same page, every reference is written in an existing block, every page reference points at an existing page, and nothing crosses graphs. The block a `((id))` names need not exist.
+2. The reference index, to pages, blocks and files, equals what re-reading every block's text gives.
+3. No orphans: every block is in an existing page, its parent is in the same page, every reference is written in an existing block, every page reference points at an existing page, and nothing crosses graphs. What a `((id))` or a `((file:id))` names need not exist.
 4. Trees are sound: no cycles, and sibling positions are unique.
-5. Every write is one transaction. A crash leaves the old state or the new state, never half.
+5. Every write is one transaction, except adding a file (see *Files*). A crash leaves the old state or the new state, never half.
 6. Every stored page name is valid (see *References: how pages come to exist*), its key is the key of that name, and the journal flag follows the name: set for a date name, and only for one.
 7. Every name a block references has a page, found by key.
-8. No two blocks of a graph have the same UUID.
+8. No two blocks of a graph have the same UUID, and no two files.
+9. The parts of every file in the list are numbered without a gap, and add up to its size.
 
 How this is checked:
-- An integrity check re-reads the whole graph from scratch and verifies rules 1–4 and 6–8.
+- An integrity check re-reads the whole graph from scratch and verifies rules 1–4 and 6–9.
 - Debug builds run it after **every** write of pages or blocks (save, leaving a page, rename, merge, import) and stop at once if a rule is broken.
 - Tests run hundreds of random sequences of edits, renames, merges and reference changes, checking after each step.
 - Another test types, joins, pastes and undoes at random in the app with the real backend. It compares every block and its id on screen with the database at each random pause that waits for the save, at the end, and after undoing and redoing everything.
@@ -677,8 +728,8 @@ Only Logseq's file-graph *Export graph → EDN* is read (a file that starts `{:v
 file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name + blocks) ──lv-store──▶ new graph
 ```
 - **`lv-edn`** reads EDN, the data format Logseq exports. Our own reader, no dependencies. It keeps `#uuid "…"` and `#inst "…"` as written without checking them, so a broken one can't make an import fail. Nesting is limited to 1,024 levels and the reader is a loop, not recursion, so a hostile file gives an error, not a crash.
-- **`lv-import`** turns Logseq's shape into the *common shape*: a list of pages, each a name and blocks, as the editor would store them. It is pure: text in, pages out.
-- **`lv-store`** writes the common shape. It knows nothing about Logseq.
+- **`lv-import`** turns Logseq's shape into the *common shape*: a list of pages, each a name and blocks, as the editor would store them. It is pure: text in, pages out. For each link to a file it asks the app for an id, and the app looks in the folder `assets` beside the export.
+- **`lv-store`** writes the common shape, and reads and stores the files. It knows nothing about Logseq.
 
 ### What becomes what
 | In Logseq | In log-vault | Why |
@@ -694,6 +745,9 @@ file text ──lv-edn──▶ EDN value ──lv-import──▶ pages (name +
 | `NOW` at the start of a block | `DOING` | It is Logseq's other word for the same state. |
 | A block's id, `:block/id` | The same id | Block references point at it. If a file has one id twice, the first block keeps it. A missing or broken id is replaced by a new one. |
 | `((block id))` | The same text, and a block reference | See *Block references*. A reference to an empty block that was dropped points at nothing. |
+| `[text](((block id)))`, `[text]([[Page]])` | `[text]((block id))`, `[text]((Page))` | The same link in our form (see *Links with their own text*). One whose page name doesn't fit that form stays as written: plain text and a page link. |
+| `![text](../assets/tree_1798530634613_0.jpg)`, or without the `!` | `[text]((file:id))`, and the file `tree.jpg` is stored | In Logseq a file is a path; here it is a thing of its own (see *Files*). The time and number Logseq added to the name are taken off. A text that can't be one here (with `[` or `]`), or none, leaves `((file:id))`. The size of an image, `{:height 300, :width 400}`, is left out. |
+| A link to a file that is not in the folder `assets` | The same text | The message then ends `, 1 file not found`. |
 | `WAITING`, `CANCELED`, `SCHEDULED:` | The same text | log-vault doesn't understand these yet. |
 | Empty blocks without children | Dropped | Logseq leaves many behind. |
 | Page name that is not allowed here (`[[`, `]]`, `[` first, `]` last), also inside a property value | Its `[` `]` become `(` `)`; a line break becomes a space | A name that is allowed, such as `a]b`, is kept as written. |
@@ -718,7 +772,10 @@ Logseq allows a block's text to contain a line starting with `- `. In log-vault'
 - Into an existing database, a name in use is refused on the form, before anything is written.
 - With no database yet, the export is read *before* the database is created. A file that can't be imported creates nothing.
 - Into an existing database, the whole import is one transaction, like every write. If anything fails, the database is exactly as before: it opens, and a message says `Import failed: …`.
-- The import reads the export file and writes nothing else outside the database.
+- The files are in that transaction too. So an import with many big files needs up to twice their size on the disk while it runs, and never leaves half of them behind.
+- Each file is stored once, however many blocks link to it. Two files with the same contents stay two: an import asks nothing.
+- A file counts as added on the day it was last changed, so an import makes no file fresh (see *Heat*).
+- The import reads the export file and the files it links to, and writes nothing else outside the database. A path that leads out of `assets` is not followed.
 
 ---
 
@@ -732,7 +789,8 @@ How to use it: `docs/manual.md`, *Search*.
 - **Block text** goes through the search index. Every word of 3 or more characters is looked up there; shorter words then narrow the result by plain comparison.
 - **The index is always read first,** then only the blocks it found. The query fixes that order: left to itself, SQLite went through every block and asked the index about each, 18 seconds instead of 1 ms in a graph of 55,000 blocks.
 - **No search syntax:** each word is quoted before it reaches the index.
-- **Order of text results:** blocks holding the words as typed, side by side; then the index's own ranking; a tie goes to journals, newest first.
+- **File names** are matched without an index, as page names are. A block is found if one of its files has every word in its name, in any order. At least one word needs 3 characters here too. In a file name, only English letters match in any case.
+- **Order of text results:** blocks found by the name of a file, the last added first; then blocks holding the words as typed, side by side; then the index's own ranking; a tie goes to journals, newest first.
 
 ### Results a few at a time
 3 pages and 5 text results are shown. The backend looks up one more of each, only to know whether a `↓ more` row is needed. `Enter` on that row asks for a longer list; the choice moves to the first new result.
@@ -773,6 +831,14 @@ After a typed character, Backspace or Delete, the editor asks for the link being
 - When every block was searched and none fits, there is no list, so `Enter` makes a new block as always.
 - The chosen block shows its text at once, before the save.
 
+**Both.** For `[text]((`, pages and blocks. Page names come first, marked `page`: 3 of 6 rows, or more when there are fewer than 3 blocks. With nothing typed, they are the pages opened last (in the Mac app, the recent pages) and the hottest blocks. There is no `+ New page` row: type the name and close it with `))`. The hint row is as for blocks. `[text]((file:` offers files.
+
+**Files.** For `((file:`, files whose name has every word typed after it, in any order and any case. Each row is the name and, dim, the day the file was added.
+
+- There are few files, so all of them are compared, from the first letter on. There is no hint row.
+- Names that hold the words as typed come first, then the hottest (see *Heat*), then the file added last. With nothing typed, that is simply the hottest files. One without heat can be offered too, last.
+- When no file fits, there is no list.
+
 ### Heat: which blocks come first
 The search index can't look up 1 or 2 characters, so without a longer word only **hot** blocks are offered.
 
@@ -789,10 +855,11 @@ The search index can't look up 1 or 2 characters, so without a longer word only 
 - **The same heat:** the block edited last comes first, then the one made last.
 - **No heat, no offer.** An import is not an edit, so in a graph just imported only blocks that others point at are hot.
 - **An edit** is new text in log-vault. Moving a block within its page and renaming a page are not.
+- **A file has heat too:** the blocks that point at it, plus the freshness of the day it was added.
 - **It limits the search.** Only the 500 most linked blocks and the 500 edited last are compared with what you typed, each found through an index: about 7 ms in a graph of 55,000 blocks with 10,000 references.
 
 ### Choosing a suggestion
-- When there is a row to choose, `Enter` or `Tab` replaces what was typed of the link, from its `[[`, `#` or `((` to the cursor, with the whole link. A `]]` or `))` right after the cursor is replaced too. This is one undo step.
+- When there is a row to choose, `Enter` or `Tab` replaces what was typed of the link, from its `[[`, `#`, `((` or `((file:` to the cursor, with the whole link. A `]]` or `))` right after the cursor is replaced too. This is one undo step.
 - A tag is written `#name` only if that reads back as the same name; otherwise `#[[name]]`.
 - A link written with `+ New page` creates its page on save, as any typed link does, unless a page with that name in another case exists; then it links to that page.
 - A click and a paste close the list.
@@ -819,7 +886,7 @@ The open page is saved first, so opening a page takes a moment. Typing goes on m
                                                          └─────────────┘
  NAV │ Yoga │ ↑↓ choose a day · Enter edit     │ f search │ h shortcuts
 ```
-- **The bar has up to four parts,** with lines between them: the mode (`EDIT`, `NAV`, or `GRAPHS` in the graphs list), the graph, the next steps, and the search with the key for the main shortcuts. Under a popup or the search screen only the mode and the graph are shown.
+- **The bar has up to four parts,** with lines between them: the mode (`EDIT`, `NAV`, or `GRAPHS` in the graphs list), the graph, the next steps, and the search with the key for the main shortcuts. Under a popup, the search screen or the files list only the mode and the graph are shown.
 - **The next steps are up to three keys for where you are:** in the journals `↑↓ choose a day · Enter edit`, in the page `Enter edit · ←→ lists`, while you write `Enter new block · Esc move around`.
 - **How to search is shown in EDIT, NAV and the graphs list,** but not while a graph name is typed.
 - **`h` opens the main shortcuts of the mode** in place of the next steps, in NAV and in the graphs list.

@@ -16,6 +16,11 @@ pub const SCENARIOS: &[(&str, &str, &str)] = &[
         "options_errors",
         "a_logseq_database_export_is_refused",
     ),
+    (
+        "Import from Logseq",
+        "graphs_import",
+        "an_import_brings_files",
+    ),
     // What is where on the screen, and the one mode key.
     ("Editor", "moving_search_mouse", "moving_around_nav_mode"),
     ("Editor", "moving_search_mouse", "the_bottom_bar"),
@@ -51,6 +56,7 @@ pub const SCENARIOS: &[(&str, &str, &str)] = &[
         "more_results_and_long_blocks",
     ),
     ("Graphs list", "graphs_import", "graphs_list"),
+    ("Files list", "graphs_import", "files_list"),
     ("Rename and merge", "tasks_pages", "rename_and_merge"),
     ("Rename and merge", "tasks_pages", "names_that_are_refused"),
     (
@@ -104,6 +110,26 @@ pub const SCENARIOS: &[(&str, &str, &str)] = &[
         "Writing (EDIT mode)",
         "start_writing",
         "where_the_cursor_is_and_undo",
+    ),
+    (
+        "Writing (EDIT mode)",
+        "start_writing",
+        "enter_goes_up_from_an_empty_block",
+    ),
+    (
+        "Writing (EDIT mode)",
+        "start_writing",
+        "enter_in_an_empty_block_beside_others",
+    ),
+    (
+        "Writing (EDIT mode)",
+        "start_writing",
+        "enter_goes_up_whatever_happens_around_it",
+    ),
+    (
+        "Writing (EDIT mode)",
+        "start_writing",
+        "enter_goes_up_inside_a_box",
     ),
     ("Options", "options_errors", "options"),
     ("Options", "options_errors", "options_change_the_look"),

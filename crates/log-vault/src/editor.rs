@@ -1,14 +1,15 @@
 //! The editor screen's state: the two lists, page area, modes, popups.
 
 use std::collections::{HashMap, HashSet};
+use std::mem::discriminant;
 use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
 use lv_core::{
     Block, LinkForm, STATES, Uuid, block_ref_text, is_journal_name, is_valid_name, journal_date,
-    moved, name_key, next_state, parent, state_index, state_of, tree, typed_link,
+    moved, name_key, parent, state_index, state_of, tree, typed_link,
 };
-use lv_store::{BlockOffers, Error, GraphInfo, Id, PageInfo};
+use lv_store::{BlockOffers, Error, FileInfo, GraphInfo, Id, PageInfo};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -17,14 +18,21 @@ use ratatui::layout::{Margin, Position, Rect};
 use crate::backend::{Effect, LinkedData, Lists, PageData, Reply, Session, View};
 use crate::config::{Config, KeyBind, KeySet, Wrap};
 use crate::desktop::Work;
+use crate::files::{self, FileList};
 use crate::history::{History, Kind, Place};
 use crate::input::LineInput;
 use crate::links::{
-    Link, LinkRow, Shown, Targets, link_at, link_near, link_rows, offered, rows_in_view,
+    Drawn, Link, LinkRow, Shown, Targets, link_at, link_near, link_rows, offered, rows_in_view,
 };
 use crate::outline::{self, Row, line_of, position_at, screen_lines, text_line, width};
 use crate::search::{Action, Search, find_all};
 use crate::suggest::{MAX_OFFERS, Offers, Suggest};
+
+/// Said for the task key while task tracking is off.
+pub const TASKS_OFF: &str = "Task tracking is off";
+
+/// Said when a page is renamed to the name it has.
+pub const CURRENT_NAME: &str = "That is the current name";
 
 /// Ticks (100 ms each) without typing before an automatic save.
 pub const SAVE_AFTER_TICKS: usize = 8;
@@ -50,7 +58,8 @@ const WHEEL_LINES: usize = 3;
 /// the text in it: the borders, the marker, the kind of link and the gaps.
 const LINK_BOX_WIDTH: u16 = 60;
 const LINK_BOX_SIDES: usize = 12;
-const STALE: &str = "Nothing to undo: this page was changed from another page";
+/// What the first undo with nothing to undo says on such a page.
+pub const STALE: &str = "Nothing to undo: this page was changed from another page";
 
 /// The three columns of the screen. The right one holds two boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +282,8 @@ pub struct Editor {
     pub popup: Option<Popup>,
     /// The search screen, when it is open.
     pub search: Option<Search>,
+    /// The files list, when it is open.
+    pub files: Option<FileList>,
     /// Page names offered for the link being typed.
     pub suggest: Option<Suggest>,
     /// Counts the questions sent for search and suggestions, to tell their answers apart.
@@ -342,6 +353,7 @@ impl Editor {
             mode: Mode::Edit,
             popup: None,
             search: None,
+            files: None,
             suggest: None,
             asked: 0,
             jump: None,
@@ -603,7 +615,7 @@ impl Editor {
     pub fn is_finished(&self, section: usize, row: usize) -> bool {
         self.tasks
             && !self.is_editing(section, row)
-            && state_of(&self.sections[section].rows[row].text) == Some("DONE")
+            && state_of(&self.block(section, row).text) == Some("DONE")
     }
 
     /// Tells the backend which rows of the lists are in view, if that changed.
@@ -635,7 +647,13 @@ impl Editor {
 
     /// The block with the cursor.
     fn row(&self) -> &Row {
-        &self.sections[self.cursor.section].rows[self.cursor.row]
+        self.block(self.cursor.section, self.cursor.row)
+    }
+
+    /// A block by its place on the page. A place that doesn't exist is a bug.
+    /// It stops the app here, so that no change reaches the wrong block.
+    pub(crate) fn block(&self, section: usize, row: usize) -> &Row {
+        &self.sections[section].rows[row]
     }
 
     /// The selected part of the cursor's block, if any.
@@ -657,8 +675,7 @@ impl Editor {
     /// How deep a block is drawn: its depth, under the blocks above its box.
     #[must_use]
     pub fn drawn_depth(&self, section: usize, row: usize) -> usize {
-        let section = &self.sections[section];
-        section.above.len() + section.rows[row].depth
+        self.sections[section].above.len() + self.block(section, row).depth
     }
 
     /// Whether a block is being edited: EDIT mode, with the cursor in it.
@@ -669,15 +686,15 @@ impl Editor {
         matches!(self.mode, Mode::Edit) && (section, row) == (self.cursor.section, self.cursor.row)
     }
 
-    /// The part `line` of a block's text as it is drawn. The block being
-    /// edited is drawn as it is stored.
+    /// The part `line` of a block's text as it is drawn: of its stored text
+    /// while it is edited, else of [`Drawn`].
     #[must_use]
     pub fn shown(&self, section: usize, row: usize, line: Range<usize>) -> Shown {
-        let text = &self.sections[section].rows[row].text;
+        let text = &self.block(section, row).text;
         if self.is_editing(section, row) {
             Shown::as_stored(&text[line])
         } else {
-            Shown::new(text, line, &self.targets)
+            Drawn::new(text).row(line, &self.targets)
         }
     }
 
@@ -703,7 +720,7 @@ impl Editor {
     /// The screen lines of the block with the cursor, or of the block the
     /// cursor is about to enter.
     fn cursor_lines(&self, section: usize, row: usize, page_width: u16) -> Vec<Range<usize>> {
-        let text = &self.sections[section].rows[row].text;
+        let text = &self.block(section, row).text;
         let (_, room) = Self::text_room(page_width, self.drawn_depth(section, row));
         screen_lines(text, room, self.wrap.focused_block)
     }
@@ -724,13 +741,23 @@ impl Editor {
             doc.extend((0..s.above.len()).map(|level| DocLine::Above { section, level }));
             for (row, block) in s.rows.iter().enumerate() {
                 let (_, room) = Self::text_room(page_width, self.drawn_depth(section, row));
-                let lines = screen_lines(&block.text, room, self.wraps(section, row)).into_iter();
-                doc.extend(lines.enumerate().map(|(line, range)| DocLine::Text {
-                    section,
-                    row,
-                    line,
-                    range,
-                }));
+                let wraps = self.wraps(section, row);
+                let lines = if self.is_editing(section, row) {
+                    screen_lines(&block.text, room, wraps)
+                } else {
+                    screen_lines(&Drawn::new(&block.text).text, room, wraps)
+                };
+                doc.extend(
+                    lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(line, range)| DocLine::Text {
+                            section,
+                            row,
+                            line,
+                            range,
+                        }),
+                );
             }
             doc.push(DocLine::Bottom(section));
             if section == 0 && !self.children.is_empty() {
@@ -991,7 +1018,7 @@ impl Editor {
     /// Opens a block view. Input waits for the reply.
     fn open_block(&mut self, block: Uuid, fx: &mut Vec<Work>) {
         // The block of a block view is open already.
-        if self.block_view && self.sections[0].rows[0].id == block {
+        if self.block_view && self.block(0, 0).id == block {
             self.set_alert("This block is already open".into());
             return;
         }
@@ -1009,7 +1036,7 @@ impl Editor {
 
     /// Opens the block view of a block on screen.
     fn open_row(&mut self, section: usize, row: usize, fx: &mut Vec<Work>) {
-        let block = &self.sections[section].rows[row];
+        let block = self.block(section, row);
         if block.text.trim().is_empty() {
             self.set_alert("An empty block can't be opened".into());
             return;
@@ -1024,7 +1051,7 @@ impl Editor {
             return;
         };
         let source = source.clone();
-        self.jump = Some((self.sections[section].rows[0].id, String::new()));
+        self.jump = Some((self.block(section, 0).id, String::new()));
         self.go(source, remember, fx);
     }
 
@@ -1156,6 +1183,9 @@ impl Editor {
         } else if let Some(search) = &mut self.search {
             let action = search.key(key);
             self.searched(action, fx);
+        } else if let Some(files) = &mut self.files {
+            let action = files.key(key);
+            self.listed(action, fx);
         } else if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
             self.fullscreen = !self.fullscreen;
         } else if key.code == KeyCode::Char('h') && key.modifiers.is_empty() && self.takes_h() {
@@ -1220,17 +1250,11 @@ impl Editor {
     /// cursor stays on its character.
     fn next_task_state(&mut self) {
         if !self.tasks {
-            self.set_alert("Task tracking is off".into());
+            self.set_alert(TASKS_OFF.into());
             return;
         }
-        let (range, new) = next_state(&self.row().text);
-        self.edit(Kind::Structure, |rows, cursor| {
-            rows[cursor.row].text.replace_range(range.clone(), &new);
-            if cursor.at >= range.end {
-                cursor.at = cursor.at - range.len() + new.len();
-            } else if cursor.at > range.start {
-                cursor.at = cursor.at.min(range.start + new.len());
-            }
+        self.edit_text(Kind::Structure, |text, at| {
+            *at = outline::next_task(text, *at);
         });
     }
 
@@ -1242,15 +1266,16 @@ impl Editor {
         };
         let query = typed.name.trim().to_string();
         self.asked += 1;
-        let block = typed.form == LinkForm::Block;
+        let form = typed.form;
         // No page name typed yet: the pages opened last. Else the old rows
         // stay until the answer comes, so the list doesn't flicker.
-        let ask = block || !query.is_empty();
+        let ask = form.close() == "))" || !query.is_empty();
         let offers = match self.suggest.take() {
             _ if !ask => Offers::Pages(self.recent.clone()),
-            Some(old) if block == (old.typed.form == LinkForm::Block) => old.offers,
-            _ if block => Offers::Blocks(BlockOffers::default()),
-            _ => Offers::Pages(Vec::new()),
+            Some(old) if discriminant(&old.offers) == discriminant(&Offers::none(form)) => {
+                old.offers
+            }
+            _ => Offers::none(form),
         };
         self.suggest = Some(Suggest {
             typed,
@@ -1260,11 +1285,17 @@ impl Editor {
         });
         if ask {
             let id = self.asked;
-            fx.push(Work::App(if block {
-                let inside = self.row().id;
-                Effect::SuggestBlocks { id, query, inside }
-            } else {
-                Effect::Suggest { id, query }
+            let inside = self.row().id;
+            fx.push(Work::App(match form {
+                LinkForm::Block => Effect::SuggestBlocks { id, query, inside },
+                LinkForm::File => Effect::SuggestFiles { id, query },
+                LinkForm::Labelled => Effect::SuggestTargets {
+                    id,
+                    query,
+                    inside,
+                    recent: self.recent.clone(),
+                },
+                _ => Effect::Suggest { id, query },
             }));
         }
     }
@@ -1285,20 +1316,76 @@ impl Editor {
         let close = suggest.typed.form.close();
         let closed = text[at..].starts_with(close);
         let end = if closed { at + close.len() } else { at };
-        self.edit(Kind::Structure, |rows, cursor| {
-            rows[cursor.row].text.replace_range(start..end, &link);
-            cursor.at = start + link.len();
+        self.edit_text(Kind::Structure, |text, at| {
+            text.replace_range(start..end, &link);
+            *at = start + link.len();
         });
         // Its text is known, so it needn't wait for the next save to show.
-        if let Offers::Blocks(mut found) = suggest.offers {
-            let hit = found.blocks.swap_remove(suggest.selected);
-            self.targets.insert(hit.block, hit.content);
+        match suggest.offers {
+            Offers::Pages(_) => {}
+            Offers::Blocks(found) => self.now_shown(found, suggest.selected),
+            Offers::Targets(names, found) => {
+                if let Some(block) = suggest.selected.checked_sub(names.len()) {
+                    self.now_shown(found, block);
+                }
+            }
+            Offers::Files(mut files) => {
+                let file = files.swap_remove(suggest.selected);
+                self.targets.insert(file.id, file.name);
+            }
         }
+    }
+
+    /// The block that was chosen shows its text in the reference at once.
+    fn now_shown(&mut self, mut found: BlockOffers, chosen: usize) {
+        let hit = found.blocks.swap_remove(chosen);
+        self.targets.insert(hit.block, hit.content);
     }
 
     // ---- Search --------------------------------------------------------
 
     /// Does what a key on the search screen asked for.
+    /// Whether the search screen or the files list is over the page.
+    pub(crate) fn is_covered(&self) -> bool {
+        self.search.is_some() || self.files.is_some()
+    }
+
+    /// Does what a key in the files list asked for.
+    fn listed(&mut self, action: files::Action, fx: &mut Vec<Work>) {
+        match action {
+            files::Action::Nothing => {}
+            files::Action::Close => self.files = None,
+            files::Action::Find(name) => {
+                self.files = None;
+                let action = self.search.insert(Search::default()).paste(&name);
+                self.searched(action, fx);
+            }
+            files::Action::Delete(id) => {
+                fx.push(Work::App(Effect::DeleteFile { id }));
+                self.loading = true;
+            }
+        }
+    }
+
+    /// The files that are there now. References to a deleted one are drawn as
+    /// they are written from here on.
+    fn set_files(&mut self, files: Vec<FileInfo>, deleted: Option<Uuid>) {
+        self.loading = false;
+        let Some(list) = &mut self.files else {
+            self.files = Some(FileList::new(files));
+            return;
+        };
+        let gone = list.files.iter().find(|file| Some(file.id) == deleted);
+        let alert = gone.map(|file| format!("Deleted \"{}\"", file.name));
+        list.receive(files);
+        if let Some(id) = deleted {
+            self.targets.remove(&id);
+        }
+        if let Some(alert) = alert {
+            self.set_alert(alert);
+        }
+    }
+
     fn searched(&mut self, action: Action, fx: &mut Vec<Work>) {
         match action {
             Action::Nothing => {}
@@ -1341,13 +1428,11 @@ impl Editor {
         }
         self.settle();
         let rows = &self.sections[0].rows;
-        let Some(row) = rows.iter().position(|r| r.id == block) else {
+        let Some((row, found)) = rows.iter().enumerate().find(|(_, r)| r.id == block) else {
             return;
         };
         let words: Vec<&str> = query.split_whitespace().collect();
-        let at = find_all(&rows[row].text, &words)
-            .first()
-            .map_or(0, |m| m.start);
+        let at = find_all(&found.text, &words).first().map_or(0, |m| m.start);
         self.cursor = Place {
             section: 0,
             row,
@@ -1425,10 +1510,12 @@ impl Editor {
             // Shift+Enter from Enter, so Alt+Enter and Ctrl-J do the same.
             KeyCode::Enter if shift || alt => self.insert("\n"),
             KeyCode::Char('j') if ctrl => self.insert("\n"),
-            KeyCode::Enter => self.edit(Kind::Structure, |rows, cursor| {
-                cursor.row = outline::open_below(rows, cursor.row);
-                cursor.at = 0;
-            }),
+            KeyCode::Enter => {
+                self.delete_selection();
+                self.edit(Kind::Structure, |rows, cursor| {
+                    (cursor.row, cursor.at) = outline::enter(rows, cursor.row, cursor.at);
+                });
+            }
             // Only when the block can move: nothing changed is nothing to save.
             KeyCode::Tab | KeyCode::BackTab => {
                 let Place { section, row, .. } = self.cursor;
@@ -1492,11 +1579,18 @@ impl Editor {
         }
     }
 
+    /// Changes only the text of the cursor's block, and the cursor's place in it.
+    fn edit_text(&mut self, kind: Kind, change: impl FnOnce(&mut String, &mut usize)) {
+        self.edit(kind, |rows, cursor| {
+            change(&mut rows[cursor.row].text, &mut cursor.at);
+        });
+    }
+
     fn delete(&mut self, range: Range<usize>) {
         if !range.is_empty() {
-            self.edit(Kind::Deleting, |rows, cursor| {
-                rows[cursor.row].text.replace_range(range.clone(), "");
-                cursor.at = range.start;
+            self.edit_text(Kind::Deleting, |text, at| {
+                text.replace_range(range.clone(), "");
+                *at = range.start;
             });
         }
     }
@@ -1517,9 +1611,9 @@ impl Editor {
                 (cursor.row, cursor.at) = outline::marker(rows, cursor.row, cursor.at);
             });
         } else {
-            self.edit(Kind::Typing, |rows, cursor| {
-                rows[cursor.row].text.insert(cursor.at, c);
-                cursor.at += c.len_utf8();
+            self.edit_text(Kind::Typing, |text, at| {
+                text.insert(*at, c);
+                *at += c.len_utf8();
             });
         }
     }
@@ -1623,6 +1717,7 @@ impl Editor {
             (false, _) => None,
         };
         let Place { section, row, at } = self.cursor;
+        // Not `block()`: that borrows all of `self`, and the cursor changes here.
         let text = &self.sections[section].rows[row].text;
         let lines = self.cursor_lines(section, row, page_width);
         let line = line_of(&lines, at);
@@ -1648,7 +1743,7 @@ impl Editor {
                 } else if self.other_block(down, fx) {
                     // The same column, on the nearest line of that block.
                     let Place { section, row, .. } = self.cursor;
-                    let text = &self.sections[section].rows[row].text;
+                    let text = &self.block(section, row).text;
                     let lines = self.cursor_lines(section, row, page_width);
                     let line = if down { 0 } else { lines.len() - 1 };
                     self.cursor.at = position_at(text, &lines, line, x);
@@ -1737,6 +1832,10 @@ impl Editor {
                     error: None,
                 };
                 self.journals_top = 0;
+            }
+            KeyCode::Char('l') => {
+                fx.push(Work::App(Effect::Files));
+                self.loading = true;
             }
             KeyCode::Char('r') if is_journal_name(&self.page) => {
                 self.set_alert(Error::JournalRename.to_string());
@@ -1844,7 +1943,7 @@ impl Editor {
                 } else if is_journal_name(&new) {
                     Some(Error::DateName.to_string())
                 } else if new == self.page {
-                    Some("That is the current name".to_string())
+                    Some(CURRENT_NAME.to_string())
                 } else {
                     None
                 };
@@ -1899,7 +1998,7 @@ impl Editor {
     // ---- Mouse ---------------------------------------------------------
 
     pub fn mouse(&mut self, mouse: MouseEvent, size: (u16, u16), fx: &mut Vec<Work>) {
-        if self.loading || self.search.is_some() {
+        if self.loading || self.is_covered() {
             return;
         }
         if let Some(links) = self.link_box(size) {
@@ -2034,43 +2133,43 @@ impl Editor {
     fn link_under(&self, mouse: MouseEvent, page: Rect) -> Option<(String, Link)> {
         let clicked = self.top + usize::from(mouse.row - page.y);
         let column = usize::from(mouse.column - page.x);
-        // The text of the block, the part of it on this row, the column where
-        // that part starts, and how far it is scrolled sideways.
-        let (text, part, start, scrolled) = match self.doc(page.width).into_iter().nth(clicked)? {
-            DocLine::Text {
-                section,
-                row,
-                range,
-                ..
-            } => {
-                let depth = self.drawn_depth(section, row);
-                let start = Self::text_room(page.width, depth).0 + MARKER;
-                let scrolled = if self.is_editing(section, row) {
-                    self.hscroll
-                } else {
-                    0
-                };
-                let text = &self.sections[section].rows[row].text;
-                (text, range, start, scrolled)
-            }
-            DocLine::Above { section, level } => {
-                let (first, _) = self.above_line(section, level);
-                let start = Self::text_room(page.width, level).0;
-                (
-                    &self.sections[section].above[level].1,
-                    0..first.len(),
-                    start,
-                    0,
-                )
-            }
-            _ => return None,
-        };
-        let shown = &text[part.clone()];
+        // The text of the block, what is drawn of it, the part of that on this
+        // row, the column where it starts, and how far it is scrolled sideways.
+        let (text, drawn, part, start, scrolled) =
+            match self.doc(page.width).into_iter().nth(clicked)? {
+                DocLine::Text {
+                    section,
+                    row,
+                    range,
+                    ..
+                } => {
+                    let depth = self.drawn_depth(section, row);
+                    let start = Self::text_room(page.width, depth).0 + MARKER;
+                    let text = &self.block(section, row).text;
+                    if self.is_editing(section, row) {
+                        (text, None, range, start, self.hscroll)
+                    } else {
+                        (text, Some(Drawn::new(text)), range, start, 0)
+                    }
+                }
+                DocLine::Above { section, level } => {
+                    let (first, _) = self.above_line(section, level);
+                    let start = Self::text_room(page.width, level).0;
+                    let drawn = Drawn::new(first);
+                    let part = 0..drawn.text.len();
+                    let text = &self.sections[section].above[level].1;
+                    (text, Some(drawn), part, start, 0)
+                }
+                _ => return None,
+            };
+        let shown = drawn.as_ref().map_or(text.as_str(), |drawn| &drawn.text);
+        let shown = &shown[part.clone()];
         let x = column.checked_sub(usize::from(TEXT_INDENT) + start)? + scrolled;
         if x >= width(shown) {
             return None;
         }
-        let link = link_at(text, part.start + byte_at(shown, x))?;
+        let at = part.start + byte_at(shown, x);
+        let link = link_at(text, drawn.map_or(at, |drawn| drawn.stored(at)))?;
         Some((text.clone(), link))
     }
 
@@ -2111,7 +2210,7 @@ impl Editor {
             }
             _ => return,
         };
-        let text = &self.sections[section].rows[row].text;
+        let text = &self.block(section, row).text;
         let (indent, room) = Self::text_room(width, self.drawn_depth(section, row));
         let text_x = usize::from(TEXT_INDENT) + indent + MARKER;
         // The `- ` of a block opens the block alone.
@@ -2119,14 +2218,16 @@ impl Editor {
             self.open_row(section, row, fx);
             return;
         }
-        let scrolled = if self.is_editing(section, row) {
-            self.hscroll
+        let x = column.saturating_sub(text_x);
+        let wraps = self.wraps(section, row);
+        let at = if self.is_editing(section, row) {
+            let lines = screen_lines(text, room, wraps);
+            position_at(text, &lines, line, x + self.hscroll)
         } else {
-            0
+            let drawn = Drawn::new(text);
+            let lines = screen_lines(&drawn.text, room, wraps);
+            drawn.stored(position_at(&drawn.text, &lines, line, x))
         };
-        let x = column.saturating_sub(text_x) + scrolled;
-        let lines = screen_lines(text, room, self.wraps(section, row));
-        let at = position_at(text, &lines, line, x);
         self.settle();
         self.focus_section(section, fx);
         self.cursor = Place { section, row, at };
@@ -2163,7 +2264,7 @@ impl Editor {
     /// The screen row that is being typed in, if it is in the page or the
     /// graphs list.
     pub(crate) fn typing_row(&self, size: (u16, u16)) -> Option<u16> {
-        if self.popup.is_some() || self.search.is_some() {
+        if self.popup.is_some() || self.is_covered() {
             return None;
         }
         let regions = self.regions(size);
@@ -2200,7 +2301,7 @@ impl Editor {
         }
 
         // Only a block that doesn't wrap scrolls sideways.
-        let block = &self.sections[section].rows[row];
+        let block = self.block(section, row);
         let (_, room) = Self::text_room(regions.page.width, self.drawn_depth(section, row));
         let x = width(&block.text[lines[line].start..at]);
         if self.wrap.focused_block {
@@ -2272,6 +2373,7 @@ impl Editor {
         match reply {
             Reply::Lists(lists) => self.set_lists(lists),
             Reply::Graphs(graphs) => self.set_graphs(graphs),
+            Reply::Files { files, deleted } => self.set_files(files, deleted),
             Reply::Found { id, found } => {
                 if let Some(search) = &mut self.search {
                     search.receive(id, found);

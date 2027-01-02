@@ -1,10 +1,13 @@
 //! Logseq's file-graph "Export graph → EDN": `{:version 1 :blocks (…)}`.
 //! See docs/concepts.md, "Import".
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use lv_core::{
-    Block, Uuid, is_journal_name, is_valid_name, map_refs, name_key, ref_spans, stored_form,
+    Block, Uuid, block_refs, file_ref_text, file_refs, is_journal_name, is_valid_name, map_refs,
+    name_key, ref_spans, stored_form, with_label,
 };
 use lv_edn::Value;
 
@@ -63,6 +66,10 @@ pub fn read(text: &str) -> Result<Imported, ImportError> {
             })
             .unwrap_or(block.content),
         });
+        let blocks = blocks.map(|block| Block {
+            content: links_with_text(block.content),
+            ..block
+        });
         // Pages that end up with one name become one page, in file order.
         let at = *position.entry(name.clone()).or_insert(pages.len());
         if at == pages.len() {
@@ -85,6 +92,142 @@ pub fn read(text: &str) -> Result<Imported, ImportError> {
         }
     }
     Ok(Imported { pages, skipped })
+}
+
+/// Logseq writes a link with its own text as `[text](((id)))` or
+/// `[text]([[page]])`. Here it is `[text]((id))` and `[text]((page))`.
+fn links_with_text(mut content: String) -> String {
+    let blocks = block_refs(&content).into_iter().map(|link| link.range);
+    let pages = ref_spans(&content).into_iter().map(|link| link.range);
+    let mut links: Vec<Range<usize>> = blocks.chain(pages).collect();
+    // From the end, so that the places before a change stay right.
+    links.sort_by_key(|link| Reverse(link.start));
+    for link in links {
+        let Some((start, label)) = label_before(&content[..link.start]) else {
+            continue;
+        };
+        if !content[link.end..].starts_with(')') {
+            continue;
+        }
+        if let Some(new) = with_label(&content[link.clone()], label) {
+            content.replace_range(start..=link.end, &new);
+        }
+    }
+    content
+}
+
+/// The `[text](` that `before` ends with: where it starts, and the text. Not
+/// that of an image, `![text](`.
+fn label_before(before: &str) -> Option<(usize, &str)> {
+    let before = before.strip_suffix("](")?;
+    let start = before.rfind('[')?;
+    let label = &before[start + 1..];
+    (!label.trim().is_empty() && !before[..start].ends_with('!')).then_some((start, label))
+}
+
+/// Logseq keeps files in the folder `assets` of a graph and links to them by
+/// path: `![text](../assets/tree_1798530634613_0.jpg)`, without the `!` for
+/// most that are not images. Here a file is not a path but a thing of its
+/// own, so each such link becomes a reference: `[text]((file:id))`.
+///
+/// `file` gives the id of the file at a path inside `assets`, or `None` if
+/// there is no such file. Then the link stays as it is written.
+pub fn link_files(pages: &mut [ImportedPage], mut file: impl FnMut(&str) -> Option<Uuid>) {
+    for block in pages.iter_mut().flat_map(|page| &mut page.blocks) {
+        // From the end, so that the places before a change stay right.
+        let mut end = block.content.len();
+        while let Some(at) = block.content[..end].rfind(ASSET_OPEN) {
+            end = at;
+            let Some(link) = asset_link(&block.content, at) else {
+                continue;
+            };
+            // In code nothing is a link. The rule for that is the core's.
+            let linked = |id: Uuid| {
+                let target = file_ref_text(id);
+                let new = with_label(&target, link.text).unwrap_or(target);
+                let mut content = block.content.clone();
+                content.replace_range(link.range.clone(), &new);
+                let start = link.range.start;
+                let read = file_refs(&content).iter().any(|f| f.range.start == start);
+                read.then_some(content)
+            };
+            if linked(Uuid::nil()).is_some()
+                && let Some(content) = file(link.path).and_then(linked)
+            {
+                end = link.range.start;
+                block.content = content;
+            }
+        }
+    }
+}
+
+/// The middle of a link to a file: the end of its text, and the start of its
+/// path. Pages are files in a folder beside `assets`.
+const ASSET_OPEN: &str = "](../assets/";
+
+/// A link to a file, as Logseq writes it.
+struct AssetLink<'a> {
+    /// The whole link, with its `!` and the size of an image.
+    range: Range<usize>,
+    text: &'a str,
+    /// Inside the folder `assets`.
+    path: &'a str,
+}
+
+/// The link whose [`ASSET_OPEN`] is at `at`. Brackets in its text and in its
+/// path come in pairs. `None` if it has no start or no end on its line, or
+/// if the path leads out of `assets`.
+fn asset_link(content: &str, at: usize) -> Option<AssetLink<'_>> {
+    let line = content[..at].rfind('\n').map_or(0, |end| end + 1);
+    let mut open = 1;
+    let start = content[line..at].rfind(|c| {
+        open += match c {
+            ']' => 1,
+            '[' => -1,
+            _ => 0,
+        };
+        open == 0
+    })? + line;
+    let path_start = at + ASSET_OPEN.len();
+    let mut open = 1;
+    let path_len = content[path_start..].find(|c| {
+        open += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        open == 0 || c == '\n'
+    })?;
+    let path = &content[path_start..path_start + path_len];
+    let inside = path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+    let after = content[path_start + path_len..].strip_prefix(')')?;
+    // An image that was resized: `{:height 300, :width 400}`.
+    let sized = after.starts_with("{:height ") || after.starts_with("{:width ");
+    let size = if sized { after.find('}')? + 1 } else { 0 };
+    let image = content[..start].ends_with('!');
+    inside.then(|| AssetLink {
+        range: start - usize::from(image)..path_start + path_len + 1 + size,
+        text: &content[start + 1..at],
+        path,
+    })
+}
+
+/// The name a file had before Logseq put it into `assets`, where it added the
+/// time and a number: `tree_1798530634613_0.jpg` was `tree.jpg`.
+#[must_use]
+pub fn file_name(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let (stem, end) = name.rfind('.').map_or((name, ""), |dot| name.split_at(dot));
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = stem.rsplitn(3, '_');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(number), Some(time), Some(first))
+            if digits(number) && digits(time) && time.len() == 13 && !first.is_empty() =>
+        {
+            format!("{first}{end}")
+        }
+        _ => name.to_string(),
+    }
 }
 
 /// The final name of every page and reference of an export.

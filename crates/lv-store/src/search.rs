@@ -1,10 +1,11 @@
 //! Text search over every block of a graph, through the search index.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use rusqlite::types::Value;
 
-use lv_core::{Uuid, name_key};
+use lv_core::{STATES, Uuid, file_refs, name_key, state_index};
 
 use crate::{Db, Id, PageInfo, Result};
 
@@ -17,7 +18,11 @@ pub struct TextHit {
     pub block: Uuid,
     /// The page the block is on.
     pub page: PageInfo,
+    /// Its text, to show: see [`Db::text_to_read`].
     pub content: String,
+    /// The files its text points at, each once, with their names. A file that
+    /// is gone is left out.
+    pub files: Vec<(Uuid, String)>,
 }
 
 /// Blocks to choose from.
@@ -32,9 +37,9 @@ pub struct BlockOffers {
 /// last, can be hot. No other block is looked at.
 const HOT: usize = 500;
 
-/// What a block's last edit adds to its heat: up to so many days ago, this
+/// What a block's last edit, or the day a file was added, adds to its heat: up to so many days ago, this
 /// much. The first that fits counts.
-const FRESHNESS: [(u32, u32); 3] = [(1, 3), (7, 2), (30, 1)];
+pub(crate) const FRESHNESS: [(u32, u32); 3] = [(1, 3), (7, 2), (30, 1)];
 
 /// Whether the index can look up `word`.
 fn is_indexed(word: &str) -> bool {
@@ -90,6 +95,38 @@ impl Db {
         Ok(names.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Up to `limit` pages that were written in or linked to last, the latest
+    /// first. Only the [`HOT`] blocks edited last are looked at. Journals and
+    /// the task states are left out.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn recent_pages(&self, graph: Id, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH late AS (
+                 SELECT b.id, b.page_id, b.edited
+                 FROM block b CROSS JOIN page p ON p.id = b.page_id
+                 WHERE b.edited IS NOT NULL AND p.graph_id = ?1
+                 ORDER BY b.edited DESC LIMIT {HOT}
+             ),
+             named AS (
+                 SELECT page_id, edited FROM late
+                 UNION ALL
+                 SELECT r.page_id, l.edited FROM late l JOIN block_ref r ON r.block_id = l.id
+             )
+             SELECT p.name FROM named n JOIN page p ON p.id = n.page_id
+             WHERE NOT p.is_journal
+             GROUP BY p.id ORDER BY max(n.edited) DESC, p.name_key LIMIT ?2"
+        ))?;
+        // The states are taken out below, so ask for as many more.
+        let most = i64::try_from(limit + STATES.len()).unwrap_or(i64::MAX);
+        let names = stmt.query_map([graph, most], |r| r.get(0))?;
+        let mut names = names.collect::<rusqlite::Result<Vec<String>>>()?;
+        names.retain(|name| state_index(name).is_none());
+        names.truncate(limit);
+        Ok(names)
+    }
+
     /// Up to `limit` blocks of the graph whose text contains every word,
     /// whatever the case. Blocks that hold `phrase` (the words as typed)
     /// come first, then the best matches; ties go to journals, newest
@@ -98,6 +135,8 @@ impl Db {
     /// At least one word must have [`MIN_SEARCH_CHARS`] characters: the
     /// index finds those, and shorter words then narrow the result.
     /// Without one, nothing is found.
+    ///
+    /// Before them come the blocks that hold a file whose name has every word.
     ///
     /// # Errors
     /// Database errors.
@@ -124,8 +163,23 @@ impl Db {
             Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
         ];
         let short = words.iter().filter(|word| !is_indexed(word));
-        let short = holds_words(short, &mut values);
-        self.text_hits(&text_query(&short), values)
+        let short = holds_words("b.content", short, &mut values);
+        let in_text = self.text_hits(graph, &text_query(&short), values)?;
+
+        let mut values = vec![
+            Value::Integer(graph),
+            Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+        ];
+        let holds = holds_words("f.name", words.iter(), &mut values);
+        let mut hits = self.text_hits(graph, &file_query(&holds), values)?;
+        let first: HashSet<Uuid> = hits.iter().map(|hit| hit.block).collect();
+        hits.extend(
+            in_text
+                .into_iter()
+                .filter(|hit| !first.contains(&hit.block)),
+        );
+        hits.truncate(limit);
+        Ok(hits)
     }
 
     /// Up to `limit` blocks to choose from for the words of `query`. With a
@@ -143,15 +197,15 @@ impl Db {
                 Value::Integer(graph),
                 Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
             ];
-            let holds = holds_words(words.iter(), &mut values);
-            self.text_hits(&hot_query(&holds), values)?
+            let holds = holds_words("b.content", words.iter(), &mut values);
+            self.text_hits(graph, &hot_query(&holds), values)?
         } else {
             self.search_text(graph, &words, query, limit)?
         };
         Ok(BlockOffers { blocks, only_hot })
     }
 
-    fn text_hits(&self, sql: &str, values: Vec<Value>) -> Result<Vec<TextHit>> {
+    fn text_hits(&self, graph: Id, sql: &str, values: Vec<Value>) -> Result<Vec<TextHit>> {
         let mut stmt = self.conn.prepare(sql)?;
         let hits = stmt.query_map(rusqlite::params_from_iter(values), |r| {
             Ok(TextHit {
@@ -161,20 +215,36 @@ impl Db {
                     name: r.get(2)?,
                     is_journal: r.get(3)?,
                 },
+                files: Vec::new(),
             })
         })?;
-        Ok(hits.collect::<rusqlite::Result<_>>()?)
+        let mut hits = hits.collect::<rusqlite::Result<Vec<TextHit>>>()?;
+        for hit in &mut hits {
+            let files: Vec<Uuid> = file_refs(&hit.content).iter().map(|f| f.id).collect();
+            let mut names = self.file_names(graph, files.iter().copied())?;
+            // Taken out of the names, so each file comes once.
+            hit.files = files
+                .into_iter()
+                .filter_map(|id| names.remove_entry(&id))
+                .collect();
+            hit.content = self.text_to_read(graph, std::mem::take(&mut hit.content))?;
+        }
+        Ok(hits)
     }
 }
 
-/// The conditions that a block holds each of `words`, by plain comparison.
+/// The conditions that `column` holds each of `words`, by plain comparison.
 /// The words are added to `values`.
-fn holds_words<'a>(words: impl Iterator<Item = &'a &'a str>, values: &mut Vec<Value>) -> String {
+fn holds_words<'a>(
+    column: &str,
+    words: impl Iterator<Item = &'a &'a str>,
+    values: &mut Vec<Value>,
+) -> String {
     let mut sql = String::new();
     for word in words {
         values.push(Value::Text((*word).to_string()));
         let number = values.len();
-        write!(sql, " AND instr(lower(b.content), lower(?{number})) > 0").ok();
+        write!(sql, " AND instr(lower({column}), lower(?{number})) > 0").ok();
     }
     sql
 }
@@ -243,6 +313,19 @@ fn text_query(short: &str) -> String {
                   p.is_journal DESC, CASE WHEN p.is_journal THEN p.name END DESC,
                   p.name, b.id
          LIMIT ?4"
+    )
+}
+
+/// The query for blocks by the names of the files in them, the file added
+/// last first. `holds` has the conditions on the name.
+fn file_query(holds: &str) -> String {
+    format!(
+        "SELECT b.uuid, b.content, p.name, p.is_journal
+         FROM file f CROSS JOIN block_file l ON l.file_uuid = f.uuid
+         CROSS JOIN block b ON b.id = l.block_id
+         CROSS JOIN page p ON p.id = b.page_id
+         WHERE f.graph_id = ?1 AND p.graph_id = ?1{holds}
+         GROUP BY b.id ORDER BY max(f.id) DESC, b.id LIMIT ?2"
     )
 }
 
@@ -335,6 +418,33 @@ mod tests {
     }
 
     #[test]
+    fn recent_pages_were_written_in_or_linked_to_last() {
+        let path = std::env::temp_dir().join(format!("lv-recent-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Db::create(&path, "correct horse", "Personal").unwrap();
+        let graph = db.last_graph().unwrap().id;
+        let texts = [
+            ("Balance", "- one leg", 9),
+            ("Tree pose", "- both sides", 3),
+            ("2026-11-03", "- TODO try [[Mountain pose]]", 1),
+        ];
+        for (page, text, age) in texts {
+            db.save_page(graph, page, &parse(text), None).unwrap();
+            let sql = "UPDATE block SET edited = edited - ?1
+                       WHERE page_id = (SELECT id FROM page WHERE name = ?2)";
+            db.conn.execute(sql, (age, page)).unwrap();
+        }
+        // Neither the journal nor the task state it links to.
+        let recent = db.recent_pages(graph, 9).unwrap();
+        assert_eq!(recent, ["Mountain pose", "Tree pose", "Balance"]);
+        assert_eq!(db.recent_pages(graph, 1).unwrap(), ["Mountain pose"]);
+        let work = db.create_graph("Work").unwrap();
+        assert_eq!(db.recent_pages(work.id, 9).unwrap(), [""; 0]);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn the_hottest_blocks_are_offered() {
         let path = std::env::temp_dir().join(format!("lv-heat-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -360,7 +470,7 @@ mod tests {
         // An import is not an edit. Without links nothing in it is hot.
         let work = db.create_graph("Work").unwrap();
         let pages = [("Plan".to_string(), blocks("- plan a\n- plan b"))];
-        db.import_into(work.id, &pages).unwrap();
+        db.import_into(work.id, &pages, &[]).unwrap();
         assert_eq!(edited(&db, "plan a"), None);
         assert_eq!(offered(&db, work.id, ""), [""; 0]);
 

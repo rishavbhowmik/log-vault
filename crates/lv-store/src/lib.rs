@@ -3,7 +3,9 @@
 //! Blocks are rows. Every write is one transaction that also keeps the
 //! reference index (`block_ref`) and page lifetimes correct.
 
+mod file;
 mod integrity;
+mod lock;
 mod search;
 mod write;
 
@@ -13,6 +15,8 @@ use std::path::Path;
 use lv_core::{Block, Uuid, is_under, name_key};
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub use file::{FileInfo, NewFile, add_contents, add_file, read_file, same_file};
+pub use lock::InUse;
 pub use search::{BlockOffers, MIN_SEARCH_CHARS, TextHit};
 
 /// The number of a row, used inside the database only. A block also has an
@@ -29,6 +33,8 @@ pub fn new_block_id() -> Uuid {
 pub enum Error {
     #[error("Wrong password, or not a log-vault database")]
     Unlock,
+    #[error("This database is already open in another log-vault")]
+    InUse,
     #[error("A file already exists at that location")]
     Exists,
     #[error("That folder doesn't exist")]
@@ -54,6 +60,8 @@ pub enum Error {
     OldDatabase,
     #[error("That no longer exists")]
     NotFound,
+    #[error("Only files can be added, not folders")]
+    NotAFile,
     #[error("That graph already has pages")]
     NotEmpty,
     #[error("Database error: {0}")]
@@ -144,6 +152,7 @@ pub struct ImportOutcome {
     /// Pages in it, including those that exist only because they are referenced.
     pub pages: usize,
     pub blocks: usize,
+    pub files: usize,
 }
 
 pub struct Db {
@@ -152,7 +161,7 @@ pub struct Db {
 
 /// The shape of the tables, and what counts as a link in the reference
 /// index. A database with another number is refused.
-const SCHEMA_VERSION: &str = "5";
+const SCHEMA_VERSION: &str = "9";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -193,6 +202,32 @@ CREATE TABLE block_link (
     PRIMARY KEY (block_id, target)
 ) WITHOUT ROWID;
 CREATE INDEX block_link_target ON block_link(target);
+CREATE TABLE file (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid     BLOB NOT NULL,
+    graph_id INTEGER NOT NULL REFERENCES graph(id),
+    name     TEXT NOT NULL,
+    size     INTEGER NOT NULL,
+    added    INTEGER NOT NULL,
+    md5      BLOB,
+    -- A small picture of the file. NULL: none was made yet. Empty: none can
+    -- be made. Last, so that reading the others never reads it.
+    thumbnail BLOB
+);
+CREATE INDEX file_uuid ON file(uuid);
+CREATE TABLE file_part (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id  INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    data     BLOB NOT NULL,
+    UNIQUE (file_id, position)
+);
+CREATE TABLE block_file (
+    block_id  INTEGER NOT NULL REFERENCES block(id) ON DELETE CASCADE,
+    file_uuid BLOB NOT NULL,
+    PRIMARY KEY (block_id, file_uuid)
+) WITHOUT ROWID;
+CREATE INDEX block_file_uuid ON block_file(file_uuid);
 INSERT INTO meta VALUES ('app', 'log-vault');
 ";
 
@@ -247,6 +282,8 @@ impl Db {
         let mut db = Self {
             conn: Self::connect(path, password)?,
         };
+        // Only possible before the first table is made.
+        db.conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         let tx = db.conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(SEARCH_INDEX)?;
@@ -285,6 +322,8 @@ impl Db {
         if schema.as_deref() != Some(SCHEMA_VERSION) {
             return Err(Error::OldDatabase);
         }
+        // They are in no list. Next time is early enough if it fails.
+        file::remove_unfinished(&conn).ok();
         Ok(Self { conn })
     }
 
@@ -507,8 +546,8 @@ impl Db {
         Ok(LinkedGroup { source, refs })
     }
 
-    /// The texts of the blocks with these ids. An id without a block in
-    /// `graph` is left out.
+    /// The texts of the blocks with these ids, to show (see
+    /// [`Db::text_to_read`]). An id without a block in `graph` is left out.
     ///
     /// # Errors
     /// Database errors.
@@ -523,7 +562,8 @@ impl Db {
         let mut texts = HashMap::new();
         for uuid in ids {
             if let Some(id) = block_id(&self.conn, graph, uuid)? {
-                texts.insert(uuid, stmt.query_row([id], |r| r.get(0))?);
+                let text = stmt.query_row([id], |r| r.get(0))?;
+                texts.insert(uuid, self.text_to_read(graph, text)?);
             }
         }
         Ok(texts)

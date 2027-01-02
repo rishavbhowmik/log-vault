@@ -12,6 +12,8 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+# A missing value is handled, not a crash. Tests may use it: see clippy.toml.
+unwrap_used = "deny"
 
 # Dependencies (incl. the bundled SQLCipher/OpenSSL C code) are optimised even
 # in debug builds, so unlocking a database isn't artificially slow.
